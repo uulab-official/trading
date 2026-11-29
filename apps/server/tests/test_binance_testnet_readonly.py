@@ -1,0 +1,221 @@
+"""Mock-only Testnet signed GET and retained evidence comparison tests."""
+
+import copy
+import hashlib
+import hmac
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+
+from tools import binance_testnet_readonly as probe
+
+NOW = 1_800_000_000_000
+KEY = "A" * 64
+SECRET = "B" * 64
+
+
+def account():
+    return {
+        "accountType": "SPOT", "uid": 123456789, "updateTime": NOW - 1000,
+        "canTrade": True, "canWithdraw": False, "canDeposit": True,
+        "balances": [
+            {"asset": "USDT", "free": "100.000", "locked": "2.5"},
+            {"asset": "BTC", "free": "0.00000001", "locked": "0"},
+            {"asset": "ETH", "free": "0.0", "locked": "0.0"},
+        ],
+    }
+
+
+def orders():
+    return [{
+        "symbol": "BTCUSDT", "orderId": 15, "clientOrderId": "private-client-id",
+        "side": "BUY", "type": "LIMIT", "status": "PARTIALLY_FILLED",
+        "price": "20.00", "origQty": "2", "executedQty": "1",
+        "cummulativeQuoteQty": "20", "stopPrice": "0", "icebergQty": "0",
+        "time": NOW - 3000, "updateTime": NOW - 2000,
+    }]
+
+
+def trades():
+    return [{
+        "symbol": "BTCUSDT", "id": 50, "orderId": 15, "price": "20", "qty": "1.0",
+        "quoteQty": "20", "commission": "0.0001", "commissionAsset": "BTC",
+        "time": NOW - 2000, "isBuyer": True, "isMaker": False,
+    }]
+
+
+class Response:
+    status = 200
+
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, size):
+        return self.body[:size]
+
+
+class Feed:
+    def __init__(self):
+        self.calls = []
+        self.responses = {
+            "time": {"serverTime": NOW},
+            "account": account(),
+            "openOrders": orders(),
+            "myTrades": trades(),
+        }
+        self.change = None
+
+    def open(self, request, timeout):
+        self.calls.append(request)
+        url = urlsplit(request.full_url)
+        if url.netloc != "testnet.binance.vision" or request.get_method() != "GET":
+            raise AssertionError("non-testnet read")
+        route = url.path.rsplit("/", 1)[-1]
+        value = copy.deepcopy(self.responses[route])
+        if self.change:
+            value = self.change(route, value)
+        return Response(json.dumps(value).encode("utf-8"))
+
+
+class ReadonlyTests(unittest.TestCase):
+    def setUp(self):
+        self.feed = Feed()
+        self.reader = probe.TestnetReader(KEY, SECRET, opener=self.feed, clock=lambda: NOW)
+
+    def capture(self):
+        return probe.validate_snapshot(self.reader.capture("BTCUSDT", 10))
+
+    def test_exact_signed_gets_and_private_field_filtering(self):
+        snapshot = self.capture()
+        self.assertEqual(len(self.feed.calls), 8)
+        for request in self.feed.calls:
+            url = urlsplit(request.full_url)
+            self.assertEqual(url.scheme, "https")
+            if url.path.endswith("/time"):
+                self.assertFalse(url.query)
+                self.assertIsNone(request.get_header("X-mbx-apikey"))
+            else:
+                query, signature = url.query.rsplit("&signature=", 1)
+                expected = hmac.new(SECRET.encode(), query.encode(), hashlib.sha256).hexdigest()
+                self.assertEqual(signature, expected)
+                self.assertEqual(request.get_header("X-mbx-apikey"), KEY)
+                self.assertEqual(parse_qs(query)["timestamp"], [str(NOW)])
+                self.assertEqual(parse_qs(query)["recvWindow"], ["5000"])
+        raw = probe.canonical(snapshot)
+        for value in (KEY, SECRET, "123456789", "private-client-id"):
+            self.assertNotIn(value.encode(), raw)
+        self.assertEqual(snapshot["balances"][0]["free"], "0.00000001")
+        self.assertEqual(snapshot["balances"][1]["free"], "100")
+        self.assertFalse(snapshot["history_complete"])
+        self.assertFalse(snapshot["safe_to_submit"])
+
+    def test_refuses_non_get_route_and_clock_skew_before_private_request(self):
+        for route in ("order", "sapi/v1/capital/withdraw/apply", "../account"):
+            with self.assertRaises(probe.Refused):
+                self.reader.get(route)
+        self.assertFalse(self.feed.calls)
+        self.feed.responses["time"]["serverTime"] += 5000
+        with self.assertRaises(probe.Refused):
+            self.capture()
+        self.assertEqual(len(self.feed.calls), 1)
+
+    def test_changed_account_or_orders_during_capture_refused(self):
+        def change(route, value):
+            if route == "account" and len(self.feed.calls) == 5:
+                value["balances"][0]["free"] = "99"
+            return value
+
+        self.feed.change = change
+        with self.assertRaises(probe.Refused):
+            self.capture()
+
+    def test_invalid_numeric_duplicate_and_wrong_symbol_rows_refused(self):
+        for field, value in (("free", "NaN"), ("free", "-1"), ("free", 1.0)):
+            self.feed.responses["account"] = account()
+            self.feed.responses["account"]["balances"][0][field] = value
+            with self.assertRaises(probe.Refused):
+                self.capture()
+        self.feed.responses["account"] = account()
+        self.feed.responses["openOrders"] = orders() * 2
+        with self.assertRaises(probe.Refused):
+            self.capture()
+        self.feed.responses["openOrders"] = orders()
+        self.feed.responses["myTrades"][0]["symbol"] = "ETHUSDT"
+        with self.assertRaises(probe.Refused):
+            self.capture()
+
+    def test_rate_limit_no_retry_and_no_secret_echo(self):
+        class Limited:
+            calls = 0
+
+            def open(self, request, timeout):
+                self.calls += 1
+                raise HTTPError(request.full_url, 429, SECRET, {}, None)
+
+        opener = Limited()
+        reader = probe.TestnetReader(KEY, SECRET, opener=opener, clock=lambda: NOW)
+        with self.assertRaises(probe.Refused) as caught:
+            reader.get("account")
+        self.assertEqual(str(caught.exception), "testnet_read_refused")
+        self.assertEqual(opener.calls, 1)
+
+    def test_scope_comparison_and_stale_wrong_identity_refusal(self):
+        first = self.capture()
+        second = copy.deepcopy(first)
+        second["started_ms"] += 1000
+        second["finished_ms"] += 1000
+        report = probe.compare(first, second, clock=lambda: NOW + 2000)
+        self.assertTrue(report["scope_matches"])
+        self.assertFalse(report["safe_to_submit"])
+        self.assertFalse(report["full_ledger_reconciled"])
+        second["balances"][1]["free"] = "99"
+        second["recent_trades"] = []
+        report = probe.compare(first, second, clock=lambda: NOW + 2000)
+        self.assertFalse(report["scope_matches"])
+        self.assertEqual(report["differences"]["balances"]["changed"], 1)
+        self.assertEqual(report["differences"]["recent_trades"]["missing"], 1)
+        with self.assertRaises(probe.Refused):
+            probe.compare(first, second, clock=lambda: NOW + 500_000)
+        second["account_ref"] = "0" * 64
+        with self.assertRaises(probe.Refused):
+            probe.compare(first, second, clock=lambda: NOW + 2000)
+
+    def test_exclusive_evidence_and_external_digest(self):
+        snapshot = self.capture()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "snapshot.json"
+            receipt = probe.publish(path, snapshot)
+            self.assertEqual(probe.read_snapshot(path, receipt), snapshot)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(probe.Refused):
+                probe.publish(path, snapshot)
+            with self.assertRaises(probe.Refused):
+                probe.read_snapshot(path, "0" * 64)
+            path.write_bytes(path.read_bytes() + b" ")
+            with self.assertRaises(probe.Refused):
+                probe.read_snapshot(path)
+
+    def test_cli_requires_opt_in_and_rejects_bad_snapshot(self):
+        with self.assertRaises(SystemExit):
+            probe.main(["capture", "--symbol", "BTCUSDT", "--output", "unused.json"])
+        snapshot = self.capture()
+        snapshot["safe_to_submit"] = True
+        with self.assertRaises(probe.Refused):
+            probe.validate_snapshot(snapshot)
+
+
+if __name__ == "__main__":
+    unittest.main()
