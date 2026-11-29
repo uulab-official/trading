@@ -188,6 +188,13 @@ struct State {
     risk: Option<RiskTracker>,
 }
 
+/// An internal staged append, based on an already verified in-memory ledger.
+pub(crate) struct PreparedAppend {
+    base_len: usize,
+    state: State,
+    events: Vec<JournalEvent>,
+}
+
 /// Only this type owns mutable accounting state. Serialize access externally if
 /// shared across tasks. Journal replay is deterministic; disk durability is
 /// deliberately outside this in-memory module.
@@ -280,78 +287,43 @@ impl PaperLedger {
         }
 
         let mut next = self.state.clone();
-        match &event.action {
-            Action::Submit(terms) => {
-                if next.risk.is_some() && terms.side == Side::Buy {
-                    return Err(LedgerError::RiskObservationRequired);
-                }
-                next.submit(&self.config, terms)?;
-            }
-            Action::Fill {
-                order_id,
-                lots,
-                price,
-                fee,
-            } => {
-                if next.risk.is_some() && next.order_side(order_id)? == Side::Buy {
-                    return Err(LedgerError::RiskObservationRequired);
-                }
-                next.fill(&self.config, order_id, *lots, *price, *fee)?;
-            }
-            Action::Cancel { order_id } => next.cancel(order_id)?,
-            Action::HaltBuys => next.halt_buys(),
-            Action::ConfigureRisk(policy) => {
-                if !self.journal.is_empty() {
-                    return Err(LedgerError::RiskAlreadyConfigured);
-                }
-                next.risk = Some(RiskTracker::new(*policy, self.config.initial_cash)?);
-            }
-            Action::ObserveRisk(observation) => {
-                let evaluated = next.evaluate_risk(observation)?;
-                if evaluated.breached() {
-                    next.halt_buys();
-                }
-                next.risk = Some(evaluated);
-            }
-            Action::SealReplayBar { open_ms, sha256 } => {
-                if *open_ms == 0 || sha256.len() != 64
-                    || !sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-                {
-                    return Err(LedgerError::InvalidInput);
-                }
-                if next.risk.is_none() {
-                    return Err(LedgerError::RiskNotConfigured);
-                }
-            }
-            Action::GuardedSubmit { terms, observation } => {
-                if terms.side != Side::Buy {
-                    return Err(LedgerError::InvalidInput);
-                }
-                let before = next.require_buy_risk(observation)?;
-                next.submit(&self.config, terms)?;
-                next.finish_buy_risk(before, observation)?;
-            }
-            Action::GuardedFill { order_id, lots, price, fee, observation } => {
-                if next.order_side(order_id)? != Side::Buy {
-                    return Err(LedgerError::InvalidInput);
-                }
-                let before = next.require_buy_risk(observation)?;
-                next.fill(&self.config, order_id, *lots, *price, *fee)?;
-                next.finish_buy_risk(before, observation)?;
-            }
-        }
-
-        // Even an unexpected reservation inconsistency must fail closed.
-        if next.reserved_cash()? > next.cash {
-            return Err(LedgerError::InsufficientCash);
-        }
-        for asset in next.holdings.keys() {
-            next.available_lots(asset)?;
-        }
+        next.transition(&self.config, &event.action, !self.journal.is_empty())?;
         self.state = next;
         self.seen.insert(event.event_id.clone(), self.journal.len());
         self.journal.push(event);
         Ok(ApplyOutcome::Applied)
+    }
+
+    /// Validate the whole new suffix without copying the existing event vector
+    /// or ID index. The staged state is discarded if any event is invalid.
+    pub(crate) fn prepare_append(&self, events: &[JournalEvent]) -> Result<PreparedAppend> {
+        let mut next = self.state.clone();
+        let mut ids = BTreeSet::new();
+        for (index, event) in events.iter().enumerate() {
+            if !valid_id(&event.event_id) {
+                return Err(LedgerError::InvalidInput);
+            }
+            if self.seen.contains_key(&event.event_id) || !ids.insert(event.event_id.as_str()) {
+                return Err(LedgerError::EventIdConflict);
+            }
+            next.transition(&self.config, &event.action, !self.journal.is_empty() || index > 0)?;
+        }
+        Ok(PreparedAppend {
+            base_len: self.journal.len(),
+            state: next,
+            events: events.to_vec(),
+        })
+    }
+
+    /// Used only by the exclusively owned writer after a confirmed database
+    /// commit. No competing in-memory mutation can occur while staging.
+    pub(crate) fn commit_append(&mut self, prepared: PreparedAppend) {
+        assert_eq!(self.journal.len(), prepared.base_len, "Staged paper ledger changed");
+        self.state = prepared.state;
+        for event in prepared.events {
+            self.seen.insert(event.event_id.clone(), self.journal.len());
+            self.journal.push(event);
+        }
     }
 
     /// Restore only by reapplying accepted events to the original configuration.
@@ -371,6 +343,78 @@ impl PaperLedger {
 }
 
 impl State {
+    fn transition(&mut self, config: &PaperConfig, action: &Action, has_history: bool) -> Result<()> {
+        match action {
+            Action::Submit(terms) => {
+                if self.risk.is_some() && terms.side == Side::Buy {
+                    return Err(LedgerError::RiskObservationRequired);
+                }
+                self.submit(config, terms)?;
+            }
+            Action::Fill {
+                order_id,
+                lots,
+                price,
+                fee,
+            } => {
+                if self.risk.is_some() && self.order_side(order_id)? == Side::Buy {
+                    return Err(LedgerError::RiskObservationRequired);
+                }
+                self.fill(config, order_id, *lots, *price, *fee)?;
+            }
+            Action::Cancel { order_id } => self.cancel(order_id)?,
+            Action::HaltBuys => self.halt_buys(),
+            Action::ConfigureRisk(policy) => {
+                if has_history {
+                    return Err(LedgerError::RiskAlreadyConfigured);
+                }
+                self.risk = Some(RiskTracker::new(*policy, config.initial_cash)?);
+            }
+            Action::ObserveRisk(observation) => {
+                let evaluated = self.evaluate_risk(observation)?;
+                if evaluated.breached() {
+                    self.halt_buys();
+                }
+                self.risk = Some(evaluated);
+            }
+            Action::SealReplayBar { open_ms, sha256 } => {
+                if *open_ms == 0 || sha256.len() != 64
+                    || !sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                {
+                    return Err(LedgerError::InvalidInput);
+                }
+                if self.risk.is_none() {
+                    return Err(LedgerError::RiskNotConfigured);
+                }
+            }
+            Action::GuardedSubmit { terms, observation } => {
+                if terms.side != Side::Buy {
+                    return Err(LedgerError::InvalidInput);
+                }
+                let before = self.require_buy_risk(observation)?;
+                self.submit(config, terms)?;
+                self.finish_buy_risk(before, observation)?;
+            }
+            Action::GuardedFill { order_id, lots, price, fee, observation } => {
+                if self.order_side(order_id)? != Side::Buy {
+                    return Err(LedgerError::InvalidInput);
+                }
+                let before = self.require_buy_risk(observation)?;
+                self.fill(config, order_id, *lots, *price, *fee)?;
+                self.finish_buy_risk(before, observation)?;
+            }
+        }
+
+        // Even an unexpected reservation inconsistency must fail closed.
+        if self.reserved_cash()? > self.cash {
+            return Err(LedgerError::InsufficientCash);
+        }
+        for asset in self.holdings.keys() {
+            self.available_lots(asset)?;
+        }
+        Ok(())
+    }
+
     fn snapshot(&self) -> Result<AccountSnapshot> {
         let reserved_cash = self.reserved_cash()?;
         let available_cash = self

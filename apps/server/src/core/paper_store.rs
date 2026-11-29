@@ -7,13 +7,28 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-    QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
+    pool::PoolConnection, Acquire, QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
 };
 use std::{collections::BTreeSet, fs::OpenOptions, path::Path, time::Duration};
 
 use super::paper_ledger::{AccountSnapshot, ApplyOutcome, JournalEvent, PaperConfig, PaperLedger};
 
 const SCHEMA_VERSION: i64 = 1;
+const PAPER_META_DDL: &str = r#"CREATE TABLE paper_meta (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                schema_version INTEGER NOT NULL,
+                ledger_id TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                head_seq INTEGER NOT NULL CHECK(head_seq >= 0),
+                head_hash TEXT NOT NULL CHECK(length(head_hash) = 64)
+            )"#;
+const PAPER_EVENTS_DDL: &str = r#"CREATE TABLE paper_events (
+                seq INTEGER PRIMARY KEY CHECK(seq > 0),
+                event_id TEXT NOT NULL UNIQUE,
+                payload TEXT NOT NULL CHECK(length(CAST(payload AS BLOB)) <= 4096),
+                prev_hash TEXT NOT NULL CHECK(length(prev_hash) = 64),
+                event_hash TEXT NOT NULL CHECK(length(event_hash) = 64)
+            )"#;
 /// This development store replays the entire journal for each operation.
 pub const MAX_EVENTS: i64 = 16_384;
 /// Maximum events in one atomic compare-and-append transaction.
@@ -79,6 +94,35 @@ pub struct PaperStore {
     read_only: bool,
 }
 
+/// Long-lived writer for an exclusively owned, trusted local SQLite file.
+/// A dedicated connection retains the fully verified prefix in memory.
+/// Every call checks that no OTHER SQLite connection committed a change.
+/// Any failure or cancellation invalidates the handle; reopen and fully
+/// audit instead of guessing whether a commit succeeded.
+pub struct IncrementalPaperWriter {
+    store: PaperStore,
+    connection: PoolConnection<Sqlite>,
+    ledger: PaperLedger,
+    head: JournalHead,
+    data_version: i64,
+    poisoned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncrementalState {
+    pub checkpoint: JournalCheckpoint,
+    pub account: AccountSnapshot,
+}
+
+#[derive(Debug)]
+struct EncodedAppend {
+    sequence: i64,
+    event_id: String,
+    payload: String,
+    previous_hash: String,
+    hash: String,
+}
+
 impl PaperStore {
     /// Never opens or replaces a pre-existing file. If initialization fails,
     /// leave the file in place for inspection rather than silently resetting it.
@@ -112,25 +156,12 @@ impl PaperStore {
         let hash = genesis(&store.ledger_id, &config_json);
         let mut tx = store.pool.begin().await?;
         sqlx::query(
-            r#"CREATE TABLE paper_meta (
-                id INTEGER PRIMARY KEY CHECK(id = 1),
-                schema_version INTEGER NOT NULL,
-                ledger_id TEXT NOT NULL,
-                config_json TEXT NOT NULL,
-                head_seq INTEGER NOT NULL CHECK(head_seq >= 0),
-                head_hash TEXT NOT NULL CHECK(length(head_hash) = 64)
-            )"#,
+            PAPER_META_DDL,
         )
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            r#"CREATE TABLE paper_events (
-                seq INTEGER PRIMARY KEY CHECK(seq > 0),
-                event_id TEXT NOT NULL UNIQUE,
-                payload TEXT NOT NULL CHECK(length(CAST(payload AS BLOB)) <= 4096),
-                prev_hash TEXT NOT NULL CHECK(length(prev_hash) = 64),
-                event_hash TEXT NOT NULL CHECK(length(event_hash) = 64)
-            )"#,
+            PAPER_EVENTS_DDL,
         )
         .execute(&mut *tx)
         .await?;
@@ -334,6 +365,24 @@ impl PaperStore {
             config,
             checkpoint_floor: None,
             read_only,
+        })
+    }
+
+    /// Switch a normal v1 store to a connection-pinned incremental writer.
+    /// No disk snapshot is trusted: schema and the entire journal are checked
+    /// again on this exact connection before reusing any economic state.
+    /// This mode rejects extra tables, indexes, views and triggers.
+    pub async fn into_incremental(self) -> Result<IncrementalPaperWriter> {
+        ensure!(!self.read_only, "Read-only paper store refuses incremental writer");
+        let mut connection = self.pool.acquire().await?;
+        let mut tx = connection.begin().await?;
+        let before = data_version(&mut tx).await?;
+        check_incremental_schema(&mut tx).await?;
+        let (ledger, head) = self.load(&mut tx).await?;
+        ensure!(data_version(&mut tx).await? == before, "External SQLite change during initial audit");
+        tx.commit().await?;
+        Ok(IncrementalPaperWriter {
+            store: self, connection, ledger, head, data_version: before, poisoned: false,
         })
     }
 
@@ -657,6 +706,208 @@ impl PaperStore {
         );
         ensure!(previous_hash == head.hash, "Paper journal head digest mismatch");
         Ok((ledger, head))
+    }
+}
+
+
+fn normalized_sql(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn data_version(tx: &mut Transaction<'_, Sqlite>) -> Result<i64> {
+    Ok(sqlx::query_scalar("PRAGMA main.data_version").fetch_one(&mut **tx).await?)
+}
+
+async fn check_incremental_schema(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
+    let mode: String = sqlx::query_scalar("PRAGMA main.journal_mode").fetch_one(&mut **tx).await?;
+    let sync: i64 = sqlx::query_scalar("PRAGMA main.synchronous").fetch_one(&mut **tx).await?;
+    ensure!(mode.eq_ignore_ascii_case("wal") && sync >= 2, "Incremental writer requires WAL/FULL");
+    let rows = sqlx::query("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY name LIMIT 4")
+        .fetch_all(&mut **tx).await?;
+    ensure!(rows.len() == 3, "Unexpected incremental paper schema object");
+    for row in rows {
+        let kind: String = row.try_get("type")?;
+        let name: String = row.try_get("name")?;
+        let table: String = row.try_get("tbl_name")?;
+        let sql: Option<String> = row.try_get("sql")?;
+        match name.as_str() {
+            "paper_meta" if kind == "table" && table == name => {
+                ensure!(sql.as_deref().map(normalized_sql) == Some(normalized_sql(PAPER_META_DDL)),
+                    "Unexpected paper metadata schema");
+            }
+            "paper_events" if kind == "table" && table == name => {
+                ensure!(sql.as_deref().map(normalized_sql) == Some(normalized_sql(PAPER_EVENTS_DDL)),
+                    "Unexpected paper event schema");
+            }
+            "sqlite_autoindex_paper_events_1" if kind == "index" && table == "paper_events" => {
+                ensure!(sql.is_none(), "Unexpected paper index definition");
+            }
+            _ => anyhow::bail!("Unexpected incremental paper schema object"),
+        }
+    }
+    let integrity: String = sqlx::query_scalar("PRAGMA main.integrity_check(1)")
+        .fetch_one(&mut **tx).await?;
+    ensure!(integrity == "ok", "Paper SQLite integrity check failed");
+    Ok(())
+}
+
+async fn check_cached_head(
+    tx: &mut Transaction<'_, Sqlite>, store: &PaperStore, head: &JournalHead, version: i64,
+) -> Result<()> {
+    ensure!(data_version(tx).await? == version, "External SQLite commit; reopen and audit");
+    // Establish the read snapshot before attempting to upgrade it to a writer.
+    // In WAL mode a competing commit after this read prevents a stale upgrade.
+    let row = sqlx::query(
+        "SELECT schema_version, ledger_id, config_json, head_seq, head_hash FROM paper_meta WHERE id=1"
+    ).fetch_one(&mut **tx).await?;
+    ensure!(
+        row.try_get::<i64, _>("schema_version")? == SCHEMA_VERSION
+            && row.try_get::<String, _>("ledger_id")? == store.ledger_id
+            && row.try_get::<String, _>("config_json")? == encode(&store.config)?
+            && row.try_get::<i64, _>("head_seq")? == head.sequence
+            && row.try_get::<String, _>("head_hash")? == head.hash,
+        "Incremental paper head or identity changed"
+    );
+    ensure!(data_version(tx).await? == version, "External SQLite commit; reopen and audit");
+    Ok(())
+}
+
+impl IncrementalPaperWriter {
+    /// The cache is valid only on this connection while no external SQLite
+    /// writer changes the file. This is not an independent full replay.
+    pub async fn checked_state(&mut self) -> Result<IncrementalState> {
+        ensure!(!self.poisoned, "Incremental writer invalidated; reopen and audit");
+        self.poisoned = true;
+        let mut tx = self.connection.begin().await?;
+        check_cached_head(&mut tx, &self.store, &self.head, self.data_version).await?;
+        let account = self.ledger.snapshot()?;
+        tx.commit().await?;
+        self.poisoned = false;
+        Ok(IncrementalState {
+            checkpoint: JournalCheckpoint { ledger_id: self.store.ledger_id.clone(), head: self.head.clone() },
+            account,
+        })
+    }
+
+    /// Append only the new verified events, retaining the original economic
+    /// transition semantics and journal format. The complete bounded suffix
+    /// commits atomically per account; SQL statements use <=128 rows.
+    /// Exact retries of a previously accepted segment remain no-ops.
+    pub async fn append(
+        &mut self, expected: &JournalCheckpoint, events: &[JournalEvent],
+    ) -> Result<BatchReceipt> {
+        ensure!(!self.poisoned, "Incremental writer invalidated; reopen and audit");
+        self.poisoned = true;
+        let receipt = self.append_inner(expected, events).await?;
+        self.poisoned = false;
+        Ok(receipt)
+    }
+
+    async fn append_inner(
+        &mut self, expected: &JournalCheckpoint, events: &[JournalEvent],
+    ) -> Result<BatchReceipt> {
+        validate_checkpoint(&self.store.ledger_id, expected)?;
+        ensure!(!events.is_empty() && events.len() <= MAX_EVENTS as usize, "Invalid incremental suffix size");
+        let end = expected.head.sequence.checked_add(i64::try_from(events.len())?)
+            .context("Incremental sequence overflow")?;
+        ensure!(end <= MAX_EVENTS, "Paper journal capacity reached");
+        ensure!(expected.head.sequence <= self.head.sequence, "Incremental checkpoint ahead of journal");
+        let mut tx = self.connection.begin().await?;
+        check_cached_head(&mut tx, &self.store, &self.head, self.data_version).await?;
+
+        let prefix_hash = if expected.head.sequence == 0 {
+            genesis(&self.store.ledger_id, &encode(&self.store.config)?)
+        } else {
+            sqlx::query_scalar::<_, String>("SELECT event_hash FROM paper_events WHERE seq=?")
+                .bind(expected.head.sequence).fetch_one(&mut *tx).await?
+        };
+        ensure!(prefix_hash == expected.head.hash, "Incremental checkpoint diverges");
+
+        let mut hash = prefix_hash;
+        let mut encoded = Vec::with_capacity(events.len());
+        for (index, event) in events.iter().enumerate() {
+            let sequence = expected.head.sequence + i64::try_from(index)? + 1;
+            let payload = encode(event)?;
+            let next = event_digest(sequence, &hash, &payload);
+            encoded.push(EncodedAppend {
+                sequence, event_id: event.event_id.clone(), payload,
+                previous_hash: hash, hash: next.clone(),
+            });
+            hash = next;
+        }
+        let batch_end = JournalCheckpoint {
+            ledger_id: self.store.ledger_id.clone(), head: JournalHead { sequence: end, hash },
+        };
+        if expected.head.sequence != self.head.sequence {
+            let start = usize::try_from(expected.head.sequence)?;
+            ensure!(self.ledger.journal().get(start..usize::try_from(end)?) == Some(events),
+                "Stale incremental checkpoint or partial/conflicting retry");
+            tx.rollback().await?;
+            return Ok(BatchReceipt {
+                outcome: ApplyOutcome::Duplicate, batch_end,
+                current_head: JournalCheckpoint {
+                    ledger_id: self.store.ledger_id.clone(), head: self.head.clone(),
+                },
+            });
+        }
+
+        let staged = self.ledger.prepare_append(events)?;
+        // Upgrade the *same read snapshot*. A concurrent SQLite commit must
+        // either change data_version or make this WAL upgrade fail.
+        let locked = sqlx::query("UPDATE paper_meta SET head_seq=head_seq WHERE id=1")
+            .execute(&mut *tx).await?;
+        ensure!(locked.rows_affected() == 1, "Missing paper metadata");
+        ensure!(data_version(&mut tx).await? == self.data_version, "External SQLite commit; reopen and audit");
+
+        for chunk in encoded.chunks(MAX_BATCH_EVENTS) {
+            let mut query = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO paper_events (seq,event_id,payload,prev_hash,event_hash) "
+            );
+            query.push_values(chunk, |mut row, item| {
+                row.push_bind(item.sequence).push_bind(item.event_id.as_str())
+                    .push_bind(item.payload.as_str()).push_bind(item.previous_hash.as_str())
+                    .push_bind(item.hash.as_str());
+            });
+            let inserted = query.build().execute(&mut *tx).await?;
+            ensure!(inserted.rows_affected() == chunk.len() as u64, "Incremental insert count mismatch");
+        }
+        let updated = sqlx::query(
+            "UPDATE paper_meta SET head_seq=?,head_hash=? WHERE id=1 AND head_seq=? AND head_hash=?"
+        ).bind(end).bind(&batch_end.head.hash).bind(self.head.sequence).bind(&self.head.hash)
+            .execute(&mut *tx).await?;
+        ensure!(updated.rows_affected() == 1, "Incremental paper head changed");
+        // Read back the exact inserted suffix (not the previously audited rows).
+        {
+            let mut rows = sqlx::query(
+                "SELECT seq,event_id,payload,prev_hash,event_hash FROM paper_events WHERE seq>? ORDER BY seq LIMIT ?"
+            ).bind(self.head.sequence).bind(i64::try_from(encoded.len())? + 1).fetch(&mut *tx);
+            for item in &encoded {
+                let row = rows.try_next().await?.context("Missing incremental event")?;
+                ensure!(
+                    row.try_get::<i64, _>("seq")? == item.sequence
+                        && row.try_get::<String, _>("event_id")? == item.event_id
+                        && row.try_get::<String, _>("payload")? == item.payload
+                        && row.try_get::<String, _>("prev_hash")? == item.previous_hash
+                        && row.try_get::<String, _>("event_hash")? == item.hash,
+                    "Incremental event readback mismatch"
+                );
+            }
+            ensure!(rows.try_next().await?.is_none(), "Unexpected incremental tail");
+        }
+        check_cached_head(&mut tx, &self.store, &batch_end.head, self.data_version).await?;
+        tx.commit().await?;
+        // No await between confirmed commit and updating the private cache.
+        self.ledger.commit_append(staged);
+        self.head = batch_end.head.clone();
+        Ok(BatchReceipt {
+            outcome: ApplyOutcome::Applied, current_head: batch_end.clone(), batch_end,
+        })
+    }
+
+    pub async fn close(self) {
+        let Self { store, connection, .. } = self;
+        drop(connection);
+        store.close().await;
     }
 }
 
