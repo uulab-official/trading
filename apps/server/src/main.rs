@@ -63,6 +63,9 @@ enum Cli {
     PaperWalkForward {
         #[arg(long)]
         input: std::path::PathBuf,
+        /// Use a pinned archive research envelope (larger historical range).
+        #[arg(long)]
+        archive_input: bool,
         #[arg(long)]
         train_bars: usize,
         #[arg(long)]
@@ -134,13 +137,20 @@ async fn main() -> Result<()> {
             }
         }
         Cli::PaperWalkForward {
-            input, train_bars, test_bars, min_train_fills, max_train_drawdown_bps,
+            input, archive_input, train_bars, test_bars, min_train_fills, max_train_drawdown_bps,
         } => {
-            let input = core::paper_sim::read_input(&input)?;
-            let report = core::paper_sim::walk_forward(&input, core::paper_sim::WalkForwardConfig {
+            let config = core::paper_sim::WalkForwardConfig {
                 train_bars, test_bars, min_train_fills, max_train_drawdown_bps,
-            })?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            };
+            if archive_input {
+                let input = core::paper_sim::read_archive_research_input(&input)?;
+                let report = core::paper_sim::archive_research(&input, config)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let input = core::paper_sim::read_input(&input)?;
+                let report = core::paper_sim::walk_forward(&input, config)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
         }
         Cli::Migrate => {
             info!("Running database migrations");

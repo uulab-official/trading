@@ -238,6 +238,27 @@ class BinanceArchiveTests(unittest.TestCase):
                 expected_head=first["archive_head_sha256"],
             )
 
+    def test_research_export_pins_historical_range_without_requiring_current_capture(self):
+        self.feed.latest = START + 399 * STEP
+        self.run_sync()
+        head = self.state()["head_sha256"]
+        template = self.forward_template()
+        Path(f"{self.path}.STOP").touch()
+        result = archive.export_research(
+            self.path, START + STEP, 300, template, expected_head=head
+        )
+        self.assertEqual(len(result["scenario"]["bars"]), 300)
+        self.assertEqual(result["scenario"]["bars"][0]["open_ms"], START + STEP)
+        self.assertEqual(result["archive_head_sha256"], head)
+        self.assertNotEqual(result["range_end_sha256"], head)
+        self.assertEqual(template["bars"], [])
+        with self.assertRaises(archive.ArchiveError):
+            archive.export_research(self.path, START, 300, template, expected_head="0" * 64)
+        with self.assertRaises(archive.ArchiveError):
+            archive.export_research(self.path, START, 401, template, expected_head=head)
+        with self.assertRaises(archive.ArchiveError):
+            archive.export_research(self.path, START + 1, 300, template, expected_head=head)
+
     def test_forward_export_pins_independent_previous_archive_prefix(self):
         self.run_sync()
         template = self.forward_template()
