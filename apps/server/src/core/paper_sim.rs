@@ -19,6 +19,10 @@ use crate::strategy::{ma_cross::MaCrossStrategy, rsi::RsiStrategy, Signal, Strat
 const MAX_BARS: usize = 240;
 /// Forward sessions have a larger but still bounded fixed-start history.
 pub const MAX_FORWARD_BARS: usize = 2048;
+/// Separate offline research bound; not a forward account capacity.
+pub const MAX_RESEARCH_BARS: usize = 8192;
+pub const MAX_RESEARCH_FOLDS: usize = 256;
+const MAX_RESEARCH_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_STRATEGIES: usize = 8;
 const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FORWARD_INPUT_BYTES: u64 = 4 * 1024 * 1024;
@@ -208,10 +212,6 @@ fn interval(timeframe: &str) -> Result<u64> {
 fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 32
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-}
-
-fn prepare(input: &ReplayInput) -> Result<Prepared> {
-    prepare_bounded(input, MAX_BARS)
 }
 
 fn prepare_bounded(input: &ReplayInput, max_bars: usize) -> Result<Prepared> {
@@ -574,7 +574,13 @@ pub struct WalkForwardReport {
 /// prior warmup bars and fresh cash, never the training account's positions.
 /// Skipped folds have no fabricated return. No database writes occur.
 pub fn walk_forward(input: &ReplayInput, config: WalkForwardConfig) -> Result<WalkForwardReport> {
-    let prepared = prepare(input)?;
+    walk_forward_bounded(input, config, MAX_BARS, 32)
+}
+
+fn walk_forward_bounded(
+    input: &ReplayInput, config: WalkForwardConfig, max_bars: usize, max_folds: usize,
+) -> Result<WalkForwardReport> {
+    let prepared = prepare_bounded(input, max_bars)?;
     ensure!(
         config.train_bars >= 2 && config.test_bars >= 2
             && config.min_train_fills > 0 && config.min_train_fills <= config.train_bars
@@ -583,18 +589,26 @@ pub fn walk_forward(input: &ReplayInput, config: WalkForwardConfig) -> Result<Wa
     );
     let first_test = input.warmup_bars.checked_add(config.train_bars)
         .context("Walk-forward window overflow")?;
+    let test_window = input.warmup_bars.checked_add(config.test_bars)
+        .context("Walk-forward window overflow")?;
+    ensure!(first_test <= MAX_BARS && test_window <= MAX_BARS,
+        "Individual training/test replay exceeds bar capacity");
     let remaining = input.bars.len().checked_sub(first_test)
         .context("Insufficient bars for walk-forward training")?;
     let count = remaining / config.test_bars;
-    ensure!((1..=32).contains(&count), "Walk-forward requires 1 to 32 complete folds");
+    ensure!((1..=max_folds).contains(&count), "Walk-forward fold count outside bounds");
     let mut folds = Vec::with_capacity(count);
     let (mut evaluated, mut positive, mut total_return) = (0usize, 0usize, 0i128);
     let mut worst_drawdown: Option<u16> = None;
+    // Clone the immutable template once, rather than the entire archive
+    // for every rolling fold. Only the bounded individual window is replayed.
+    let mut fixed = input.clone();
+    fixed.bars.clear();
     for i in 0..count {
         let train_start = input.warmup_bars + i * config.test_bars;
         let test_start = train_start + config.train_bars;
         let test_end = test_start + config.test_bars;
-        let mut training = input.clone();
+        let mut training = fixed.clone();
         training.bars = input.bars[train_start - input.warmup_bars..test_start].to_vec();
         let train_report = simulate(&training)?;
         let candidates: Vec<TrainingCandidate> = train_report.results.iter().map(|r| TrainingCandidate {
@@ -612,7 +626,7 @@ pub fn walk_forward(input: &ReplayInput, config: WalkForwardConfig) -> Result<Wa
                 .then_with(|| b.id.cmp(&a.id))
         }).map(|c| c.id.clone());
         let test_result = if let Some(id) = &chosen {
-            let mut testing = input.clone();
+            let mut testing = fixed.clone();
             testing.bars = input.bars[test_start - input.warmup_bars..test_end].to_vec();
             testing.strategies = vec![input.strategies.iter().find(|s| &s.id == id)
                 .context("Selected strategy not found")?.clone()];
@@ -644,6 +658,128 @@ pub fn walk_forward(input: &ReplayInput, config: WalkForwardConfig) -> Result<Wa
         evaluated_folds: evaluated, skipped_folds: count - evaluated,
         mean_test_return_bps: if evaluated == 0 { None } else { Some(total_return / evaluated as i128) },
         worst_test_drawdown_bps: worst_drawdown, positive_test_folds: positive, folds,
+    })
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveResearchInput {
+    pub version: u32,
+    pub source: String,
+    pub source_id: String,
+    pub archive_head_sha256: String,
+    pub range_end_sha256: String,
+    pub scenario: ReplayInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegimeFold {
+    pub fold: usize,
+    /// Price direction across the test window, known only after the test.
+    pub realized_market_direction: &'static str,
+    /// Underlying price change, NOT an executable buy-and-hold benchmark.
+    pub underlying_price_change_bps: i128,
+    pub selected_strategy: Option<String>,
+    pub strategy_return_bps: Option<i128>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArchiveResearchReport {
+    pub mode: &'static str,
+    pub live_orders_enabled: bool,
+    pub source: String,
+    pub source_id: String,
+    pub archive_head_sha256: String,
+    pub range_end_sha256: String,
+    pub research_sha256: String,
+    pub input_bar_count: usize,
+    pub max_bar_count: usize,
+    pub max_fold_count: usize,
+    pub window_start_ms: u64,
+    pub window_end_ms: u64,
+    pub worst_test_return_bps: Option<i128>,
+    pub median_test_return_bps: Option<i128>,
+    pub negative_test_folds: usize,
+    pub flat_test_folds: usize,
+    pub selection_counts: BTreeMap<String, usize>,
+    pub market_regimes: Vec<RegimeFold>,
+    pub research: WalkForwardReport,
+}
+
+pub fn read_archive_research_input(path: &Path) -> Result<ArchiveResearchInput> {
+    ensure!(fs::metadata(path)?.is_file(), "Archive research input must be a regular file");
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(MAX_RESEARCH_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_RESEARCH_INPUT_BYTES, "Archive research input too large");
+    Ok(serde_json::from_slice(&bytes).context("Invalid archive research scenario")?)
+}
+
+/// Offline rolling research over a longer pinned data range. The source and
+/// head are supplied evidence, not authenticated by Rust. No result is used
+/// to enable orders or allocate real funds. Every test fold starts fresh.
+pub fn archive_research(
+    input: &ArchiveResearchInput, config: WalkForwardConfig,
+) -> Result<ArchiveResearchReport> {
+    ensure!(input.version == 1, "Unsupported archive research version");
+    ensure!(matches!(input.source.as_str(), "binance-spot-public-utc-v1" | "synthetic-fixture-v1"),
+        "Unsupported research source");
+    ensure!(valid_digest(&input.source_id) && valid_digest(&input.archive_head_sha256)
+        && valid_digest(&input.range_end_sha256), "Invalid archive research provenance");
+    let research = walk_forward_bounded(&input.scenario, config, MAX_RESEARCH_BARS, MAX_RESEARCH_FOLDS)?;
+    let prepared = prepare_bounded(&input.scenario, MAX_RESEARCH_BARS)?;
+    let mut returns = Vec::new();
+    let mut negative = 0;
+    let mut flat = 0;
+    let mut selection_counts = BTreeMap::new();
+    let mut regimes = Vec::with_capacity(research.folds.len());
+    for (index, fold) in research.folds.iter().enumerate() {
+        let first = input.scenario.warmup_bars + config.train_bars + index * config.test_bars;
+        let last = first + config.test_bars - 1;
+        let opening = prepared.bars[first].open;
+        let closing = prepared.bars[last].close;
+        let direction = match closing.cmp(&opening) {
+            std::cmp::Ordering::Greater => "up",
+            std::cmp::Ordering::Less => "down",
+            std::cmp::Ordering::Equal => "flat",
+        };
+        let underlying = (i128::from(closing) - i128::from(opening)) * 10_000 / i128::from(opening);
+        let ret = fold.test_result.as_ref().map(|r| r.return_bps);
+        if let Some(r) = &fold.test_result {
+            returns.push(r.return_bps);
+            match r.final_equity_atoms.cmp(&r.initial_cash_atoms) {
+                std::cmp::Ordering::Less => negative += 1,
+                std::cmp::Ordering::Equal => flat += 1,
+                std::cmp::Ordering::Greater => {}
+            }
+            *selection_counts.entry(r.id.clone()).or_insert(0) += 1;
+        }
+        regimes.push(RegimeFold {
+            fold: fold.fold, realized_market_direction: direction,
+            underlying_price_change_bps: underlying, selected_strategy: fold.selected_strategy.clone(),
+            strategy_return_bps: ret,
+        });
+    }
+    returns.sort_unstable();
+    let median = if returns.is_empty() { None } else {
+        let mid = returns.len() / 2;
+        Some(if returns.len() % 2 == 1 { returns[mid] } else {
+            returns[mid - 1].checked_add(returns[mid]).context("Median return overflow")? / 2
+        })
+    };
+    Ok(ArchiveResearchReport {
+        mode: "offline_paper_archive_research", live_orders_enabled: false,
+        source: input.source.clone(), source_id: input.source_id.clone(),
+        archive_head_sha256: input.archive_head_sha256.clone(),
+        range_end_sha256: input.range_end_sha256.clone(),
+        research_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&(input, config))?)),
+        input_bar_count: input.scenario.bars.len(), max_bar_count: MAX_RESEARCH_BARS,
+        max_fold_count: MAX_RESEARCH_FOLDS,
+        window_start_ms: prepared.bars[0].open_ms,
+        window_end_ms: prepared.bars.last().context("Empty archive research")?.close_ms,
+        worst_test_return_bps: returns.first().copied(), median_test_return_bps: median,
+        negative_test_folds: negative, flat_test_folds: flat, selection_counts,
+        market_regimes: regimes, research,
     })
 }
 

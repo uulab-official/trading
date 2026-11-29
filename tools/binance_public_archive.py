@@ -39,6 +39,7 @@ INTERVALS = {
 }
 MAX_ROWS = 100_000
 MAX_FORWARD_BARS = 2048
+MAX_RESEARCH_BARS = 8192
 MAX_BODY = 2 * 1024 * 1024
 CLOSE_GRACE_MS = 2_000
 MAX_CLOCK_SKEW_MS = 5_000
@@ -644,6 +645,41 @@ def export_forward(
         }
 
 
+def export_research(path, start_open_ms, count, template, *, expected_head):
+    """Historical research only, pinned to one fully audited archive snapshot."""
+    require(type(count) is int and 2 <= count <= MAX_RESEARCH_BARS, "invalid_research_count")
+    require(isinstance(expected_head, str) and len(expected_head) == 64, "invalid_expected_head")
+    with connection(path, readonly=True) as db:
+        db.execute("BEGIN")
+        cfg, meta, last = audit(db)
+        require(meta["head"] == expected_head, "external_checkpoint_mismatch")
+        require(last is not None, "archive_empty")
+        step = INTERVALS[cfg["interval"]]
+        require(
+            type(start_open_ms) is int
+            and cfg["start_ms"] <= start_open_ms <= last[0]
+            and start_open_ms % step == 0,
+            "invalid_research_start",
+        )
+        end = start_open_ms + (count - 1) * step
+        require(end <= last[0], "incomplete_research_range")
+        rows = db.execute(
+            "SELECT open_ms, open, high, low, close, volume, hash FROM bars "
+            "WHERE open_ms BETWEEN ? AND ? ORDER BY open_ms",
+            (start_open_ms, end),
+        ).fetchall()
+        require(len(rows) == count, "incomplete_research_range")
+        bars = [{key: row[key] for key in row.keys() if key != "hash"} for row in rows]
+        return {
+            "version": 1,
+            "source": SOURCE,
+            "source_id": digest("paper-forward-source-v1", cfg),
+            "archive_head_sha256": meta["head"],
+            "range_end_sha256": rows[-1]["hash"],
+            "scenario": scenario_from_template(cfg, bars, template),
+        }
+
+
 def read_template(path):
     with open(path, "rb") as handle:
         raw = handle.read(MAX_BODY + 1)
@@ -692,6 +728,12 @@ def main(argv=None):
     forward.add_argument("--template", type=Path, required=True)
     forward.add_argument("--expected-head")
     forward.add_argument("--max-age-ms", type=int, default=180_000)
+    research = sub.add_parser("research-export")
+    research.add_argument("archive", type=Path)
+    research.add_argument("--start-open-ms", type=int, required=True)
+    research.add_argument("--count", type=int, required=True)
+    research.add_argument("--template", type=Path, required=True)
+    research.add_argument("--expected-head", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
@@ -730,6 +772,14 @@ def main(argv=None):
                 read_template(args.template),
                 expected_head=args.expected_head,
                 max_age_ms=args.max_age_ms,
+            )
+        elif args.command == "research-export":
+            result = export_research(
+                args.archive,
+                args.start_open_ms,
+                args.count,
+                read_template(args.template),
+                expected_head=args.expected_head,
             )
         else:
             template = read_template(args.template) if args.template else None
