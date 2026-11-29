@@ -142,6 +142,7 @@ jobs:
         docker run --rm --network none trading-bot:latest ./trading-server paper-replay --help
         docker run --rm --network none trading-bot:latest ./trading-server paper-audit --help
         docker run --rm --network none trading-bot:latest ./trading-server paper-forward --help
+        docker run --rm --network none trading-bot:latest ./trading-server paper-forward-stream --help
         docker run --rm --network none trading-bot:latest ./trading-server paper-walk-forward --help
 
     - name: Verify deterministic paper replay with no network

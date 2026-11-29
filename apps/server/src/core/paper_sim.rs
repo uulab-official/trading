@@ -5,14 +5,14 @@ use anyhow::{anyhow, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::{BTreeMap, BTreeSet}, fmt::Write as _, fs, io::Read, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, fmt::Write as _, fs, io::{BufRead, Read, Write}, path::Path};
 
 use super::{
     market_units::{MarketCatalog, MarketRules, UnitError},
     models::{Candle, normalize_market_symbol},
     paper_ledger::{Action, JournalEvent, LedgerError, OrderTerms, PaperConfig, PaperLedger, Side},
     paper_risk::{Mark, RiskObservation, RiskPolicy},
-    paper_store::{JournalCheckpoint, PaperStore, MAX_EVENTS},
+    paper_store::{IncrementalPaperWriter, JournalCheckpoint, PaperStore, MAX_EVENTS},
 };
 use crate::strategy::{ma_cross::MaCrossStrategy, rsi::RsiStrategy, Signal, Strategy, StrategyBinding};
 
@@ -80,7 +80,7 @@ pub enum StrategyKind {
     Rsi { period: usize, oversold: u8, overbought: u8 },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplayBar {
     pub open_ms: u64,
@@ -415,85 +415,119 @@ fn strategy(spec: &StrategySpec, input: &ReplayInput, prepared: &Prepared) -> Re
     StrategyBinding::new(&prepared.symbol, &input.timeframe, implementation)
 }
 
-fn run_one(input: &ReplayInput, prepared: &Prepared, spec: &StrategySpec, seal_bars: bool) -> Result<Run> {
-    let mut ledger = PaperLedger::new(input.account.clone())?;
-    ledger.apply(event("risk-policy".into(), Action::ConfigureRisk(input.risk)))?;
-    let mut strategy = strategy(spec, input, prepared)?;
-    let asset = input.market.base_asset.as_str();
-    let mut pending: Option<Intent> = None;
-    let mut attempts = Vec::new();
-    let mut equity_curve = Vec::new();
-    let (mut buy_signals, mut sell_signals, mut max_dd) = (0usize, 0usize, 0u16);
-    for (index, bar) in prepared.bars.iter().enumerate() {
-        if index >= input.warmup_bars {
-            let opening = frame(asset, bar.open_ms, bar.open);
-            observe(&mut ledger, format!("bar-{index}-open"), opening.clone(), &mut max_dd)?;
-            if pending.as_ref().is_some_and(|intent| intent.due == index) {
-                let intent = pending.take().context("Missing due simulation intent")?;
-                attempts.push(execute(input, prepared, &mut ledger, index, intent, &opening)?);
-                observe(&mut ledger, format!("bar-{index}-after"), opening, &mut max_dd)?;
+struct ReplayRunner {
+    ledger: PaperLedger,
+    strategy: StrategyBinding,
+    pending: Option<Intent>,
+    attempts: Vec<Attempt>,
+    equity_curve: Vec<EquityPoint>,
+    buy_signals: usize,
+    sell_signals: usize,
+    max_dd: u16,
+    processed_bars: usize,
+}
+
+impl ReplayRunner {
+    fn new(input: &ReplayInput, prepared: &Prepared, spec: &StrategySpec) -> Result<Self> {
+        let mut ledger = PaperLedger::new(input.account.clone())?;
+        ledger.apply(event("risk-policy".into(), Action::ConfigureRisk(input.risk)))?;
+        Ok(Self {
+            ledger, strategy: strategy(spec, input, prepared)?, pending: None,
+            attempts: Vec::new(), equity_curve: Vec::new(), buy_signals: 0,
+            sell_signals: 0, max_dd: 0, processed_bars: 0,
+        })
+    }
+
+    /// Only process the new validated suffix. The caller must pin all previous
+    /// bars and parameters before reusing a runner across multiple requests.
+    fn consume(&mut self, input: &ReplayInput, prepared: &Prepared, seal_bars: bool) -> Result<()> {
+        let Self { ledger, strategy, pending, attempts, equity_curve,
+            buy_signals, sell_signals, max_dd, processed_bars } = self;
+        let asset = input.market.base_asset.as_str();
+        for (index, bar) in prepared.bars.iter().enumerate().skip(*processed_bars) {
+            if index >= input.warmup_bars {
+                let opening = frame(asset, bar.open_ms, bar.open);
+                observe(ledger, format!("bar-{index}-open"), opening.clone(), max_dd)?;
+                if pending.as_ref().is_some_and(|intent| intent.due == index) {
+                    let intent = pending.take().context("Missing due simulation intent")?;
+                    attempts.push(execute(input, prepared, ledger, index, intent, &opening)?);
+                    observe(ledger, format!("bar-{index}-after"), opening, max_dd)?;
+                }
+                equity_curve.push(observe(ledger, format!("bar-{index}-close"),
+                    frame(asset, bar.close_ms, bar.close), max_dd)?);
             }
-            equity_curve.push(observe(&mut ledger, format!("bar-{index}-close"),
-                frame(asset, bar.close_ms, bar.close), &mut max_dd)?);
-        }
-        let candle = Candle {
-            symbol: prepared.symbol.clone(), timeframe: input.timeframe.clone(),
-            timestamp: DateTime::<Utc>::from_timestamp_millis(i64::try_from(bar.open_ms)?).context("Invalid candle time")?,
-            open: bar.open as f64, high: bar.high as f64, low: bar.low as f64,
-            close: bar.close as f64, volume: bar.volume as f64,
-        };
-        let signal = strategy.on_candle(&candle)?.context("Replay strategy skipped validated candle")?;
-        // Seal the original exact decimal input, even if this bar had no fill
-        // or was used only for indicator warmup. No financial state changes.
-        if seal_bars {
-            let sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&input.bars[index])?));
-            ledger.apply(event(format!("bar-{index}-seal"), Action::SealReplayBar {
-                open_ms: bar.open_ms, sha256,
-            }))?;
-        }
-        if index < input.warmup_bars { continue; }
-        match signal {
-            Signal::Buy => buy_signals += 1,
-            Signal::Sell => sell_signals += 1,
-            Signal::Hold => {}
-        }
-        let account = ledger.snapshot()?;
-        let held = account.holdings.get(asset).map_or(0, |holding| holding.lots);
-        if pending.is_none() {
-            let side_lots = match signal {
-                Signal::Buy if held == 0 && !account.buys_halted => Some((Side::Buy, input.execution.buy_lots)),
-                Signal::Sell if held > 0 => Some((Side::Sell, held)),
-                _ => None,
+            let candle = Candle {
+                symbol: prepared.symbol.clone(), timeframe: input.timeframe.clone(),
+                timestamp: DateTime::<Utc>::from_timestamp_millis(i64::try_from(bar.open_ms)?).context("Invalid candle time")?,
+                open: bar.open as f64, high: bar.high as f64, low: bar.low as f64,
+                close: bar.close as f64, volume: bar.volume as f64,
             };
-            if let Some((side, lots)) = side_lots {
-                pending = Some(Intent {
-                    side, lots, signal_ms: bar.close_ms, signal_price: bar.close,
-                    due: index.checked_add(input.execution.delay_bars).context("Intent delay overflow")?,
-                });
+            let signal = strategy.on_candle(&candle)?.context("Replay strategy skipped validated candle")?;
+            // Seal the original exact decimal input, even if this bar had no fill
+            // or was used only for indicator warmup. No financial state changes.
+            if seal_bars {
+                let sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&input.bars[index])?));
+                ledger.apply(event(format!("bar-{index}-seal"), Action::SealReplayBar {
+                    open_ms: bar.open_ms, sha256,
+                }))?;
+            }
+            if index < input.warmup_bars { continue; }
+            match signal {
+                Signal::Buy => *buy_signals += 1,
+                Signal::Sell => *sell_signals += 1,
+                Signal::Hold => {}
+            }
+            let account = ledger.snapshot()?;
+            let held = account.holdings.get(asset).map_or(0, |holding| holding.lots);
+            if pending.is_none() {
+                let side_lots = match signal {
+                    Signal::Buy if held == 0 && !account.buys_halted => Some((Side::Buy, input.execution.buy_lots)),
+                    Signal::Sell if held > 0 => Some((Side::Sell, held)),
+                    _ => None,
+                };
+                if let Some((side, lots)) = side_lots {
+                    *pending = Some(Intent {
+                        side, lots, signal_ms: bar.close_ms, signal_price: bar.close,
+                        due: index.checked_add(input.execution.delay_bars).context("Intent delay overflow")?,
+                    });
+                }
             }
         }
+        *processed_bars = prepared.bars.len();
+        ensure!(ledger.journal().len() <= MAX_EVENTS as usize, "Replay journal capacity exceeded");
+        Ok(())
     }
-    if let Some(intent) = pending {
-        attempts.push(Attempt { side: intent.side, signal_ms: intent.signal_ms,
-            execution_ms: None, requested_lots: intent.lots, filled_lots: 0,
-            fill_price_atoms_per_lot: None, fee_atoms: 0, status: if seal_bars { AttemptStatus::AwaitingNextBar } else { AttemptStatus::Expired } });
+
+    fn report(&self, input: &ReplayInput, spec: &StrategySpec, seal_bars: bool) -> Result<StrategyReport> {
+        let mut attempts = self.attempts.clone();
+        if let Some(intent) = self.pending.as_ref() {
+            attempts.push(Attempt { side: intent.side, signal_ms: intent.signal_ms,
+                execution_ms: None, requested_lots: intent.lots, filled_lots: 0,
+                fill_price_atoms_per_lot: None, fee_atoms: 0, status: if seal_bars { AttemptStatus::AwaitingNextBar } else { AttemptStatus::Expired } });
+        }
+        ensure!(self.ledger.journal().len() <= MAX_EVENTS as usize, "Replay journal capacity exceeded");
+        let account = self.ledger.snapshot()?;
+        let last = account.risk.as_ref().and_then(|risk| risk.last_report.as_ref()).context("No evaluation sample")?;
+        let fees_atoms = attempts.iter().try_fold(0u64, |total, a| total.checked_add(a.fee_atoms).context("Report fee overflow"))?;
+        Ok(StrategyReport {
+            id: spec.id.clone(), initial_cash_atoms: input.account.initial_cash,
+            final_cash_atoms: account.cash, final_equity_atoms: last.equity,
+            realized_pnl_atoms: account.realized_pnl, unrealized_pnl_atoms: last.unrealized_pnl,
+            return_bps: (i128::from(last.equity) - i128::from(input.account.initial_cash)) * 10_000 / i128::from(input.account.initial_cash),
+            max_sampled_drawdown_bps: self.max_dd, fees_atoms,
+            fills: attempts.iter().filter(|a| a.filled_lots > 0).count(),
+            buy_signals: self.buy_signals, sell_signals: self.sell_signals, buys_halted: account.buys_halted,
+            remaining_lots: account.holdings.get(&input.market.base_asset).map_or(0, |h| h.lots),
+            journal_events: self.ledger.journal().len(), attempts, equity_curve: self.equity_curve.clone(),
+        })
     }
-    ensure!(ledger.journal().len() <= MAX_EVENTS as usize, "Replay journal capacity exceeded");
-    let account = ledger.snapshot()?;
-    let last = account.risk.as_ref().and_then(|risk| risk.last_report.as_ref()).context("No evaluation sample")?;
-    let fees_atoms = attempts.iter().try_fold(0u64, |total, a| total.checked_add(a.fee_atoms).context("Report fee overflow"))?;
-    let report = StrategyReport {
-        id: spec.id.clone(), initial_cash_atoms: input.account.initial_cash,
-        final_cash_atoms: account.cash, final_equity_atoms: last.equity,
-        realized_pnl_atoms: account.realized_pnl, unrealized_pnl_atoms: last.unrealized_pnl,
-        return_bps: (i128::from(last.equity) - i128::from(input.account.initial_cash)) * 10_000 / i128::from(input.account.initial_cash),
-        max_sampled_drawdown_bps: max_dd, fees_atoms,
-        fills: attempts.iter().filter(|a| a.filled_lots > 0).count(),
-        buy_signals, sell_signals, buys_halted: account.buys_halted,
-        remaining_lots: account.holdings.get(asset).map_or(0, |h| h.lots),
-        journal_events: ledger.journal().len(), attempts, equity_curve,
-    };
-    Ok(Run { report, ledger })
+}
+
+fn run_one(input: &ReplayInput, prepared: &Prepared, spec: &StrategySpec, seal_bars: bool) -> Result<Run> {
+    let mut runner = ReplayRunner::new(input, prepared, spec)?;
+    runner.consume(input, prepared, seal_bars)?;
+    let report = runner.report(input, spec, seal_bars)?;
+    Ok(Run { report, ledger: runner.ledger })
 }
 
 fn experiment(input: &ReplayInput) -> Result<(ReplayReport, Vec<Run>)> {
@@ -1055,6 +1089,167 @@ pub async fn forward(
         input_bar_count: input.scenario.bars.len(), max_bar_count: MAX_FORWARD_BARS,
         replay, accounts,
     })
+}
+
+
+struct StreamAccount {
+    runner: ReplayRunner,
+    writer: IncrementalPaperWriter,
+    checkpoint: JournalCheckpoint,
+}
+
+/// A connection-pinned, bounded offline paper session. After the initial
+/// full verified reconstruction, only new candles advance strategy state and
+/// only new economic events are appended. Each input still supplies and
+/// validates the exact full bar prefix. No broker or network integration.
+pub struct ForwardStream {
+    session: String,
+    bars: Vec<ReplayBar>,
+    archive_head: String,
+    accounts: Vec<StreamAccount>,
+    poisoned: bool,
+}
+
+impl ForwardStream {
+    /// Full verification on process startup or restart; reuse existing
+    /// forward recovery semantics. No cached disk state is trusted.
+    pub async fn start(
+        input: &ForwardInput, directory: &Path, initialize: bool,
+    ) -> Result<(Self, ForwardReport)> {
+        let mode = if initialize { ForwardMode::Initialize } else { ForwardMode::Advance };
+        let report = forward(input, directory, mode).await?;
+        let prepared = prepare_bounded(&input.scenario, MAX_FORWARD_BARS)?;
+        let mut accounts = Vec::with_capacity(report.accounts.len());
+        for (index, spec) in input.scenario.strategies.iter().enumerate() {
+            let mut runner = ReplayRunner::new(&input.scenario, &prepared, spec)?;
+            runner.consume(&input.scenario, &prepared, true)?;
+            ensure!(runner.report(&input.scenario, spec, true)? == report.replay.results[index],
+                "Initial incremental strategy reconstruction differs");
+            let checkpoint = report.accounts[index].checkpoint.clone();
+            let path = forward_path(directory, &spec.id);
+            let mut writer = PaperStore::open_with_checkpoint(&path, &checkpoint.ledger_id,
+                input.scenario.account.clone(), checkpoint.clone()).await?
+                .into_incremental().await?;
+            let verified = writer.checked_state().await?;
+            ensure!(verified.checkpoint == checkpoint && verified.account == runner.ledger.snapshot()?,
+                "Initial incremental account reconstruction differs");
+            accounts.push(StreamAccount { runner, writer, checkpoint });
+        }
+        Ok((Self {
+            session: report.session_sha256.clone(), bars: input.scenario.bars.clone(),
+            archive_head: input.archive_head_sha256.clone(), accounts, poisoned: false,
+        }, report))
+    }
+
+    /// Any failed/canceled advance invalidates this session. The caller must
+    /// stop and reopen via the full deterministic path; never silently reset.
+    pub async fn advance(&mut self, input: &ForwardInput) -> Result<ForwardReport> {
+        ensure!(!self.poisoned, "Forward stream invalidated; reopen and audit");
+        self.poisoned = true;
+        let report = self.advance_inner(input).await?;
+        self.poisoned = false;
+        Ok(report)
+    }
+
+    async fn advance_inner(&mut self, input: &ForwardInput) -> Result<ForwardReport> {
+        ensure!(forward_session(input)? == self.session, "Forward stream session changed");
+        ensure!(input.scenario.bars.starts_with(&self.bars), "Forward stream input prefix changed or regressed");
+        if input.scenario.bars.len() == self.bars.len() {
+            ensure!(input.archive_head_sha256 == self.archive_head, "Forward stream archive head changed without new bars");
+        }
+        // The supervisor supplies exactly the last successful report's floors.
+        // A restarted process may use older prefix floors through start().
+        if !input.trusted_checkpoints.is_empty() {
+            ensure!(input.trusted_checkpoints.len() == self.accounts.len()
+                && self.accounts.iter().all(|account| input.trusted_checkpoints.contains(&account.checkpoint)),
+                "Forward stream checkpoint set differs from previous report");
+        }
+        let prepared = prepare_bounded(&input.scenario, MAX_FORWARD_BARS)?;
+        // Verify every account before advancing any strategy or writing events.
+        for account in &mut self.accounts {
+            let state = account.writer.checked_state().await?;
+            ensure!(state.checkpoint == account.checkpoint
+                && state.account == account.runner.ledger.snapshot()?,
+                "Forward stream account changed before advance");
+        }
+        let mut results = Vec::with_capacity(self.accounts.len());
+        // All candidates must validate the entire suffix before any DB changes.
+        for (account, spec) in self.accounts.iter_mut().zip(&input.scenario.strategies) {
+            account.runner.consume(&input.scenario, &prepared, true)?;
+            results.push(account.runner.report(&input.scenario, spec, true)?);
+        }
+        let mut accounts = Vec::with_capacity(self.accounts.len());
+        for (account, spec) in self.accounts.iter_mut().zip(&input.scenario.strategies) {
+            let previous = usize::try_from(account.checkpoint.head.sequence)?;
+            let suffix = account.runner.ledger.journal().get(previous..)
+                .context("Forward stream journal regressed")?;
+            if !suffix.is_empty() {
+                let receipt = account.writer.append(&account.checkpoint, suffix).await?;
+                account.checkpoint = receipt.current_head;
+            }
+            let state = account.writer.checked_state().await?;
+            ensure!(state.checkpoint == account.checkpoint
+                && state.account == account.runner.ledger.snapshot()?,
+                "Forward stream committed account differs");
+            accounts.push(AuditedAccount {
+                strategy_id: spec.id.clone(), checkpoint: account.checkpoint.clone(),
+                remaining_event_capacity: MAX_EVENTS - account.checkpoint.head.sequence,
+            });
+        }
+        let replay = ReplayReport {
+            mode: "offline_paper_forward_reconstruction", scenario_sha256: prepared.fingerprint,
+            base_asset: input.scenario.market.base_asset.clone(),
+            quote_asset: input.scenario.account.quote_asset.clone(),
+            quote_scale: input.scenario.quote_scale,
+            evaluation_start_ms: prepared.bars[input.scenario.warmup_bars].open_ms,
+            evaluation_end_ms: prepared.bars.last().context("Empty forward input")?.close_ms,
+            warmup_bars: input.scenario.warmup_bars, results,
+        };
+        self.bars = input.scenario.bars.clone();
+        self.archive_head = input.archive_head_sha256.clone();
+        Ok(ForwardReport {
+            mode: "offline_paper_forward", max_event_count: MAX_EVENTS, live_orders_enabled: false,
+            source: input.source.clone(), source_id: input.source_id.clone(),
+            archive_head_sha256: input.archive_head_sha256.clone(), session_sha256: self.session.clone(),
+            input_bar_count: self.bars.len(), max_bar_count: MAX_FORWARD_BARS, replay, accounts,
+        })
+    }
+
+    pub async fn close(self) {
+        for account in self.accounts { account.writer.close().await; }
+    }
+}
+
+/// Fixed local NDJSON protocol: one bounded complete ForwardInput per line,
+/// one compact ForwardReport per accepted line. An invalid request terminates
+/// the process. Only the first request may initialize a new directory.
+pub async fn run_forward_stream<R: BufRead, W: Write>(
+    directory: &Path, initialize: bool, mut reader: R, mut writer: W,
+) -> Result<()> {
+    let mut stream: Option<ForwardStream> = None;
+    let result: Result<()> = async {
+        loop {
+            let mut line = Vec::new();
+            let count = (&mut reader).take(MAX_FORWARD_INPUT_BYTES + 2).read_until(b'\n', &mut line)?;
+            if count == 0 { break; }
+            ensure!(line.last() == Some(&b'\n') && line.len() as u64 <= MAX_FORWARD_INPUT_BYTES + 1,
+                "Invalid or oversized forward stream request");
+            let input: ForwardInput = serde_json::from_slice(&line).context("Invalid forward stream input")?;
+            let report = if let Some(active) = &mut stream {
+                active.advance(&input).await?
+            } else {
+                let (active, report) = ForwardStream::start(&input, directory, initialize).await?;
+                stream = Some(active);
+                report
+            };
+            serde_json::to_writer(&mut writer, &report)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+        Ok(())
+    }.await;
+    if let Some(active) = stream { active.close().await; }
+    result
 }
 
 pub fn forward_html(report: &ForwardReport) -> Result<String> {

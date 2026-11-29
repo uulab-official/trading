@@ -128,6 +128,7 @@ class CoverageWorkflowTests(unittest.TestCase):
                 ["paper-replay"],
                 ["paper-audit"],
                 ["paper-forward"],
+                ["paper-forward-stream"],
                 ["paper-walk-forward"],
             )
         ]

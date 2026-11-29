@@ -50,6 +50,13 @@ enum Cli {
         #[arg(long)]
         html: bool,
     },
+    /// Persistent local NDJSON closed-bar simulation; no broker or network.
+    PaperForwardStream {
+        #[arg(long)]
+        output_dir: std::path::PathBuf,
+        #[arg(long)]
+        initialize: bool,
+    },
     /// Verify persisted historical accounts without changing them.
     PaperAudit {
         #[arg(long)]
@@ -126,6 +133,10 @@ async fn main() -> Result<()> {
             } else {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
+        }
+        Cli::PaperForwardStream { output_dir, initialize } => {
+            core::paper_sim::run_forward_stream(&output_dir, initialize,
+                std::io::stdin().lock(), std::io::stdout().lock()).await?;
         }
         Cli::PaperAudit { input, output_dir, html } => {
             let input = core::paper_sim::read_input(&input)?;
@@ -303,6 +314,7 @@ mod tests {
             Some("paper-replay"),
             Some("paper-audit"),
             Some("paper-forward"),
+            Some("paper-forward-stream"),
             Some("paper-walk-forward"),
         ] {
             let mut arguments = vec!["trading-server"];
