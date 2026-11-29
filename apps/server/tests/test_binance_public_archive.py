@@ -244,9 +244,7 @@ class BinanceArchiveTests(unittest.TestCase):
         head = self.state()["head_sha256"]
         template = self.forward_template()
         Path(f"{self.path}.STOP").touch()
-        result = archive.export_research(
-            self.path, START + STEP, 300, template, expected_head=head
-        )
+        result = archive.export_research(self.path, START + STEP, 300, template, expected_head=head)
         self.assertEqual(len(result["scenario"]["bars"]), 300)
         self.assertEqual(result["scenario"]["bars"][0]["open_ms"], START + STEP)
         self.assertEqual(result["archive_head_sha256"], head)
