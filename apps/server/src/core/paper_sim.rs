@@ -214,10 +214,6 @@ fn valid_name(name: &str) -> bool {
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
-fn prepare(input: &ReplayInput) -> Result<Prepared> {
-    prepare_bounded(input, MAX_BARS)
-}
-
 fn prepare_bounded(input: &ReplayInput, max_bars: usize) -> Result<Prepared> {
     ensure!(input.version == 1, "Unsupported replay version");
     PaperLedger::new(input.account.clone())?;
