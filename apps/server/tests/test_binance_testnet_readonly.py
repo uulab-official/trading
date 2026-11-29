@@ -23,8 +23,12 @@ SECRET = "B" * 64
 
 def account():
     return {
-        "accountType": "SPOT", "uid": 123456789, "updateTime": NOW - 1000,
-        "canTrade": True, "canWithdraw": False, "canDeposit": True,
+        "accountType": "SPOT",
+        "uid": 123456789,
+        "updateTime": NOW - 1000,
+        "canTrade": True,
+        "canWithdraw": False,
+        "canDeposit": True,
         "balances": [
             {"asset": "USDT", "free": "100.000", "locked": "2.5"},
             {"asset": "BTC", "free": "0.00000001", "locked": "0"},
@@ -34,21 +38,42 @@ def account():
 
 
 def orders():
-    return [{
-        "symbol": "BTCUSDT", "orderId": 15, "clientOrderId": "private-client-id",
-        "side": "BUY", "type": "LIMIT", "status": "PARTIALLY_FILLED",
-        "price": "20.00", "origQty": "2", "executedQty": "1",
-        "cummulativeQuoteQty": "20", "stopPrice": "0", "icebergQty": "0",
-        "time": NOW - 3000, "updateTime": NOW - 2000,
-    }]
+    return [
+        {
+            "symbol": "BTCUSDT",
+            "orderId": 15,
+            "clientOrderId": "private-client-id",
+            "side": "BUY",
+            "type": "LIMIT",
+            "status": "PARTIALLY_FILLED",
+            "price": "20.00",
+            "origQty": "2",
+            "executedQty": "1",
+            "cummulativeQuoteQty": "20",
+            "stopPrice": "0",
+            "icebergQty": "0",
+            "time": NOW - 3000,
+            "updateTime": NOW - 2000,
+        }
+    ]
 
 
 def trades():
-    return [{
-        "symbol": "BTCUSDT", "id": 50, "orderId": 15, "price": "20", "qty": "1.0",
-        "quoteQty": "20", "commission": "0.0001", "commissionAsset": "BTC",
-        "time": NOW - 2000, "isBuyer": True, "isMaker": False,
-    }]
+    return [
+        {
+            "symbol": "BTCUSDT",
+            "id": 50,
+            "orderId": 15,
+            "price": "20",
+            "qty": "1.0",
+            "quoteQty": "20",
+            "commission": "0.0001",
+            "commissionAsset": "BTC",
+            "time": NOW - 2000,
+            "isBuyer": True,
+            "isMaker": False,
+        }
+    ]
 
 
 class Response:

@@ -36,8 +36,13 @@ AMOUNT = re.compile(r"[0-9]{1,32}(?:\.[0-9]{1,18})?\Z")
 KEY = re.compile(r"[A-Za-z0-9]{16,256}\Z")
 OPEN_STATUSES = ("NEW", "PARTIALLY_FILLED", "PENDING_NEW", "PENDING_CANCEL")
 ORDER_TYPES = (
-    "LIMIT", "MARKET", "STOP_LOSS", "STOP_LOSS_LIMIT",
-    "TAKE_PROFIT", "TAKE_PROFIT_LIMIT", "LIMIT_MAKER",
+    "LIMIT",
+    "MARKET",
+    "STOP_LOSS",
+    "STOP_LOSS_LIMIT",
+    "TAKE_PROFIT",
+    "TAKE_PROFIT_LIMIT",
+    "LIMIT_MAKER",
 )
 
 
@@ -51,8 +56,9 @@ def require(condition, reason):
 
 
 def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-                      allow_nan=False).encode("ascii")
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("ascii")
 
 
 def unique_object(pairs):
@@ -129,11 +135,13 @@ def timestamp(value, observed_ms, *, allow_zero=False):
 def normalize_balances(rows):
     result = []
     for row in object_list(rows, MAX_BALANCES):
-        result.append({
-            "asset": asset(row["asset"]),
-            "free": amount(row["free"]),
-            "locked": amount(row["locked"]),
-        })
+        result.append(
+            {
+                "asset": asset(row["asset"]),
+                "free": amount(row["free"]),
+                "locked": amount(row["locked"]),
+            }
+        )
     result = unique_sorted(result, "asset")
     return [row for row in result if row["free"] != "0" or row["locked"] != "0"]
 
@@ -143,8 +151,9 @@ def normalize_account(raw, secret, observed_ms):
     uid = integer(raw["uid"], 1)
     # A keyed reference avoids saving the raw account UID or API key. A key
     # rotation deliberately requires a new independently reviewed baseline.
-    reference = hmac.new(secret.encode("ascii"), f"paper-testnet-uid-v1:{uid}".encode("ascii"),
-                         hashlib.sha256).hexdigest()
+    reference = hmac.new(
+        secret.encode("ascii"), f"paper-testnet-uid-v1:{uid}".encode("ascii"), hashlib.sha256
+    ).hexdigest()
     return {
         "account_ref": reference,
         "account_update_ms": timestamp(raw["updateTime"], observed_ms, allow_zero=True),
@@ -170,20 +179,22 @@ def normalize_orders(rows, requested_symbol, observed_ms):
         created = timestamp(row["time"], observed_ms)
         updated = timestamp(row["updateTime"], observed_ms)
         require(created <= updated, "regressing_order_time")
-        result.append({
-            "order_id": integer(row["orderId"]),
-            "side": enum(row["side"], ("BUY", "SELL")),
-            "type": enum(row["type"], ORDER_TYPES),
-            "status": status,
-            "price": amount(row["price"]),
-            "original_qty": original,
-            "filled_qty": filled,
-            "cumulative_quote_qty": amount(row["cummulativeQuoteQty"]),
-            "stop_price": amount(row["stopPrice"]),
-            "iceberg_qty": amount(row["icebergQty"]),
-            "created_ms": created,
-            "updated_ms": updated,
-        })
+        result.append(
+            {
+                "order_id": integer(row["orderId"]),
+                "side": enum(row["side"], ("BUY", "SELL")),
+                "type": enum(row["type"], ORDER_TYPES),
+                "status": status,
+                "price": amount(row["price"]),
+                "original_qty": original,
+                "filled_qty": filled,
+                "cumulative_quote_qty": amount(row["cummulativeQuoteQty"]),
+                "stop_price": amount(row["stopPrice"]),
+                "iceberg_qty": amount(row["icebergQty"]),
+                "created_ms": created,
+                "updated_ms": updated,
+            }
+        )
     return unique_sorted(result, "order_id")
 
 
@@ -191,18 +202,20 @@ def normalize_trades(rows, requested_symbol, observed_ms, limit):
     result = []
     for row in object_list(rows, limit):
         require(row["symbol"] == requested_symbol, "trade_symbol_mismatch")
-        result.append({
-            "trade_id": integer(row["id"]),
-            "order_id": integer(row["orderId"]),
-            "price": amount(row["price"], positive=True),
-            "qty": amount(row["qty"], positive=True),
-            "quote_qty": amount(row["quoteQty"], positive=True),
-            "fee": amount(row["commission"]),
-            "fee_asset": asset(row["commissionAsset"]),
-            "time_ms": timestamp(row["time"], observed_ms),
-            "buyer": boolean(row["isBuyer"]),
-            "maker": boolean(row["isMaker"]),
-        })
+        result.append(
+            {
+                "trade_id": integer(row["id"]),
+                "order_id": integer(row["orderId"]),
+                "price": amount(row["price"], positive=True),
+                "qty": amount(row["qty"], positive=True),
+                "quote_qty": amount(row["quoteQty"], positive=True),
+                "fee": amount(row["commission"]),
+                "fee_asset": asset(row["commissionAsset"]),
+                "time_ms": timestamp(row["time"], observed_ms),
+                "buyer": boolean(row["isBuyer"]),
+                "maker": boolean(row["isMaker"]),
+            }
+        )
     return unique_sorted(result, "trade_id")
 
 
@@ -238,8 +251,9 @@ class TestnetReader:
             params["recvWindow"] = 5000
             params["timestamp"] = integer(self.clock(), 1)
             query = urlencode(params)
-            signature = hmac.new(self.secret.encode("ascii"), query.encode("ascii"),
-                                 hashlib.sha256).hexdigest()
+            signature = hmac.new(
+                self.secret.encode("ascii"), query.encode("ascii"), hashlib.sha256
+            ).hexdigest()
             query += "&signature=" + signature
             headers["X-MBX-APIKEY"] = self.key
         else:
@@ -264,16 +278,19 @@ class TestnetReader:
         require(isinstance(raw, dict), "invalid_testnet_clock")
         server = integer(raw["serverTime"], 1)
         require(after - before <= 5000, "testnet_clock_latency")
-        require(before - MAX_CLOCK_SKEW_MS <= server <= after + MAX_CLOCK_SKEW_MS,
-                "testnet_clock_skew")
+        require(
+            before - MAX_CLOCK_SKEW_MS <= server <= after + MAX_CLOCK_SKEW_MS, "testnet_clock_skew"
+        )
         return after
 
     def round(self, requested_symbol, limit):
         account = normalize_account(self.get("account"), self.secret, self.clock())
-        orders = normalize_orders(self.get("openOrders", requested_symbol), requested_symbol,
-                                  self.clock())
-        trades = normalize_trades(self.get("myTrades", requested_symbol, limit), requested_symbol,
-                                  self.clock(), limit)
+        orders = normalize_orders(
+            self.get("openOrders", requested_symbol), requested_symbol, self.clock()
+        )
+        trades = normalize_trades(
+            self.get("myTrades", requested_symbol, limit), requested_symbol, self.clock(), limit
+        )
         return {**account, "open_orders": orders, "recent_trades": trades}
 
     def capture(self, requested_symbol, limit=MAX_TRADES):
@@ -305,16 +322,37 @@ class TestnetReader:
 def validate_snapshot(data):
     """Strict schema of retained evidence; local files do not prove authentication."""
     fields = {
-        "version", "mode", "live_orders_enabled", "safe_to_submit", "key_permissions_verified",
-        "history_complete", "atomic_broker_snapshot", "observation", "symbol", "trade_limit",
-        "started_ms", "finished_ms", "account_ref", "account_update_ms", "account_flags",
-        "balances", "open_orders", "recent_trades",
+        "version",
+        "mode",
+        "live_orders_enabled",
+        "safe_to_submit",
+        "key_permissions_verified",
+        "history_complete",
+        "atomic_broker_snapshot",
+        "observation",
+        "symbol",
+        "trade_limit",
+        "started_ms",
+        "finished_ms",
+        "account_ref",
+        "account_update_ms",
+        "account_flags",
+        "balances",
+        "open_orders",
+        "recent_trades",
     }
     require(isinstance(data, dict) and set(data) == fields, "invalid_snapshot_schema")
-    require(type(data["version"]) is int and data["version"] == 1 and data["mode"] == MODE,
-            "wrong_snapshot_mode")
-    for field in ("live_orders_enabled", "safe_to_submit", "key_permissions_verified",
-                  "history_complete", "atomic_broker_snapshot"):
+    require(
+        type(data["version"]) is int and data["version"] == 1 and data["mode"] == MODE,
+        "wrong_snapshot_mode",
+    )
+    for field in (
+        "live_orders_enabled",
+        "safe_to_submit",
+        "key_permissions_verified",
+        "history_complete",
+        "atomic_broker_snapshot",
+    ):
         require(data[field] is False, "invalid_snapshot_safety_flag")
     require(data["observation"] == "two_equal_normalized_reads", "invalid_observation")
     requested_symbol = symbol(data["symbol"])
@@ -325,33 +363,57 @@ def validate_snapshot(data):
     digest(data["account_ref"])
     timestamp(data["account_update_ms"], end, allow_zero=True)
     flags = data["account_flags"]
-    require(isinstance(flags, dict) and set(flags) == {"canTrade", "canWithdraw", "canDeposit"},
-            "invalid_account_flags")
+    require(
+        isinstance(flags, dict) and set(flags) == {"canTrade", "canWithdraw", "canDeposit"},
+        "invalid_account_flags",
+    )
     for value in flags.values():
         boolean(value)
     require(normalize_balances(data["balances"]) == data["balances"], "noncanonical_balances")
     orders = []
     for row in object_list(data["open_orders"], MAX_ORDERS):
-        orders.append({
-            "symbol": requested_symbol, "orderId": row["order_id"], "side": row["side"],
-            "type": row["type"], "status": row["status"], "price": row["price"],
-            "origQty": row["original_qty"], "executedQty": row["filled_qty"],
-            "cummulativeQuoteQty": row["cumulative_quote_qty"], "stopPrice": row["stop_price"],
-            "icebergQty": row["iceberg_qty"], "time": row["created_ms"],
-            "updateTime": row["updated_ms"],
-        })
-    require(normalize_orders(orders, requested_symbol, end) == data["open_orders"],
-            "noncanonical_orders")
+        orders.append(
+            {
+                "symbol": requested_symbol,
+                "orderId": row["order_id"],
+                "side": row["side"],
+                "type": row["type"],
+                "status": row["status"],
+                "price": row["price"],
+                "origQty": row["original_qty"],
+                "executedQty": row["filled_qty"],
+                "cummulativeQuoteQty": row["cumulative_quote_qty"],
+                "stopPrice": row["stop_price"],
+                "icebergQty": row["iceberg_qty"],
+                "time": row["created_ms"],
+                "updateTime": row["updated_ms"],
+            }
+        )
+    require(
+        normalize_orders(orders, requested_symbol, end) == data["open_orders"],
+        "noncanonical_orders",
+    )
     trades = []
     for row in object_list(data["recent_trades"], limit):
-        trades.append({
-            "symbol": requested_symbol, "id": row["trade_id"], "orderId": row["order_id"],
-            "price": row["price"], "qty": row["qty"], "quoteQty": row["quote_qty"],
-            "commission": row["fee"], "commissionAsset": row["fee_asset"],
-            "time": row["time_ms"], "isBuyer": row["buyer"], "isMaker": row["maker"],
-        })
-    require(normalize_trades(trades, requested_symbol, end, limit) == data["recent_trades"],
-            "noncanonical_trades")
+        trades.append(
+            {
+                "symbol": requested_symbol,
+                "id": row["trade_id"],
+                "orderId": row["order_id"],
+                "price": row["price"],
+                "qty": row["qty"],
+                "quoteQty": row["quote_qty"],
+                "commission": row["fee"],
+                "commissionAsset": row["fee_asset"],
+                "time": row["time_ms"],
+                "isBuyer": row["buyer"],
+                "isMaker": row["maker"],
+            }
+        )
+    require(
+        normalize_trades(trades, requested_symbol, end, limit) == data["recent_trades"],
+        "noncanonical_trades",
+    )
     return data
 
 
@@ -368,17 +430,24 @@ def delta_counts(expected, observed, key):
 def compare(expected, observed, *, clock=now_ms, max_age_ms=120_000):
     expected = validate_snapshot(expected)
     observed = validate_snapshot(observed)
-    require(all(expected[key] == observed[key] for key in ("account_ref", "symbol", "trade_limit")),
-            "account_or_scope_mismatch")
-    require(expected["finished_ms"] <= observed["started_ms"], "overlapping_or_reversed_observations")
-    require(expected["account_update_ms"] <= observed["account_update_ms"], "account_time_regressed")
+    require(
+        all(expected[key] == observed[key] for key in ("account_ref", "symbol", "trade_limit")),
+        "account_or_scope_mismatch",
+    )
+    require(
+        expected["finished_ms"] <= observed["started_ms"], "overlapping_or_reversed_observations"
+    )
+    require(
+        expected["account_update_ms"] <= observed["account_update_ms"], "account_time_regressed"
+    )
     age = integer(clock(), 1) - observed["finished_ms"]
     require(0 <= age <= integer(max_age_ms, 1000, 600_000), "stale_or_future_observation")
     findings = {
         "balances": delta_counts(expected["balances"], observed["balances"], "asset"),
         "open_orders": delta_counts(expected["open_orders"], observed["open_orders"], "order_id"),
-        "recent_trades": delta_counts(expected["recent_trades"], observed["recent_trades"],
-                                      "trade_id"),
+        "recent_trades": delta_counts(
+            expected["recent_trades"], observed["recent_trades"], "trade_id"
+        ),
     }
     changed_flags = expected["account_flags"] != observed["account_flags"]
     matches = not changed_flags and not any(any(group.values()) for group in findings.values())
@@ -406,8 +475,9 @@ def read_snapshot(path, expected_hash=None):
         raw = handle.read(MAX_FILE + 1)
     require(len(raw) <= MAX_FILE, "oversized_snapshot")
     if expected_hash is not None:
-        require(hashlib.sha256(raw).hexdigest() == digest(expected_hash),
-                "snapshot_digest_mismatch")
+        require(
+            hashlib.sha256(raw).hexdigest() == digest(expected_hash), "snapshot_digest_mismatch"
+        )
     result = validate_snapshot(decode(raw))
     require(canonical(result) == raw, "noncanonical_snapshot")
     return result
@@ -456,8 +526,10 @@ def main(argv=None):
     try:
         if args.command == "capture":
             require(not os.path.lexists(args.output), "snapshot_destination_exists")
-            reader = TestnetReader(os.environ.get("BINANCE_TESTNET_API_KEY"),
-                                   os.environ.get("BINANCE_TESTNET_API_SECRET"))
+            reader = TestnetReader(
+                os.environ.get("BINANCE_TESTNET_API_KEY"),
+                os.environ.get("BINANCE_TESTNET_API_SECRET"),
+            )
             result = validate_snapshot(reader.capture(args.symbol, args.trade_limit))
             receipt = {
                 "mode": MODE,
