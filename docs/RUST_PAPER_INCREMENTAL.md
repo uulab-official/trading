@@ -39,3 +39,39 @@ but does not implement unbounded or compacted journals. No measured
 production throughput claim. No exchange connection or live execution.
 
 Tests: `cargo test --locked --test paper_incremental_test`.
+
+## Persistent strategy execution and Python supervision
+
+`paper-forward-stream --output-dir /private/accounts [--initialize]` accepts
+one compact, newline-delimited ForwardInput JSON object on stdin at a time,
+and emits exactly one ForwardReport JSON line per success. Initialization
+is permitted only for the first request. The process first reconstructs
+and verifies all prior state using the ordinary forward path. Later inputs
+must extend the exact previous bar prefix and immutable scenario identity.
+If checkpoints are supplied, they must exactly match the last successful
+report in the running process. Prior indicator cursors, unfilled delayed
+intents, risk state and report aggregates are retained in memory. Only new
+bars run the strategy and only new accepted events reach SQLite. A failed
+request terminates the stream; no successful response is invented. Accounts
+are still independently atomic, not a distributed transaction.
+
+To opt into the persistent child, add `--incremental` to the existing
+`tools/binance_paper_forward_supervisor.py` arguments (use the existing
+documented one-shot initialization first, or pass it to initialization).
+The supervisor uses an empty inherited environment, fixed executable and
+subcommand, bounded NDJSON request/response sizes, and a 180-second
+monotonic deadline covering each exchange. It inherits the owner lock
+descriptor into the child; if the supervisor dies while a request is
+processing, the child still prevents another supervisor from owning the
+same session until it exits. Failed/ambiguous exchanges kill the child,
+latch the existing supervisor failure state and require full reviewed
+recovery. Ordinary one-shot replay and audit remain available.
+
+The full bar prefix is still exported and validated each cycle, and the
+existing 2,048-bar / 16,384-event limits remain. The new route eliminates
+replaying old strategy transitions and economic events within a healthy
+process, not all O(history) costs. It retains historical events/orders
+and full reports in memory. Restart always uses full verification, not
+a trusted disk snapshot. The local 339-hour synthetic recovery lab now
+exercises the persistent child and a simultaneous read-only deep audit.
+No actual market uptime or throughput is claimed.

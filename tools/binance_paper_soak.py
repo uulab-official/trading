@@ -260,10 +260,9 @@ def follows(previous, current):
     if (bars == 0) != (older["archive_head"] == newer["archive_head"]):
         return False
     for left, right in zip(older["accounts"], newer["accounts"]):
-        if (
-            right["sequence"] - left["sequence"] < bars
-            or (right["sequence"] == left["sequence"]) != (right["hash"] == left["hash"])
-        ):
+        if right["sequence"] - left["sequence"] < bars or (
+            right["sequence"] == left["sequence"]
+        ) != (right["hash"] == left["hash"]):
             return False
     return True
 
@@ -368,7 +367,9 @@ def audit(db, cfg):
         seq = coverage.count + 1
         require(seq <= MAX_SAMPLES and row["seq"] == seq, "soak_sequence_gap")
         require(isinstance(row["payload"], str), "oversized_soak_sample")
-        sample = valid_sample(cfg, json.loads(row["payload"], object_pairs_hook=archive.unique_object))
+        sample = valid_sample(
+            cfg, json.loads(row["payload"], object_pairs_hook=archive.unique_object)
+        )
         require(archive.canonical(sample) == row["payload"], "noncanonical_soak_sample")
         head = archive.digest("paper-soak-sample-v1", seq, head, sample)
         require(head == row["hash"], "soak_sample_hash_mismatch")
@@ -441,7 +442,15 @@ def sample(session, path, *, collector=ops.collect, clock=archive.now_ms):
             observed = normalize(cfg, data, start, end, deep)
             if observed["status"] in GOOD and not follows(coverage.last_good, observed):
                 observed = failure_sample(start, end, deep, "history_regressed")
-        except (ValueError, OSError, sqlite3.Error, KeyError, TypeError, AttributeError, IndexError):
+        except (
+            ValueError,
+            OSError,
+            sqlite3.Error,
+            KeyError,
+            TypeError,
+            AttributeError,
+            IndexError,
+        ):
             observed = failure_sample(start, clock(), deep, "observer_refused")
         require(configuration(session) == cfg, "soak_binary_or_configuration_changed")
         valid_sample(cfg, observed)

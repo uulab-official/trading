@@ -80,22 +80,32 @@ def run(binary):
         archive.create(path, "DEMOUSDT", "1h", START)
         session = supervisor.make_session(path, accounts, binary, template, START, 3)
         previous = None
-        for count in (3, 100, 200, BARS):
-            feed.count = count
-            assert archive.sync_once(path, fetch=feed.fetch, clock=feed.clock) == "caught_up"
-            with supervisor.owner(session):
-                state = supervisor.cycle(session, initialize=previous is None, clock=feed.clock)
-            assert state["status"] == "paper_current", state["reason"]
-            report = state["last_report"]
-            assert report["input_bar_count"] == count
-            if previous is not None:
-                assert report["session_sha256"] == previous["session_sha256"]
-                for old, new in zip(previous["accounts"], report["accounts"]):
-                    assert (
-                        old["checkpoint"]["head"]["sequence"]
-                        < new["checkpoint"]["head"]["sequence"]
-                    )
-            previous = report
+        with (
+            supervisor.owner(session) as lock_fd,
+            supervisor.IncrementalRunner(session, lock_fd) as runner,
+        ):
+            for count in (3, 100, 200, BARS):
+                feed.count = count
+                assert archive.sync_once(path, fetch=feed.fetch, clock=feed.clock) == "caught_up"
+                state = supervisor.cycle(
+                    session, initialize=previous is None, runner=runner, clock=feed.clock
+                )
+                assert state["status"] == "paper_current", state["reason"]
+                report = state["last_report"]
+                assert report["input_bar_count"] == count
+                if previous is not None:
+                    assert report["session_sha256"] == previous["session_sha256"]
+                    for old, new in zip(previous["accounts"], report["accounts"]):
+                        assert (
+                            old["checkpoint"]["head"]["sequence"]
+                            < new["checkpoint"]["head"]["sequence"]
+                        )
+                previous = report
+                if count == 100:
+                    audit = ops.collect(session, clock=feed.clock, deep_audit=True)
+                    assert audit["verification"] == "independently_replayed_at_request", audit[
+                        "status"
+                    ]
 
         audit = ops.collect(session, clock=feed.clock, deep_audit=True)
         assert audit["verification"] == "independently_replayed_at_request", audit["status"]
@@ -140,6 +150,8 @@ def run(binary):
             "accounts": previous["accounts"],
             "checks": [
                 "four_staged_captures",
+                "persistent_incremental_rust_stream",
+                "read_only_audit_during_stream",
                 "exact_rust_replay",
                 "deep_operator_audit",
                 "verified_bundle",

@@ -1,6 +1,7 @@
 """Offline orchestration tests; no exchange request or real executable."""
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -158,6 +159,63 @@ class ForwardSupervisorTests(unittest.TestCase):
             self.cycle()
         self.assertEqual((self.export_calls, self.run_calls), (0, 0))
         self.assertEqual(self.session.state_path.read_text(encoding="utf-8"), "{}")
+
+    def install_stream_fixture(self, body):
+        self.session.binary.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+        self.session.binary.chmod(0o700)
+
+    def test_incremental_runner_reuses_one_process_and_explicit_initialization(self):
+        self.install_stream_fixture(
+            "import json, os, sys\n"
+            "assert sys.argv[1] == 'paper-forward-stream'\n"
+            "assert sys.argv[-1] == '--initialize'\n"
+            "assert 'PAPER_TEST_SECRET' not in os.environ\n"
+            "for i, line in enumerate(sys.stdin):\n"
+            "    obj = json.loads(line)\n"
+            "    print(json.dumps({'pid': os.getpid(), 'index': i, "
+            "'head': obj['archive_head_sha256']}), flush=True)\n"
+        )
+        with (
+            patch.dict(os.environ, {"PAPER_TEST_SECRET": "not-inherited"}),
+            supervisor.owner(self.session) as lock_fd,
+            supervisor.IncrementalRunner(self.session, lock_fd) as runner,
+        ):
+            first = runner(self.session, self.envelope, True)
+            second = runner(self.session, self.envelope, False)
+            self.assertEqual(first["pid"], second["pid"])
+            self.assertEqual((first["index"], second["index"]), (0, 1))
+            self.assertEqual(second["head"], self.envelope["archive_head_sha256"])
+        self.assertTrue(runner.closed)
+        self.assertIsNone(runner.process)
+
+    def test_child_retains_owner_lock_until_it_exits(self):
+        self.install_stream_fixture(
+            "import sys\nfor line in sys.stdin:\n    print('{}', flush=True)\n"
+        )
+        with supervisor.owner(self.session) as lock_fd:
+            runner = supervisor.IncrementalRunner(self.session, lock_fd)
+            self.addCleanup(runner.close)
+            self.assertEqual(runner(self.session, self.envelope, False), {})
+        with self.assertRaises(supervisor.SupervisorError):
+            with supervisor.owner(self.session):
+                self.fail("child still owns lock")
+        runner.close()
+        with supervisor.owner(self.session):
+            pass
+
+    def test_stream_bad_response_is_fatal_and_never_restarts(self):
+        self.install_stream_fixture(
+            "import sys\nfor line in sys.stdin:\n    print('invalid-json', flush=True)\n"
+        )
+        with (
+            supervisor.owner(self.session) as lock_fd,
+            supervisor.IncrementalRunner(self.session, lock_fd) as runner,
+        ):
+            with self.assertRaises(supervisor.SupervisorError):
+                runner(self.session, self.envelope, False)
+            self.assertTrue(runner.closed)
+            with self.assertRaises(supervisor.SupervisorError):
+                runner(self.session, self.envelope, False)
 
     def test_subprocess_uses_fixed_paper_command_no_shell_or_inherited_environment(self):
         def fake_run(command, **kwargs):

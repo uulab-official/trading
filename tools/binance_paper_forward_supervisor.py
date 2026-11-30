@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import selectors
 import sqlite3
 import stat
 import subprocess
@@ -16,7 +17,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -121,7 +122,7 @@ def owner(session):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SupervisorError("forward_owner_active") from None
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -258,6 +259,144 @@ def invoke_paper_binary(session, envelope, initialize, *, audit_only=False):
             raise SupervisorError("paper_replay_timeout") from None
         require(result.returncode == 0, "paper_replay_refused")
         return load_json(output_path)
+
+
+class IncrementalRunner:
+    """One local Rust paper-forward-stream process under the supervisor lock.
+
+    Full reconstruction on startup; subsequent requests reuse its checked
+    in-memory state. Any pipe/protocol/timeout failure is fatal, not a retry.
+    The child inherits the lock descriptor so an interrupted parent cannot
+    release ownership while its last request is still being processed.
+    """
+
+    MAX_INPUT_BYTES = 4 * 1024 * 1024
+
+    def __init__(self, session, owner_fd, *, timeout=180):
+        require(0 < timeout <= 180, "invalid_stream_timeout")
+        lock = session.lock_path.lstat()
+        held = os.fstat(owner_fd)
+        require(
+            (lock.st_dev, lock.st_ino) == (held.st_dev, held.st_ino)
+            and stat.S_ISREG(held.st_mode)
+            and held.st_nlink == 1,
+            "invalid_stream_owner",
+        )
+        self.session = session
+        self.owner_fd = owner_fd
+        self.timeout = timeout
+        self.process = None
+        self.temporary = None
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *_args):
+        self.close(abort=exc_type is not None)
+
+    def start(self, initialize):
+        self.temporary = tempfile.TemporaryDirectory(prefix="paper-forward-stream-")
+        command = [
+            str(self.session.binary),
+            "paper-forward-stream",
+            "--output-dir",
+            str(self.session.directory),
+        ]
+        if initialize:
+            command.append("--initialize")
+        self.process = subprocess.Popen(
+            command,
+            cwd=self.temporary.name,
+            env={},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            pass_fds=(self.owner_fd,),
+        )
+        os.set_blocking(self.process.stdin.fileno(), False)
+        os.set_blocking(self.process.stdout.fileno(), False)
+
+    @staticmethod
+    def wait_ready(fd, event, deadline):
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "paper_stream_timeout")
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, event)
+            require(bool(selector.select(remaining)), "paper_stream_timeout")
+
+    def exchange(self, envelope):
+        payload = archive.canonical(envelope).encode("ascii")
+        require(len(payload) <= self.MAX_INPUT_BYTES, "oversized_stream_input")
+        require(self.process.poll() is None, "paper_stream_exited")
+        deadline = time.monotonic() + self.timeout
+        pending = memoryview(payload + b"\n")
+        incoming = bytearray()
+        write_fd = self.process.stdin.fileno()
+        read_fd = self.process.stdout.fileno()
+        while pending:
+            self.wait_ready(write_fd, selectors.EVENT_WRITE, deadline)
+            try:
+                written = os.write(write_fd, pending)
+            except BlockingIOError:
+                continue
+            require(written > 0, "paper_stream_write_refused")
+            pending = pending[written:]
+        while True:
+            self.wait_ready(read_fd, selectors.EVENT_READ, deadline)
+            try:
+                chunk = os.read(read_fd, 64 * 1024)
+            except BlockingIOError:
+                continue
+            require(bool(chunk), "paper_stream_exited")
+            incoming.extend(chunk)
+            require(len(incoming) <= MAX_REPORT_BYTES + 1, "oversized_stream_report")
+            if b"\n" in chunk:
+                require(
+                    incoming.endswith(b"\n") and incoming.count(b"\n") == 1,
+                    "unexpected_stream_output",
+                )
+                report = json.loads(incoming, object_pairs_hook=archive.unique_object)
+                require(isinstance(report, dict), "invalid_stream_report")
+                return report
+
+    def __call__(self, session, envelope, initialize):
+        require(not self.closed and session == self.session, "invalid_stream_session")
+        try:
+            if self.process is None:
+                self.start(initialize)
+            else:
+                require(not initialize, "stream_already_initialized")
+            return self.exchange(envelope)
+        except KeyboardInterrupt:
+            self.close(abort=True)
+            raise
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            self.close(abort=True)
+            raise SupervisorError("paper_stream_refused; reopen and audit") from None
+
+    def close(self, *, abort=False):
+        self.closed = True
+        process = self.process
+        self.process = None
+        try:
+            if process is not None:
+                try:
+                    if abort and process.poll() is None:
+                        process.terminate()
+                    process.stdin.close()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                finally:
+                    process.stdout.close()
+        finally:
+            if self.temporary is not None:
+                self.temporary.cleanup()
+                self.temporary = None
 
 
 def verify_report(envelope, report, previous):
@@ -397,6 +536,9 @@ def main(argv=None):
     parser.add_argument("--max-failures", type=int, default=3)
     parser.add_argument("--initialize", action="store_true")
     parser.add_argument("--loop", action="store_true")
+    parser.add_argument(
+        "--incremental", action="store_true", help="keep a verified local Rust process"
+    )
     parser.add_argument("--poll-seconds", type=int, default=60)
     parser.add_argument("--backup-dir", type=Path)
     parser.add_argument("--checkpoint-dir", type=Path)
@@ -422,10 +564,15 @@ def main(argv=None):
 
             recovery.backup_directories(session, args.backup_dir, args.checkpoint_dir)
         last_backup_day = None
-        with owner(session):
+        with (
+            owner(session) as lock_fd,
+            (
+                IncrementalRunner(session, lock_fd) if args.incremental else nullcontext(None)
+            ) as runner,
+        ):
             try:
                 while True:
-                    state = cycle(session, initialize=args.initialize)
+                    state = cycle(session, initialize=args.initialize, runner=runner)
                     if recovery is not None and state["status"] == "paper_current":
                         day = state["last_success_ms"] // 86_400_000
                         if day != last_backup_day:

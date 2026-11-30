@@ -89,9 +89,9 @@ class SoakTests(unittest.TestCase):
 
     def test_capacity_plan_refuses_one_minute_pilot_without_changing_configuration(self):
         self.assertTrue(
-            soak.capacity_plan(
-                self.session, collector=self.collect, clock=self.clock
-            )["eligible_for_sample_collection"]
+            soak.capacity_plan(self.session, collector=self.collect, clock=self.clock)[
+                "eligible_for_sample_collection"
+            ]
         )
         self.session.template["timeframe"] = "1m"
         plan = soak.capacity_plan(self.session, collector=self.collect, clock=self.clock)
