@@ -118,9 +118,7 @@ def run_research(binary, command, args, directory):
 
 def collect_day(day, raw_dir, receipt_dir, *, downloader, cross_check=False):
     candidate = raw_dir / f"capture-{day.isoformat()}"
-    receipt = downloader(
-        SYMBOL, INTERVAL, day, candidate, cross_check_rest=cross_check
-    )
+    receipt = downloader(SYMBOL, INTERVAL, day, candidate, cross_check_rest=cross_check)
     name = history.filename(SYMBOL, INTERVAL, day)
     require(
         receipt["filename"] == name
@@ -142,14 +140,17 @@ def export_envelope(output, raw_dir, days, label):
         manifest,
         {"version": 1, "symbol": SYMBOL, "interval": INTERVAL, "days": days},
     )
-    return history.export_research(
-        manifest,
+    return (
+        history.export_research(
+            manifest,
+            head,
+            raw_dir,
+            TEMPLATE,
+            start_open_ms=history.midnight(START),
+            count=len(days) * 24,
+        ),
         head,
-        raw_dir,
-        TEMPLATE,
-        start_open_ms=history.midnight(START),
-        count=len(days) * 24,
-    ), head
+    )
 
 
 def trial(binary, output, *, downloader=history.download_day, runner=run_research):
@@ -167,9 +168,7 @@ def trial(binary, output, *, downloader=history.download_day, runner=run_researc
         raw_dir = root / "raw"
         raw_dir.mkdir(mode=0o700)
         days = [
-            collect_day(
-                START + timedelta(days=index), raw_dir, receipts, downloader=downloader
-            )
+            collect_day(START + timedelta(days=index), raw_dir, receipts, downloader=downloader)
             for index in range(DEVELOPMENT_DAYS)
         ]
         development, development_head = export_envelope(output, raw_dir, days, "development")
@@ -281,15 +280,19 @@ def trial(binary, output, *, downloader=history.download_day, runner=run_researc
                 "mean_test_return_bps": research["mean_test_return_bps"],
                 "worst_test_drawdown_bps": research["worst_test_drawdown_bps"],
             },
-            "holdout": None if tested is None else {
-                "strategy": tested["id"],
-                "return_bps": tested["return_bps"],
-                "max_sampled_drawdown_bps": tested["max_sampled_drawdown_bps"],
-                "fills": tested["fills"],
-                "fees_atoms": tested["fees_atoms"],
-                "quote_scale": TEMPLATE["quote_scale"],
-                "buys_halted": tested["buys_halted"],
-            },
+            "holdout": (
+                None
+                if tested is None
+                else {
+                    "strategy": tested["id"],
+                    "return_bps": tested["return_bps"],
+                    "max_sampled_drawdown_bps": tested["max_sampled_drawdown_bps"],
+                    "fills": tested["fills"],
+                    "fees_atoms": tested["fees_atoms"],
+                    "quote_scale": TEMPLATE["quote_scale"],
+                    "buys_halted": tested["buys_halted"],
+                }
+            ),
         }
         publish(output / "summary.json", summary)
         history.sync_directory(receipts)
