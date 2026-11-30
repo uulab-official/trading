@@ -29,17 +29,31 @@ def raw_rows(day, interval=INTERVAL):
     rows = []
     for index in range(history.DAY_MS // step):
         stamp = history.midnight(day) + index * step
-        rows.append([
-            str(stamp * factor), "100.00", "101.00", "99.00", "100.50", "20.00",
-            str((stamp + step) * factor - 1), "2010", "10", "5", "502", "0",
-        ])
+        rows.append(
+            [
+                str(stamp * factor),
+                "100.00",
+                "101.00",
+                "99.00",
+                "100.50",
+                "20.00",
+                str((stamp + step) * factor - 1),
+                "2010",
+                "10",
+                "5",
+                "502",
+                "0",
+            ]
+        )
     return rows
 
 
 def zip_day(day, *, rows=None, interval=INTERVAL, name=None, extra=False):
     buffer = io.BytesIO()
     filename = history.filename(SYMBOL, interval, day)
-    payload = "\n".join(",".join(row) for row in (raw_rows(day, interval) if rows is None else rows))
+    payload = "\n".join(
+        ",".join(row) for row in (raw_rows(day, interval) if rows is None else rows)
+    )
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
         zipped.writestr(name or filename.removesuffix(".zip") + ".csv", payload + "\n")
         if extra:
@@ -108,7 +122,9 @@ class HistoryTests(unittest.TestCase):
             history.verify_rest_day(bars, SYMBOL, "1m", AFTER, fetch=fetch, clock=lambda: now),
             now,
         )
-        self.assertEqual([params["limit"] for route, params in calls if route == "klines"], [1000, 440])
+        self.assertEqual(
+            [params["limit"] for route, params in calls if route == "klines"], [1000, 440]
+        )
 
         def changed(route, params):
             result = fetch(route, params)
@@ -148,15 +164,22 @@ class HistoryTests(unittest.TestCase):
 
             with self.assertRaises(archive.ArchiveError):
                 history.download_day(
-                    SYMBOL, INTERVAL, AFTER, root / "bad", downloader=corrupted,
+                    SYMBOL,
+                    INTERVAL,
+                    AFTER,
+                    root / "bad",
+                    downloader=corrupted,
                     clock=lambda: now,
                 )
             self.assertFalse((root / "bad").exists())
 
     def test_pinned_manifest_export_across_unit_change_and_tail_tamper(self):
         template = {
-            "version": 1, "timeframe": INTERVAL, "market": {"base_asset": "BTC"},
-            "account": {"quote_asset": "USDT"}, "bars": [],
+            "version": 1,
+            "timeframe": INTERVAL,
+            "market": {"base_asset": "BTC"},
+            "account": {"quote_asset": "USDT"},
+            "bars": [],
         }
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -187,7 +210,9 @@ class HistoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
             data = {
-                "version": 1, "symbol": SYMBOL, "interval": INTERVAL,
+                "version": 1,
+                "symbol": SYMBOL,
+                "interval": INTERVAL,
                 "days": [
                     {"date": BEFORE.isoformat(), "sha256": "a" * 64},
                     {"date": "2025-01-02", "sha256": "b" * 64},
@@ -202,10 +227,19 @@ class HistoryTests(unittest.TestCase):
 
     def test_download_requires_explicit_opt_in_and_fixed_public_url(self):
         with self.assertRaises(SystemExit):
-            history.main([
-                "download-day", "--symbol", SYMBOL, "--interval", INTERVAL,
-                "--date", AFTER.isoformat(), "--destination", "unused",
-            ])
+            history.main(
+                [
+                    "download-day",
+                    "--symbol",
+                    SYMBOL,
+                    "--interval",
+                    INTERVAL,
+                    "--date",
+                    AFTER.isoformat(),
+                    "--destination",
+                    "unused",
+                ]
+            )
         with patch.object(history, "build_opener") as factory:
             response = factory.return_value.open.return_value.__enter__.return_value
             response.status = 200

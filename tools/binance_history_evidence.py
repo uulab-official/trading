@@ -15,7 +15,7 @@ import sqlite3
 import stat
 import sys
 import zipfile
-from datetime import date, datetime, timezone
+from datetime import date
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -86,9 +86,7 @@ def filename(symbol, interval, day):
 def checksum(raw, expected_name):
     require(len(raw) <= 1024, "oversized_checksum")
     text = raw.decode("ascii")
-    match = re.fullmatch(
-        r"([0-9a-f]{64})[ \t]+\*?" + re.escape(expected_name) + r"\r?\n?", text
-    )
+    match = re.fullmatch(r"([0-9a-f]{64})[ \t]+\*?" + re.escape(expected_name) + r"\r?\n?", text)
     require(match is not None, "invalid_checksum_file")
     return match.group(1)
 
@@ -136,8 +134,7 @@ def parse_day(raw, expected_sha256, symbol, interval, day):
         stamp = start + index * step
         end = stamp + step - 1
         require(
-            uint(row[0]) == stamp * factor
-            and uint(row[6]) == (stamp + step) * factor - 1,
+            uint(row[0]) == stamp * factor and uint(row[6]) == (stamp + step) * factor - 1,
             "invalid_history_csv_timestamp",
         )
         normalized = archive.validated_bar((stamp, end, *row[1:6]), step)
@@ -219,8 +216,15 @@ def sync_directory(path):
 
 
 def download_day(
-    symbol, interval, day, destination, *, cross_check_rest=False,
-    downloader=public_file, fetch=archive.public_get, clock=archive.now_ms,
+    symbol,
+    interval,
+    day,
+    destination,
+    *,
+    cross_check_rest=False,
+    downloader=public_file,
+    fetch=archive.public_get,
+    clock=archive.now_ms,
 ):
     """Validate both source files before publishing a new private candidate."""
     name = filename(symbol, interval, day)
@@ -293,7 +297,13 @@ def read_manifest(path, expected_sha256):
 
 
 def export_research(
-    manifest, expected_sha256, directory, template, *, start_open_ms, count,
+    manifest,
+    expected_sha256,
+    directory,
+    template,
+    *,
+    start_open_ms,
+    count,
 ):
     """Export a fixed range from a pinned complete-day set; no network or DB writes."""
     cfg, days = read_manifest(manifest, expected_sha256)
@@ -325,8 +335,12 @@ def export_research(
             head = archive.digest("daily-file-research-bar-v1", head, row)
             if start_open_ms <= row[0] <= end:
                 selected.append(
-                    dict(zip(("open_ms", "open", "high", "low", "close", "volume"),
-                             (row[0], *row[2:])))
+                    dict(
+                        zip(
+                            ("open_ms", "open", "high", "low", "close", "volume"),
+                            (row[0], *row[2:]),
+                        )
+                    )
                 )
             if row[0] == end:
                 range_end = head
@@ -382,8 +396,16 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except (
-        archive.ArchiveError, OSError, ValueError, TypeError, KeyError,
-        UnicodeError, csv.Error, zipfile.BadZipFile, RuntimeError, sqlite3.Error,
+        archive.ArchiveError,
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        UnicodeError,
+        csv.Error,
+        zipfile.BadZipFile,
+        RuntimeError,
+        sqlite3.Error,
     ):
         parser.exit(2, "Public history evidence refused; no order or account change made.\n")
 

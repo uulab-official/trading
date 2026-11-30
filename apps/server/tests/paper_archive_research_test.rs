@@ -85,3 +85,25 @@ fn large_archive_caps_are_explicit_and_no_candidate_means_no_return() {
     assert_eq!(report.median_test_return_bps, None);
     assert_eq!(report.worst_test_return_bps, None);
 }
+
+#[tokio::test]
+async fn daily_file_provenance_is_research_only_and_cannot_initialize_forward_accounts() {
+    use trading_server::core::paper_sim::{ForwardInput, ForwardMode};
+    let mut input = dataset(300);
+    input.source = "binance-spot-daily-file-v1".into();
+    let report = paper_sim::archive_research(&input, config()).unwrap();
+    assert_eq!(report.source, input.source);
+    assert!(!report.live_orders_enabled);
+    let forward = ForwardInput {
+        version: 1, source: input.source, source_id: input.source_id,
+        archive_head_sha256: input.archive_head_sha256, trusted_checkpoints: vec![],
+        scenario: input.scenario,
+    };
+    let directory = std::env::temp_dir().join(format!("daily-file-forward-refused-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let result = paper_sim::forward(&forward, &directory, ForwardMode::Initialize).await;
+    let empty = std::fs::read_dir(&directory).unwrap().next().is_none();
+    std::fs::remove_dir(&directory).unwrap();
+    assert!(result.is_err());
+    assert!(empty);
+}
