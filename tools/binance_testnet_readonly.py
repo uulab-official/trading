@@ -27,6 +27,8 @@ MAX_FILE = 8 * 1024 * 1024
 MAX_BALANCES = 4096
 MAX_ORDERS = 2048
 MAX_TRADES = 100
+MAX_WINDOW_TRADES = 1000
+MAX_WINDOW_MS = 86_400_000
 MAX_CLOCK_SKEW_MS = 1000
 MAX_CAPTURE_MS = 60_000
 ASSET = re.compile(r"[A-Z0-9]{1,32}\Z")
@@ -235,15 +237,36 @@ class TestnetReader:
         self.opener = opener or build_opener(ProxyHandler({}), NoRedirect())
         self.clock = clock
 
-    def get(self, route, requested_symbol=None, limit=None):
+    def get(
+        self,
+        route,
+        requested_symbol=None,
+        limit=None,
+        *,
+        start_ms=None,
+        end_ms=None,
+        all_symbols=False,
+    ):
         require(route in ROUTES, "unsupported_route")
+        require(type(all_symbols) is bool, "invalid_all_symbols_flag")
         params = {}
-        if route in ("openOrders", "myTrades"):
+        if all_symbols:
+            require(route == "openOrders" and requested_symbol is None, "unexpected_all_symbols")
+        elif route in ("openOrders", "myTrades"):
             params["symbol"] = symbol(requested_symbol)
         else:
             require(requested_symbol is None, "unexpected_symbol")
+        window = start_ms is not None or end_ms is not None
+        if window:
+            require(route == "myTrades", "unexpected_trade_window")
+            start = integer(start_ms, 1)
+            end = integer(end_ms, start)
+            require(end - start < MAX_WINDOW_MS, "trade_window_too_large")
+            require(end < self.clock(), "future_trade_window")
+            params["startTime"] = start
+            params["endTime"] = end
         if route == "myTrades":
-            params["limit"] = integer(limit, 1, MAX_TRADES)
+            params["limit"] = integer(limit, 1, MAX_WINDOW_TRADES if window else MAX_TRADES)
         else:
             require(limit is None, "unexpected_limit")
         headers = {"Accept": "application/json"}
