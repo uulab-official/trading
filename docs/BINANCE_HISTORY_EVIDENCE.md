@@ -79,3 +79,17 @@ The data evidence must be retained independently of research performance.
 Run mock-only regressions with:
 `python -m unittest discover -s apps/server/tests -p test_binance_history_evidence.py`.
 No live network calls are required by the ordinary CI.
+
+## Bounded actual-data smoke workflow
+
+The separate `Public market history evidence` GitHub Actions workflow
+checks two fixed official BTCUSDT hourly days spanning the timestamp
+transition, plus a separate one-day public REST comparison. It runs
+on importer/workflow changes in pull requests and can be manually
+dispatched. It retains only receipts, not original data. Standard
+required CI stays network-isolated for runtime smoke checks and tests.
+Public endpoint access may be refused by the venue or runner network.
+A refusal is recorded as a failed smoke job, never a synthetic success;
+do not bypass access restrictions or silently substitute mock data.
+A passing result establishes only the tested sample's format/checksum
+or same-provider consistency, not profitability or operational uptime.
