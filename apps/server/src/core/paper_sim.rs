@@ -756,7 +756,7 @@ pub fn archive_research(
     input: &ArchiveResearchInput, config: WalkForwardConfig,
 ) -> Result<ArchiveResearchReport> {
     ensure!(input.version == 1, "Unsupported archive research version");
-    ensure!(matches!(input.source.as_str(), "binance-spot-public-utc-v1" | "synthetic-fixture-v1"),
+    ensure!(matches!(input.source.as_str(), "binance-spot-public-utc-v1" | "binance-spot-daily-file-v1" | "synthetic-fixture-v1"),
         "Unsupported research source");
     ensure!(valid_digest(&input.source_id) && valid_digest(&input.archive_head_sha256)
         && valid_digest(&input.range_end_sha256), "Invalid archive research provenance");
