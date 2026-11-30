@@ -42,6 +42,8 @@ class SoakTests(unittest.TestCase):
         self.path = root / "evidence.sqlite"
         self.now = START + 10 * STEP + archive.CLOSE_GRACE_MS
         self.force_status = "reported_current"
+        self.bar_limit = 2048
+        self.event_limit = 16384
         self.deep_requests = []
 
     def clock(self):
@@ -58,7 +60,7 @@ class SoakTests(unittest.TestCase):
             "status": self.force_status,
             "verification": soak.DEEP if deep_audit else soak.HEAD_MATCH,
             "input_bar_count": count,
-            "max_bar_count": 2048,
+            "max_bar_count": self.bar_limit,
             "archive": {
                 "capture_current": True,
                 "head_sha256": head,
@@ -73,7 +75,7 @@ class SoakTests(unittest.TestCase):
                 {
                     "id": "ma",
                     "events": 3 * count,
-                    "event_limit": 16384,
+                    "event_limit": self.event_limit,
                     "checkpoint_sha256": f"{3 * count:064x}",
                 }
             ],
@@ -97,6 +99,16 @@ class SoakTests(unittest.TestCase):
         plan = soak.capacity_plan(self.session, collector=self.collect, clock=self.clock)
         self.assertIn("insufficient_bar_capacity", plan["reasons"])
         self.assertIn("insufficient_conservative_event_capacity", plan["reasons"])
+        self.assertFalse(self.path.exists())
+
+    def test_expanded_capacity_accepts_fourteen_day_minute_pilot(self):
+        self.session.template["timeframe"] = "1m"
+        self.bar_limit = archive.MAX_FORWARD_BARS
+        self.event_limit = supervisor.MAX_EVENT_COUNT
+        plan = soak.capacity_plan(self.session, collector=self.collect, clock=self.clock)
+        self.assertTrue(plan["eligible_for_sample_collection"])
+        self.assertEqual(plan["additional_bars_budget"], 20_161)
+        self.assertEqual(plan["additional_event_budget_per_account"], 141_127)
         self.assertFalse(self.path.exists())
 
     def test_sample_and_external_checkpoint_are_durable_and_non_overwriting(self):

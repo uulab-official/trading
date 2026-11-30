@@ -138,3 +138,38 @@ fn cli_ndjson_emits_one_report_per_request_and_reopens_for_audit() {
     assert_eq!(lines[1]["input_bar_count"], input.scenario.bars.len());
     assert_eq!(lines[1], lines[2]);
 }
+
+/// At least fourteen days of one-minute bars, with one existing account.
+/// The synthetic clock advances only in input; this is not actual uptime.
+#[tokio::test]
+async fn fourteen_day_minute_session_preserves_history_across_old_limits_and_restart() {
+    let dir = TempDir::new();
+    let mut input = fixture();
+    input.scenario.strategies.truncate(1);
+    // No loss-making synthetic trades after the fixture. This tests journal
+    // capacity and seal continuity, not profitable strategy behavior.
+    extend(&mut input, 20_163);
+    let first_input = prefix(&input, 3);
+    let (mut stream, first) = ForwardStream::start(&first_input, &dir.0, true).await.unwrap();
+    let mut last = first;
+    for count in [2048, 6000, 12_000, 20_163] {
+        let mut current = prefix(&input, count);
+        current.archive_head_sha256 = format!("{:064x}", count);
+        current.trusted_checkpoints = last.accounts.iter().map(|account| account.checkpoint.clone()).collect();
+        let next = stream.advance(&current).await.unwrap();
+        assert_eq!(next.session_sha256, last.session_sha256);
+        assert_eq!(next.input_bar_count, count);
+        assert!(next.accounts[0].checkpoint.head.sequence > last.accounts[0].checkpoint.head.sequence);
+        last = next;
+    }
+    assert!(last.accounts[0].checkpoint.head.sequence > 16_384);
+    assert_eq!(last.max_bar_count, 24_576);
+    assert_eq!(last.max_event_count, 196_608);
+    stream.close().await;
+    input.archive_head_sha256 = last.archive_head_sha256.clone();
+    input.trusted_checkpoints = last.accounts.iter().map(|account| account.checkpoint.clone()).collect();
+    assert_eq!(paper_sim::forward(&input, &dir.0, ForwardMode::Audit).await.unwrap(), last);
+    let (stream, reopened) = ForwardStream::start(&input, &dir.0, false).await.unwrap();
+    assert_eq!(reopened, last);
+    stream.close().await;
+}

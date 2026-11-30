@@ -33,7 +33,7 @@ outside this design. Independent full audit and backup stay available via
 the original PaperStore paths; the cached state is labeled checked_state,
 not a fresh full replay. On restart, no stored cache is trusted.
 
-The 16,384-event cap, full in-memory event index and historical orders
+The 196,608-event cap, full in-memory event index and historical orders
 are still retained. This avoids replaying old events on every append,
 but does not implement unbounded or compacted journals. No measured
 production throughput claim. No exchange connection or live execution.
@@ -68,10 +68,33 @@ latch the existing supervisor failure state and require full reviewed
 recovery. Ordinary one-shot replay and audit remain available.
 
 The full bar prefix is still exported and validated each cycle, and the
-existing 2,048-bar / 16,384-event limits remain. The new route eliminates
+new 24,576-bar / 196,608-event limits apply. The new route eliminates
 replaying old strategy transitions and economic events within a healthy
 process, not all O(history) costs. It retains historical events/orders
 and full reports in memory. Restart always uses full verification, not
 a trusted disk snapshot. The local 339-hour synthetic recovery lab now
 exercises the persistent child and a simultaneous read-only deep audit.
 No actual market uptime or throughput is claimed.
+
+## Long-minute session capacity and completed-order history
+
+The forward account limit is now 24,576 bars and 196,608 events. Existing v1
+journal hashes and event identities remain unchanged. Research replay and
+archive research limits are unchanged. Completed orders are kept in a distinct
+historical map: active reservation and risk evaluation no longer repeatedly
+clone or scan closed orders. Full account snapshots still include every order,
+and reuse of closed order IDs or late fills/cancellations remains rejected.
+Staged appends preserve completed order identity across the entire transaction.
+Initial journal creation uses bounded multi-row inserts in the same transaction.
+
+The network-free Rust regression advances 20,163 synthetic one-minute bars
+through multiple stream requests and a restart with full independent audit.
+This establishes a capacity test target, not measured real-market uptime or a
+throughput guarantee. The new input limit is 32 MiB, supervisor report limit
+128 MiB, native recovery bundle limits 256 MiB per file and 3 GiB total. The
+legacy monolithic logical backup retains its independent 65 MiB byte limit.
+All limits remain finite, historical order/event indexes are retained, and
+raw-file tamper and out-of-process writer boundaries are unchanged. A genuinely
+unbounded active journal, authenticated real market soak and broker integration
+remain separate gates. Do not roll the account over by resetting initial cash,
+peak equity, halt state or strategy cursor.

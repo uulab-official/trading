@@ -30,7 +30,7 @@ const PAPER_EVENTS_DDL: &str = r#"CREATE TABLE paper_events (
                 event_hash TEXT NOT NULL CHECK(length(event_hash) = 64)
             )"#;
 /// This development store replays the entire journal for each operation.
-pub const MAX_EVENTS: i64 = 16_384;
+pub const MAX_EVENTS: i64 = 196_608;
 /// Maximum events in one atomic compare-and-append transaction.
 pub const MAX_BATCH_EVENTS: usize = 128;
 const MAX_PAYLOAD_BYTES: usize = 4096;
@@ -166,22 +166,27 @@ impl PaperStore {
         .execute(&mut *tx)
         .await?;
         let mut previous_hash = hash;
-        for (index, event) in ledger.journal().iter().enumerate() {
-            let sequence = i64::try_from(index)? + 1;
-            let payload = encode(event)?;
-            let next_hash = event_digest(sequence, &previous_hash, &payload);
-            sqlx::query(
-                "INSERT INTO paper_events (seq, event_id, payload, prev_hash, event_hash) VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(sequence)
-            .bind(&event.event_id)
-            .bind(&payload)
-            .bind(&previous_hash)
-            .bind(&next_hash)
-            .execute(&mut *tx)
-            .await?;
-            previous_hash = next_hash;
+        let mut sequence = 0i64;
+        for chunk in ledger.journal().chunks(MAX_BATCH_EVENTS) {
+            let mut encoded = Vec::with_capacity(chunk.len());
+            for event in chunk {
+                sequence = sequence.checked_add(1).context("Replay sequence overflow")?;
+                let payload = encode(event)?;
+                let next_hash = event_digest(sequence, &previous_hash, &payload);
+                encoded.push((sequence, &event.event_id, payload, previous_hash, next_hash.clone()));
+                previous_hash = next_hash;
+            }
+            let mut query = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO paper_events (seq,event_id,payload,prev_hash,event_hash) "
+            );
+            query.push_values(encoded.iter(), |mut row, (seq, id, payload, prev, next)| {
+                row.push_bind(*seq).push_bind(id.as_str()).push_bind(payload.as_str())
+                    .push_bind(prev.as_str()).push_bind(next.as_str());
+            });
+            let inserted = query.build().execute(&mut *tx).await?;
+            ensure!(inserted.rows_affected() == chunk.len() as u64, "Restore insert count mismatch");
         }
+        ensure!(sequence == head.sequence, "Unexpected restore sequence");
         ensure!(previous_hash == head.hash, "Unexpected restore head");
         sqlx::query("INSERT INTO paper_meta VALUES (1, ?, ?, ?, ?, ?)")
             .bind(SCHEMA_VERSION)

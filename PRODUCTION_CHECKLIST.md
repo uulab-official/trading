@@ -189,7 +189,7 @@ audited SQLite evidence chain. Its regression uses a synthetic clock; it
 does not establish 14 actual days of operation.
 
 - [x] Incremental paper runtime and bounded supervised recovery verified in CI.
-- [ ] Pilot evidence tool: complete exact-head CI before operator use.
+- [x] Pilot evidence tool passed exact-head CI ([46387644866](https://github.com/uulab-official/trading/actions/runs/46387644866)); the real pilot remains unexecuted.
 - [ ] Explicitly initialize a capacity-compatible paper session on the operator host.
 - [ ] Independently retain the actual market archive and evidence checkpoint.
 - [ ] Complete and independently review the 14-day sampled operational window.
@@ -198,3 +198,5 @@ does not establish 14 actual days of operation.
 - [ ] Validate actual testnet account permissions and independently reconcile complete broker evidence.
 
 No gate in this section enables live order placement.
+
+Long-minute capacity extension and closed-order history optimization are development changes, pending exact-head CI and real operator validation.

@@ -187,3 +187,32 @@ async fn partial_retry_never_appends_a_mixed_suffix() {
     assert_eq!(store.checkpoint().await.unwrap(), receipt.current_head);
     store.close().await;
 }
+
+#[tokio::test]
+async fn staged_closed_order_identity_rejects_reuse_and_rolls_back_every_event() {
+    let dir = TempDir::new();
+    let path = dir.db();
+    let mut writer = PaperStore::create(&path, "account", config()).await.unwrap()
+        .into_incremental().await.unwrap();
+    let initial = writer.checked_state().await.unwrap();
+    let canceled = JournalEvent {
+        event_id: "cancel".into(), action: Action::Cancel { order_id: "buy".into() },
+    };
+    let mut reuse = buy("buy");
+    reuse.event_id = "different-event".into();
+    let error = writer.append(&initial.checkpoint, &[buy("buy"), canceled.clone(), reuse])
+        .await.unwrap_err();
+    assert_eq!(error.downcast_ref::<LedgerError>(), Some(&LedgerError::OrderIdConflict));
+    writer.close().await;
+    let store = PaperStore::open(&path, "account", config()).await.unwrap();
+    assert_eq!(store.audit().await.unwrap().account, initial.account);
+    let mut writer = store.into_incremental().await.unwrap();
+    let accepted = writer.append(&initial.checkpoint, &[buy("buy"), canceled]).await.unwrap();
+    let state = writer.checked_state().await.unwrap();
+    assert_eq!(state.account.orders["buy"].status, trading_server::core::paper_ledger::Status::Canceled);
+    assert_eq!(state.account.reserved_cash, 0);
+    writer.close().await;
+    let store = PaperStore::open_with_checkpoint(&path, "account", config(), accepted.current_head).await.unwrap();
+    assert_eq!(store.audit().await.unwrap().account, state.account);
+    store.close().await;
+}

@@ -101,6 +101,16 @@ class ForwardSupervisorTests(unittest.TestCase):
             self.trusted_checkpoints, [first["last_report"]["accounts"][0]["checkpoint"]]
         )
 
+    def test_report_limits_accept_old_and_new_capacity_but_not_arbitrary_values(self):
+        for limit in supervisor.SUPPORTED_EVENT_LIMITS:
+            report = self.run_binary(self.session, self.envelope, False)
+            report["max_event_count"] = limit
+            report["accounts"][0]["remaining_event_capacity"] = limit - 5
+            self.assertEqual(supervisor.verify_report(self.envelope, report, None), report)
+        report["max_event_count"] = 999999
+        with self.assertRaises(supervisor.SupervisorError):
+            supervisor.verify_report(self.envelope, report, None)
+
     def test_stale_archive_failure_budget_survives_restart_without_running_binary(self):
         def stale(*args, **kwargs):
             raise archive.ArchiveError("capture_not_current")

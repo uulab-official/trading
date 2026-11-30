@@ -3,9 +3,10 @@
 The monitor is a separate local, read-only observer. It never fetches new
 market data, starts a trading process, or writes the paper accounts. Run
 the existing public collector and initialized paper supervisor first.
-The current forward caps are 2,048 bars and 16,384 events/account. A 14-day
-pilot at 1-minute or 5-minute bars cannot fit; 15-minute or longer intervals
-may fit if enough capacity remains. The planner conservatively budgets
+The new forward caps are 24,576 bars and 196,608 events/account. A 14-day
+pilot at 1-minute bars may fit if enough capacity remains (20,161 additional
+bars and 141,127 conservative additional events per account). Older binaries
+retain their smaller reported limits and are refused when insufficient. The planner conservatively budgets
 seven economic/observation/seal events for every additional bar, plus an
 extra boundary bar. It refuses insufficient capacity rather than changing
 a strategy, rotating an account, or resetting funds.

@@ -21,8 +21,8 @@ sys.path.insert(0, str(ROOT))
 from tools import binance_paper_forward_supervisor as supervisor
 from tools import binance_public_archive as archive
 
-MAX_FILE = 128 * 1024 * 1024
-MAX_BUNDLE = 1024 * 1024 * 1024
+MAX_FILE = 256 * 1024 * 1024
+MAX_BUNDLE = 3 * 1024 * 1024 * 1024
 BLOCK = 1024 * 1024
 MAX_MEMBERS = 12  # archive, template, report, manifest, up to 8 strategy databases
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,32}\Z")

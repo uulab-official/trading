@@ -26,8 +26,9 @@ sys.path.insert(0, str(ROOT))
 
 from tools import binance_public_archive as archive
 
-MAX_REPORT_BYTES = 32 * 1024 * 1024
-MAX_EVENT_COUNT = 16_384
+MAX_REPORT_BYTES = 128 * 1024 * 1024
+MAX_EVENT_COUNT = 196_608
+SUPPORTED_EVENT_LIMITS = (2048, 16_384, MAX_EVENT_COUNT)
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 STATUSES = {"initializing", "running", "paper_current", "degraded", "halted", "stopped"}
 
@@ -270,7 +271,7 @@ class IncrementalRunner:
     release ownership while its last request is still being processed.
     """
 
-    MAX_INPUT_BYTES = 4 * 1024 * 1024
+    MAX_INPUT_BYTES = 32 * 1024 * 1024
 
     def __init__(self, session, owner_fd, *, timeout=180):
         require(0 < timeout <= 180, "invalid_stream_timeout")
@@ -432,7 +433,7 @@ def verify_report(envelope, report, previous):
     )
     # Old reports remain readable; new output must advertise the supported limit.
     capacity = report.get("max_event_count", 2048)
-    require(type(capacity) is int and capacity in (2048, MAX_EVENT_COUNT), "invalid_event_capacity")
+    require(type(capacity) is int and capacity in SUPPORTED_EVENT_LIMITS, "invalid_event_capacity")
     for item in accounts:
         checkpoint = item["checkpoint"]
         head = checkpoint["head"]

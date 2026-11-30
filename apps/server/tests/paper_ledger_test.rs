@@ -256,3 +256,29 @@ fn multiple_buys_aggregate_basis_and_full_exit_assigns_rounding_remainder() {
     assert_eq!(snapshot.realized_pnl, 4);
     assert_eq!(snapshot.cash, 10_004);
 }
+
+#[test]
+fn many_completed_orders_remain_visible_and_nonreusable() {
+    let mut ledger = PaperLedger::new(config()).unwrap();
+    for i in 0..3000 {
+        let buy = format!("b-{i}");
+        let sell = format!("s-{i}");
+        accepted(&mut ledger, submit(&buy, "BTC", Side::Buy, 1, 100, 0));
+        accepted(&mut ledger, fill(&format!("bf-{i}"), &buy, 1, 100, 0));
+        accepted(&mut ledger, submit(&sell, "BTC", Side::Sell, 1, 100, 0));
+        accepted(&mut ledger, fill(&format!("sf-{i}"), &sell, 1, 100, 0));
+    }
+    let state = ledger.snapshot().unwrap();
+    assert_eq!(state.orders.len(), 6000);
+    assert_eq!(state.cash, 10_000);
+    assert_eq!(state.reserved_cash, 0);
+    assert_eq!(state.realized_pnl, 0);
+    assert!(state.holdings.is_empty());
+    assert!(state.orders.values().all(|order| order.status == Status::Filled));
+    let mut reused = submit("b-0", "BTC", Side::Buy, 1, 100, 0);
+    reused.event_id = "new-id".into();
+    rejected(&mut ledger, reused, LedgerError::OrderIdConflict);
+    rejected(&mut ledger, cancel("late-cancel", "b-0"), LedgerError::ClosedOrder);
+    rejected(&mut ledger, fill("late-fill", "s-0", 1, 100, 0), LedgerError::ClosedOrder);
+    assert_eq!(PaperLedger::replay(config(), ledger.journal().to_vec()).unwrap().snapshot().unwrap(), state);
+}

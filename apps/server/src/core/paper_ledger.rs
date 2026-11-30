@@ -193,6 +193,7 @@ pub(crate) struct PreparedAppend {
     base_len: usize,
     state: State,
     events: Vec<JournalEvent>,
+    closed_orders: BTreeMap<String, PaperOrder>,
 }
 
 /// Only this type owns mutable accounting state. Serialize access externally if
@@ -204,6 +205,8 @@ pub struct PaperLedger {
     state: State,
     journal: Vec<JournalEvent>,
     seen: BTreeMap<String, usize>,
+    // Completed orders remain immutable, addressable and visible in full snapshots.
+    closed_orders: BTreeMap<String, PaperOrder>,
 }
 
 fn add(left: u64, right: u64) -> Result<u64> {
@@ -253,6 +256,7 @@ impl PaperLedger {
             config,
             journal: Vec::new(),
             seen: BTreeMap::new(),
+            closed_orders: BTreeMap::new(),
         })
     }
 
@@ -264,7 +268,16 @@ impl PaperLedger {
         &self.journal
     }
 
+    /// Full historical account view, including every completed order.
     pub fn snapshot(&self) -> Result<AccountSnapshot> {
+        let mut snapshot = self.state.snapshot()?;
+        snapshot.orders.extend(self.closed_orders.clone());
+        Ok(snapshot)
+    }
+
+    /// Internal economic view. Closed orders carry no reservations or risk.
+    /// Do not expose this as a complete historical account snapshot.
+    pub(crate) fn active_snapshot(&self) -> Result<AccountSnapshot> {
         self.state.snapshot()
     }
 
@@ -287,8 +300,12 @@ impl PaperLedger {
         }
 
         let mut next = self.state.clone();
-        next.transition(&self.config, &event.action, !self.journal.is_empty())?;
+        next.transition(&self.config, &event.action, !self.journal.is_empty(), &ClosedHistory {
+            durable: &self.closed_orders, staged: None,
+        })?;
+        let completed = next.take_closed_orders();
         self.state = next;
+        self.closed_orders.extend(completed);
         self.seen.insert(event.event_id.clone(), self.journal.len());
         self.journal.push(event);
         Ok(ApplyOutcome::Applied)
@@ -299,6 +316,7 @@ impl PaperLedger {
     pub(crate) fn prepare_append(&self, events: &[JournalEvent]) -> Result<PreparedAppend> {
         let mut next = self.state.clone();
         let mut ids = BTreeSet::new();
+        let mut closed_orders = BTreeMap::new();
         for (index, event) in events.iter().enumerate() {
             if !valid_id(&event.event_id) {
                 return Err(LedgerError::InvalidInput);
@@ -306,12 +324,15 @@ impl PaperLedger {
             if self.seen.contains_key(&event.event_id) || !ids.insert(event.event_id.as_str()) {
                 return Err(LedgerError::EventIdConflict);
             }
-            next.transition(&self.config, &event.action, !self.journal.is_empty() || index > 0)?;
+            next.transition(&self.config, &event.action, !self.journal.is_empty() || index > 0,
+                &ClosedHistory { durable: &self.closed_orders, staged: Some(&closed_orders) })?;
+            closed_orders.extend(next.take_closed_orders());
         }
         Ok(PreparedAppend {
             base_len: self.journal.len(),
             state: next,
             events: events.to_vec(),
+            closed_orders,
         })
     }
 
@@ -320,6 +341,7 @@ impl PaperLedger {
     pub(crate) fn commit_append(&mut self, prepared: PreparedAppend) {
         assert_eq!(self.journal.len(), prepared.base_len, "Staged paper ledger changed");
         self.state = prepared.state;
+        self.closed_orders.extend(prepared.closed_orders);
         for event in prepared.events {
             self.seen.insert(event.event_id.clone(), self.journal.len());
             self.journal.push(event);
@@ -342,14 +364,35 @@ impl PaperLedger {
     }
 }
 
+/// Consult both durable history and closed orders produced earlier in a staged
+/// transaction without copying either map into the active economic state.
+struct ClosedHistory<'a> {
+    durable: &'a BTreeMap<String, PaperOrder>,
+    staged: Option<&'a BTreeMap<String, PaperOrder>>,
+}
+
+impl ClosedHistory<'_> {
+    fn get(&self, id: &str) -> Option<&PaperOrder> {
+        self.durable.get(id).or_else(|| self.staged.and_then(|orders| orders.get(id)))
+    }
+}
+
 impl State {
-    fn transition(&mut self, config: &PaperConfig, action: &Action, has_history: bool) -> Result<()> {
+    fn take_closed_orders(&mut self) -> BTreeMap<String, PaperOrder> {
+        let ids: Vec<_> = self.orders.iter().filter(|(_, order)| !order.is_open())
+            .map(|(id, _)| id.clone()).collect();
+        ids.into_iter().filter_map(|id| self.orders.remove(&id).map(|order| (id, order))).collect()
+    }
+
+    fn transition(&mut self, config: &PaperConfig, action: &Action, has_history: bool,
+        closed: &ClosedHistory<'_>,
+    ) -> Result<()> {
         match action {
             Action::Submit(terms) => {
                 if self.risk.is_some() && terms.side == Side::Buy {
                     return Err(LedgerError::RiskObservationRequired);
                 }
-                self.submit(config, terms)?;
+                self.submit(config, terms, closed)?;
             }
             Action::Fill {
                 order_id,
@@ -357,12 +400,12 @@ impl State {
                 price,
                 fee,
             } => {
-                if self.risk.is_some() && self.order_side(order_id)? == Side::Buy {
+                if self.risk.is_some() && self.order_side(order_id, closed)? == Side::Buy {
                     return Err(LedgerError::RiskObservationRequired);
                 }
-                self.fill(config, order_id, *lots, *price, *fee)?;
+                self.fill(config, order_id, *lots, *price, *fee, closed)?;
             }
-            Action::Cancel { order_id } => self.cancel(order_id)?,
+            Action::Cancel { order_id } => self.cancel(order_id, closed)?,
             Action::HaltBuys => self.halt_buys(),
             Action::ConfigureRisk(policy) => {
                 if has_history {
@@ -392,15 +435,15 @@ impl State {
                     return Err(LedgerError::InvalidInput);
                 }
                 let before = self.require_buy_risk(observation)?;
-                self.submit(config, terms)?;
+                self.submit(config, terms, closed)?;
                 self.finish_buy_risk(before, observation)?;
             }
             Action::GuardedFill { order_id, lots, price, fee, observation } => {
-                if self.order_side(order_id)? != Side::Buy {
+                if self.order_side(order_id, closed)? != Side::Buy {
                     return Err(LedgerError::InvalidInput);
                 }
                 let before = self.require_buy_risk(observation)?;
-                self.fill(config, order_id, *lots, *price, *fee)?;
+                self.fill(config, order_id, *lots, *price, *fee, closed)?;
                 self.finish_buy_risk(before, observation)?;
             }
         }
@@ -434,8 +477,9 @@ impl State {
     }
 
 
-    fn order_side(&self, order_id: &str) -> Result<Side> {
-        self.orders.get(order_id).map(|order| order.terms.side).ok_or(LedgerError::UnknownOrder)
+    fn order_side(&self, order_id: &str, closed: &ClosedHistory<'_>) -> Result<Side> {
+        self.orders.get(order_id).or_else(|| closed.get(order_id))
+            .map(|order| order.terms.side).ok_or(LedgerError::UnknownOrder)
     }
 
     fn evaluate_risk(&self, observation: &RiskObservation) -> Result<RiskTracker> {
@@ -482,7 +526,7 @@ impl State {
             .ok_or(LedgerError::InsufficientLots)
     }
 
-    fn submit(&mut self, config: &PaperConfig, terms: &OrderTerms) -> Result<()> {
+    fn submit(&mut self, config: &PaperConfig, terms: &OrderTerms, closed: &ClosedHistory<'_>) -> Result<()> {
         if !valid_id(&terms.order_id)
             || !valid_asset(&terms.asset)
             || terms.asset == config.quote_asset
@@ -491,7 +535,7 @@ impl State {
         {
             return Err(LedgerError::InvalidInput);
         }
-        if self.orders.contains_key(&terms.order_id) {
+        if self.orders.contains_key(&terms.order_id) || closed.get(&terms.order_id).is_some() {
             return Err(LedgerError::OrderIdConflict);
         }
 
@@ -563,9 +607,13 @@ impl State {
         lots: u64,
         price: u64,
         fee: u64,
+        closed: &ClosedHistory<'_>,
     ) -> Result<()> {
         if lots == 0 || price == 0 {
             return Err(LedgerError::InvalidInput);
+        }
+        if closed.get(order_id).is_some() {
+            return Err(LedgerError::ClosedOrder);
         }
         let mut order = self
             .orders
@@ -639,7 +687,10 @@ impl State {
         Ok(())
     }
 
-    fn cancel(&mut self, order_id: &str) -> Result<()> {
+    fn cancel(&mut self, order_id: &str, closed: &ClosedHistory<'_>) -> Result<()> {
+        if closed.get(order_id).is_some() {
+            return Err(LedgerError::ClosedOrder);
+        }
         let order = self
             .orders
             .get_mut(order_id)

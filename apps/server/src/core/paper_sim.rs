@@ -18,14 +18,14 @@ use crate::strategy::{ma_cross::MaCrossStrategy, rsi::RsiStrategy, Signal, Strat
 
 const MAX_BARS: usize = 240;
 /// Forward sessions have a larger but still bounded fixed-start history.
-pub const MAX_FORWARD_BARS: usize = 2048;
+pub const MAX_FORWARD_BARS: usize = 24_576;
 /// Separate offline research bound; not a forward account capacity.
 pub const MAX_RESEARCH_BARS: usize = 8192;
 pub const MAX_RESEARCH_FOLDS: usize = 256;
 const MAX_RESEARCH_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_STRATEGIES: usize = 8;
 const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_FORWARD_INPUT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_FORWARD_INPUT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_EXACT_F64: u64 = (1u64 << 53) - 1;
 const BPS: u128 = 10_000;
 
@@ -287,7 +287,7 @@ fn frame(asset: &str, at: u64, price: u64) -> RiskObservation {
 fn observe(ledger: &mut PaperLedger, id: String, observation: RiskObservation, max_dd: &mut u16) -> Result<EquityPoint> {
     let time = observation.at_ms;
     ledger.apply(event(id, Action::ObserveRisk(observation)))?;
-    let report = ledger.snapshot()?.risk.context("Missing replay risk policy")?
+    let report = ledger.active_snapshot()?.risk.context("Missing replay risk policy")?
         .last_report.context("Missing replay observation")?;
     *max_dd = (*max_dd).max(report.drawdown_bps);
     Ok(EquityPoint { at_ms: time, equity_atoms: report.equity, drawdown_bps: report.drawdown_bps })
@@ -477,7 +477,7 @@ impl ReplayRunner {
                 Signal::Sell => *sell_signals += 1,
                 Signal::Hold => {}
             }
-            let account = ledger.snapshot()?;
+            let account = ledger.active_snapshot()?;
             let held = account.holdings.get(asset).map_or(0, |holding| holding.lots);
             if pending.is_none() {
                 let side_lots = match signal {
@@ -506,7 +506,7 @@ impl ReplayRunner {
                 fill_price_atoms_per_lot: None, fee_atoms: 0, status: if seal_bars { AttemptStatus::AwaitingNextBar } else { AttemptStatus::Expired } });
         }
         ensure!(self.ledger.journal().len() <= MAX_EVENTS as usize, "Replay journal capacity exceeded");
-        let account = self.ledger.snapshot()?;
+        let account = self.ledger.active_snapshot()?;
         let last = account.risk.as_ref().and_then(|risk| risk.last_report.as_ref()).context("No evaluation sample")?;
         let fees_atoms = attempts.iter().try_fold(0u64, |total, a| total.checked_add(a.fee_atoms).context("Report fee overflow"))?;
         Ok(StrategyReport {

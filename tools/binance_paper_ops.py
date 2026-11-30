@@ -82,9 +82,9 @@ def report_rows(session, report, identity):
     checked_digest(report["archive_head_sha256"])
     count = integer(report["input_bar_count"], minimum=2, maximum=archive.MAX_FORWARD_BARS)
     bar_limit = integer(report["max_bar_count"], minimum=count, maximum=archive.MAX_FORWARD_BARS)
-    require(bar_limit in (240, archive.MAX_FORWARD_BARS), "invalid_bar_capacity")
+    require(bar_limit in (240, 2048, archive.MAX_FORWARD_BARS), "invalid_bar_capacity")
     event_limit = integer(report.get("max_event_count", 2048), minimum=1)
-    require(event_limit in (2048, supervisor.MAX_EVENT_COUNT), "invalid_event_capacity")
+    require(event_limit in supervisor.SUPPORTED_EVENT_LIMITS, "invalid_event_capacity")
     replay = report["replay"]
     checked_digest(replay["scenario_sha256"])
     require(replay["mode"] == "offline_paper_forward_reconstruction", "invalid_replay_mode")
