@@ -9,7 +9,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     pool::PoolConnection, Acquire, QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
 };
-use std::{collections::BTreeSet, fs::OpenOptions, path::Path, time::Duration};
+use std::{collections::BTreeSet, fs::{self, File, OpenOptions}, io::{Read, Write}, path::Path, time::Duration};
 
 use super::paper_ledger::{AccountSnapshot, ApplyOutcome, JournalEvent, PaperConfig, PaperLedger};
 
@@ -37,6 +37,10 @@ const MAX_PAYLOAD_BYTES: usize = 4096;
 const BACKUP_VERSION: u32 = 1;
 /// Bound the complete logical backup before parsing untrusted input.
 pub const MAX_BACKUP_BYTES: usize = 65 * 1024 * 1024;
+/// Bound each logical backup segment independently of the full journal size.
+pub const SEGMENT_EVENTS: usize = 1024;
+const MAX_SEGMENT_BYTES: usize = SEGMENT_EVENTS * (MAX_PAYLOAD_BYTES + 1) + 2;
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +86,43 @@ struct BackupV1 {
     config: PaperConfig,
     head: JournalHead,
     events: Vec<JournalEvent>,
+}
+
+/// Independent account configuration and exact trusted journal head.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalTransferInput {
+    pub config: PaperConfig,
+    pub checkpoint: JournalCheckpoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SegmentedBackupReceipt {
+    pub checkpoint: JournalCheckpoint,
+    pub segments: usize,
+    pub manifest_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SegmentDescriptor {
+    first_sequence: i64,
+    last_sequence: i64,
+    previous_hash: String,
+    last_hash: String,
+    bytes: usize,
+    sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SegmentedManifest {
+    version: u32,
+    ledger_id: String,
+    config: PaperConfig,
+    head: JournalHead,
+    segment_events: usize,
+    segments: Vec<SegmentDescriptor>,
 }
 
 /// An explicitly identified, isolated, single-currency paper account. Separate
@@ -318,6 +359,87 @@ impl PaperStore {
         let (head, ledger) = replay_with_head(&config, ledger_id, &backup.events, Some(&expected))?;
         ensure!(head == expected.head, "Paper backup replay head mismatch");
         Self::create_from_ledger(path, ledger_id, ledger, Some(expected)).await
+    }
+
+
+    /// Export a consistent, fully audited logical backup into a NEW directory.
+    /// Require an exact externally retained head; no old directory is modified.
+    /// Each segment is bounded and fsynced; the manifest is published last.
+    pub async fn export_segmented_backup(
+        &self, directory: &Path, expected: &JournalCheckpoint,
+    ) -> Result<SegmentedBackupReceipt> {
+        validate_checkpoint(&self.ledger_id, expected)?;
+        let mut tx = self.pool.begin().await?;
+        let (ledger, head) = self.load(&mut tx).await?;
+        ensure!(head == expected.head, "Segmented export checkpoint mismatch");
+        tx.commit().await?;
+
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(directory).context("Segmented backup requires a new directory")?;
+
+        let mut sequence = 0i64;
+        let mut hash = genesis(&self.ledger_id, &encode(&self.config)?);
+        let mut segments = Vec::new();
+        for (index, events) in ledger.journal().chunks(SEGMENT_EVENTS).enumerate() {
+            let first_sequence = sequence + 1;
+            let previous_hash = hash.clone();
+            for event in events {
+                sequence += 1;
+                hash = event_digest(sequence, &hash, &encode(event)?);
+            }
+            let bytes = serde_json::to_vec(events)?;
+            ensure!(bytes.len() <= MAX_SEGMENT_BYTES, "Segmented backup payload too large");
+            write_new(&directory.join(segment_name(index)), &bytes)?;
+            segments.push(SegmentDescriptor {
+                first_sequence, last_sequence: sequence, previous_hash, last_hash: hash.clone(),
+                bytes: bytes.len(), sha256: hex::encode(Sha256::digest(&bytes)),
+            });
+        }
+        ensure!(sequence == head.sequence && hash == head.hash, "Segmented backup head mismatch");
+        let manifest = SegmentedManifest {
+            version: 1, ledger_id: self.ledger_id.clone(), config: self.config.clone(),
+            head, segment_events: SEGMENT_EVENTS, segments,
+        };
+        let bytes = serde_json::to_vec(&manifest)?;
+        ensure!(bytes.len() <= MAX_MANIFEST_BYTES, "Segmented manifest too large");
+        write_new(&directory.join("manifest.json"), &bytes)?;
+        sync_directory(directory)?;
+        if let Some(parent) = directory.parent() {
+            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            sync_directory(parent)?;
+        }
+        let receipt = SegmentedBackupReceipt {
+            checkpoint: expected.clone(), segments: manifest.segments.len(),
+            manifest_sha256: hex::encode(Sha256::digest(&bytes)),
+        };
+        // Independent readback of the exact files and economic history.
+        ensure!(Self::verify_segmented_backup(directory, &self.config, expected)? == receipt,
+            "Segmented backup readback mismatch");
+        Ok(receipt)
+    }
+
+    /// Offline validation only. The final hash and account config must come
+    /// from trusted independent evidence, not the untrusted backup itself.
+    pub fn verify_segmented_backup(
+        directory: &Path, config: &PaperConfig, expected: &JournalCheckpoint,
+    ) -> Result<SegmentedBackupReceipt> {
+        Ok(read_segmented(directory, config, expected)?.1)
+    }
+
+    /// Restore to a NEW SQLite database only after all segments have passed
+    /// economic replay and exact trusted head verification. Existing accounts
+    /// are never overwritten or automatically activated.
+    pub async fn restore_segmented_backup(
+        path: &Path, directory: &Path, config: &PaperConfig, expected: &JournalCheckpoint,
+    ) -> Result<(Self, SegmentedBackupReceipt)> {
+        let (ledger, receipt) = read_segmented(directory, config, expected)?;
+        let store = Self::create_from_ledger(path, &expected.ledger_id, ledger, Some(expected.clone())).await?;
+        Ok((store, receipt))
     }
 
     /// Read-only SQLite connection; no writable fallback or journal-mode change.
@@ -914,6 +1036,109 @@ impl IncrementalPaperWriter {
         drop(connection);
         store.close().await;
     }
+}
+
+
+fn segment_name(index: usize) -> String {
+    format!("segment-{:06}.json", index + 1)
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    ensure!(fs::symlink_metadata(path)?.file_type().is_file(), "Backup member is not a regular file");
+    let mut bytes = Vec::new();
+    File::open(path)?.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= max_bytes, "Oversized backup member");
+    Ok(bytes)
+}
+
+pub fn read_journal_transfer_input(path: &Path) -> Result<JournalTransferInput> {
+    let bytes = read_bounded_file(path, 16 * 1024)?;
+    let input: JournalTransferInput = serde_json::from_slice(&bytes)?;
+    validate_identity(&input.checkpoint.ledger_id, &input.config)?;
+    validate_checkpoint(&input.checkpoint.ledger_id, &input.checkpoint)?;
+    Ok(input)
+}
+
+fn read_segmented(
+    directory: &Path, config: &PaperConfig, expected: &JournalCheckpoint,
+) -> Result<(PaperLedger, SegmentedBackupReceipt)> {
+    validate_identity(&expected.ledger_id, config)?;
+    validate_checkpoint(&expected.ledger_id, expected)?;
+    ensure!(fs::symlink_metadata(directory)?.file_type().is_dir(), "Backup requires a real directory");
+    let bytes = read_bounded_file(&directory.join("manifest.json"), MAX_MANIFEST_BYTES)?;
+    let manifest: SegmentedManifest = serde_json::from_slice(&bytes)?;
+    ensure!(serde_json::to_vec(&manifest)? == bytes, "Noncanonical segmented manifest");
+    ensure!(manifest.version == 1 && manifest.segment_events == SEGMENT_EVENTS,
+        "Unsupported segmented backup version");
+    ensure!(manifest.ledger_id == expected.ledger_id && &manifest.config == config
+        && manifest.head == expected.head, "Segmented backup identity or checkpoint mismatch");
+
+    let total = usize::try_from(expected.head.sequence)?;
+    let count = total.div_ceil(SEGMENT_EVENTS);
+    ensure!(manifest.segments.len() == count, "Unexpected backup segment count");
+    let mut names = BTreeSet::from(["manifest.json".to_owned()]);
+    for index in 0..count { names.insert(segment_name(index)); }
+    // Reject missing and unexpected members, without trusting any path from JSON.
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("Invalid backup filename"))?;
+        ensure!(names.remove(&name) && entry.file_type()?.is_file(), "Unexpected backup member");
+    }
+    ensure!(names.is_empty(), "Missing segmented backup member");
+
+    let mut ledger = PaperLedger::new(config.clone())?;
+    let mut hash = genesis(&expected.ledger_id, &encode(config)?);
+    let mut sequence = 0i64;
+    for (index, descriptor) in manifest.segments.iter().enumerate() {
+        let remaining = total.checked_sub(ledger.journal().len()).context("Segment length overflow")?;
+        let expected_count = remaining.min(SEGMENT_EVENTS);
+        ensure!(descriptor.first_sequence == sequence + 1
+            && descriptor.last_sequence == sequence + i64::try_from(expected_count)?
+            && descriptor.previous_hash == hash
+            && (1..=MAX_SEGMENT_BYTES).contains(&descriptor.bytes),
+            "Segmented backup boundary mismatch");
+        let payload = read_bounded_file(&directory.join(segment_name(index)), MAX_SEGMENT_BYTES)?;
+        ensure!(payload.len() == descriptor.bytes
+            && hex::encode(Sha256::digest(&payload)) == descriptor.sha256, "Segment byte digest mismatch");
+        let events: Vec<JournalEvent> = serde_json::from_slice(&payload)?;
+        ensure!(events.len() == expected_count && serde_json::to_vec(&events)? == payload,
+            "Noncanonical segment or event count mismatch");
+        for event in events {
+            sequence += 1;
+            hash = event_digest(sequence, &hash, &encode(&event)?);
+            ensure!(ledger.apply(event)? == ApplyOutcome::Applied, "Duplicate accepted segment event");
+        }
+        ensure!(sequence == descriptor.last_sequence && hash == descriptor.last_hash,
+            "Segment economic journal head mismatch");
+    }
+    ensure!(sequence == expected.head.sequence && hash == expected.head.hash,
+        "Segmented backup final trusted checkpoint mismatch");
+    Ok((ledger, SegmentedBackupReceipt {
+        checkpoint: expected.clone(), segments: count,
+        manifest_sha256: hex::encode(Sha256::digest(&bytes)),
+    }))
 }
 
 fn validate_identity(ledger_id: &str, config: &PaperConfig) -> Result<()> {

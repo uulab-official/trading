@@ -57,6 +57,19 @@ enum Cli {
         #[arg(long)]
         initialize: bool,
     },
+    /// Export, verify or restore a segmented logical PAPER journal backup.
+    PaperJournal {
+        #[arg(long, value_enum)]
+        mode: JournalTransferMode,
+        /// JSON with independently retained config and exact checkpoint.
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        archive: std::path::PathBuf,
+        /// Existing database for export; new database for restore. Omit for verify.
+        #[arg(long)]
+        database: Option<std::path::PathBuf>,
+    },
     /// Verify persisted historical accounts without changing them.
     PaperAudit {
         #[arg(long)]
@@ -83,6 +96,9 @@ enum Cli {
         max_train_drawdown_bps: u16,
     },
 }
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum JournalTransferMode { Export, Verify, Restore }
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -137,6 +153,32 @@ async fn main() -> Result<()> {
         Cli::PaperForwardStream { output_dir, initialize } => {
             core::paper_sim::run_forward_stream(&output_dir, initialize,
                 std::io::stdin().lock(), std::io::stdout().lock()).await?;
+        }
+        Cli::PaperJournal { mode, input, archive, database } => {
+            use core::paper_store::{PaperStore, read_journal_transfer_input};
+            let input = read_journal_transfer_input(&input)?;
+            let receipt = match mode {
+                JournalTransferMode::Export => {
+                    let db = database.as_ref().ok_or_else(|| anyhow::anyhow!("Export requires --database"))?;
+                    let store = PaperStore::open_read_only_with_checkpoint(db, &input.checkpoint.ledger_id,
+                        input.config.clone(), input.checkpoint.clone()).await?;
+                    let receipt = store.export_segmented_backup(&archive, &input.checkpoint).await?;
+                    store.close().await;
+                    receipt
+                }
+                JournalTransferMode::Verify => {
+                    anyhow::ensure!(database.is_none(), "Verify refuses --database");
+                    PaperStore::verify_segmented_backup(&archive, &input.config, &input.checkpoint)?
+                }
+                JournalTransferMode::Restore => {
+                    let db = database.as_ref().ok_or_else(|| anyhow::anyhow!("Restore requires --database"))?;
+                    let (store, receipt) = PaperStore::restore_segmented_backup(db, &archive,
+                        &input.config, &input.checkpoint).await?;
+                    store.close().await;
+                    receipt
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
         Cli::PaperAudit { input, output_dir, html } => {
             let input = core::paper_sim::read_input(&input)?;
@@ -315,6 +357,7 @@ mod tests {
             Some("paper-audit"),
             Some("paper-forward"),
             Some("paper-forward-stream"),
+            Some("paper-journal"),
             Some("paper-walk-forward"),
         ] {
             let mut arguments = vec!["trading-server"];

@@ -30,7 +30,7 @@ Worker, 대시보드, 기존 Python 원장, 거래소 private API에 연결하�
   공격자가 DB 전체를 다시 해싱하거나 head까지 함께 이전 버전으로 되돌린 경우
   외부의 신뢰 가능한 head 없이는 검출할 수 없다. 새 체크포인트 API를 통해
   독립적으로 보관한 prefix를 검증할 수 있지만 외부 저장 서비스는 미구현이다.
-- 버전 1은 전체 재생 방식이며 최대 16,384 이벤트, 이벤트 JSON 최대 4,096바이트다.
+- 버전 1은 전체 재생 방식이며 최대 196,608 이벤트, 이벤트 JSON 최대 4,096바이트다.
   한도 초과 신규 이벤트는 거부한다. 동일 이벤트 재전송은 먼저 확인한다.
   입력 행을 스트리밍 검증하고 전체 누락 접미사를 한 트랜잭션으로 추가하는
   forward 경로가 있지만, 스냅샷 기반 증분 재생 및 무제한 저널은 미구현이다.
@@ -58,7 +58,7 @@ cargo test --locked
 `apply_batch(expected, events)`는 최대 128개 이벤트를 하나의 SQLite writer transaction으로
 처리한다. 기존 이력 전체를 한 번 재검증한 뒤 모든 이벤트를 메모리 원장에서 검증하고,
 이벤트 행과 마지막 head를 함께 커밋한다. 중간 이벤트 또는 DB 쓰기가 실패하면 전체를
-롤백한다. 기존 16,384 이벤트 한도는 유지한다. 전체 감사 생략이나 검증되지 않은 캐시는
+롤백한다. 기존 196,608 이벤트 한도는 유지한다. 전체 감사 생략이나 검증되지 않은 캐시는
 도입하지 않았으며, 무제한 장기 원장이나 측정된 처리량 향상을 의미하지 않는다.
 
 호출자는 직전의 검증된 checkpoint를 예상 head로 전달한다. 최신 head와 다르면 신규
@@ -71,3 +71,5 @@ cargo test --locked
 `open_read_only`는 SQLite read-only 및 query_only를 사용하고 쓰기 요청을 거부한다.
 WAL 읽기에 SQLite 보조 파일이 필요할 수 있으며, 쓰기 가능 연결로 자동 대체하지 않는다.
 신규 회귀: `cargo test --locked --test paper_batch_test`.
+
+See [RUST_PAPER_SEGMENTED_BACKUP.md](RUST_PAPER_SEGMENTED_BACKUP.md) for bounded per-segment logical backup/restore. The monolithic backup byte bound remains separate.

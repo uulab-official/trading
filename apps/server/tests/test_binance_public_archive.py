@@ -298,7 +298,9 @@ class BinanceArchiveTests(unittest.TestCase):
             self.run_sync()
             with self.assertRaises(archive.ArchiveError):
                 archive.export_forward(self.path, START, template, clock=self.feed.clock)
-            result = archive.export_forward(self.path, START + STEP, template, clock=self.feed.clock)
+            result = archive.export_forward(
+                self.path, START + STEP, template, clock=self.feed.clock
+            )
             self.assertEqual(len(result["scenario"]["bars"]), archive.MAX_FORWARD_BARS)
 
     def test_owner_lock_and_stale_capture(self):

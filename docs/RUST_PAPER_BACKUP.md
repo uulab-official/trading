@@ -67,3 +67,5 @@ checkpoint prefix acceptance, valid forks, rollback after opening, tampered or
 oversized backups, exact-checkpoint requirements, refusal to overwrite, empty
 backup, concurrent export/append, and malformed checkpoint identity. The commands
 above describe validation to run, not test results.
+
+For larger logical histories use [segmented logical backup](RUST_PAPER_SEGMENTED_BACKUP.md). The monolithic 65 MiB input/output byte limit is unchanged even when the journal supports more events.
