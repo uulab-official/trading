@@ -93,3 +93,5 @@ A refusal is recorded as a failed smoke job, never a synthetic success;
 do not bypass access restrictions or silently substitute mock data.
 A passing result establishes only the tested sample's format/checksum
 or same-provider consistency, not profitability or operational uptime.
+
+For a fixed actual-data research trial, see [BINANCE_PUBLIC_RESEARCH_TRIAL.md](BINANCE_PUBLIC_RESEARCH_TRIAL.md).

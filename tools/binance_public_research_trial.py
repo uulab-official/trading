@@ -1,0 +1,318 @@
+"""One bounded, reproducible actual-public-data PAPER research trial.
+
+The dates and modeled assumptions are intentionally fixed, not trade advice.
+Only public historical file download and local offline Rust research are used.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from datetime import date, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tools import binance_history_evidence as history
+from tools import binance_public_archive as archive
+
+SYMBOL = "BTCUSDT"
+INTERVAL = "1h"
+START = date(2024, 12, 19)
+DEVELOPMENT_DAYS = 13
+HOLDOUT_DAY = START + timedelta(days=DEVELOPMENT_DAYS)
+TRAIN_BARS = 120
+TEST_BARS = 24
+MAX_OUTPUT = 4 * 1024 * 1024
+
+# Fixed artificial research grid and costs, not historical broker filters.
+# Quote scale 10 represents a 0.01 quote tick times 1e-8 BTC exactly.
+TEMPLATE = {
+    "version": 1,
+    "account": {
+        "quote_asset": "USDT",
+        "initial_cash": 10_000_000_000_000,
+        "max_order_cost": 2_500_000_000_000,
+        "max_asset_cost": 2_500_000_000_000,
+        "max_assets": 1,
+        "max_realized_loss": 1_000_000_000_000,
+    },
+    "risk": {
+        "max_daily_loss_bps": 500,
+        "max_drawdown_bps": 1000,
+        "max_total_exposure_bps": 2500,
+        "max_asset_exposure_bps": 2500,
+        "max_mark_age_ms": 60_000,
+    },
+    "quote_scale": 10,
+    "market": {
+        "base_asset": "BTC",
+        "lot_size": "0.00000001",
+        "price_tick": "0.01",
+        "min_quantity": "0.00001",
+        "max_quantity": None,
+        "min_price": None,
+        "max_price": None,
+        "min_notional": "5",
+        "max_notional": None,
+    },
+    "timeframe": INTERVAL,
+    "warmup_bars": 24,
+    "execution": {
+        "buy_lots": 100_000,
+        "delay_bars": 1,
+        "fee_bps": 10,
+        "slippage_bps": 5,
+        "participation_bps": 100,
+        "style": {"kind": "market"},
+    },
+    "strategies": [
+        {"id": "ma-5-20", "strategy": {"kind": "ma_cross", "fast": 5, "slow": 20}},
+        {
+            "id": "rsi-14",
+            "strategy": {"kind": "rsi", "period": 14, "oversold": 30, "overbought": 70},
+        },
+    ],
+    "bars": [],
+}
+
+
+def require(condition, reason):
+    if not condition:
+        raise archive.ArchiveError(reason)
+
+
+def publish(path, value):
+    raw = archive.canonical(value).encode("ascii")
+    history.write_new(path, raw)
+    return history.sha256(raw)
+
+
+def run_research(binary, command, args, directory):
+    require(
+        command in ("paper-walk-forward", "paper-holdout-plan", "paper-holdout-evaluate"),
+        "unsupported_research_command",
+    )
+    try:
+        result = subprocess.run(
+            [str(binary), command, *args],
+            cwd=directory,
+            env={},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=180,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise archive.ArchiveError("research_cli_timeout") from None
+    require(result.returncode == 0, "research_cli_refused")
+    require(0 < len(result.stdout) <= MAX_OUTPUT, "research_report_size")
+    value = json.loads(result.stdout, object_pairs_hook=archive.unique_object)
+    require(isinstance(value, dict), "invalid_research_report")
+    require(value.get("live_orders_enabled") is False, "invalid_research_execution_flag")
+    return value, result.stdout
+
+
+def collect_day(day, raw_dir, receipt_dir, *, downloader, cross_check=False):
+    candidate = raw_dir / f"capture-{day.isoformat()}"
+    receipt = downloader(
+        SYMBOL, INTERVAL, day, candidate, cross_check_rest=cross_check
+    )
+    name = history.filename(SYMBOL, INTERVAL, day)
+    require(
+        receipt["filename"] == name
+        and receipt["date"] == day.isoformat()
+        and receipt["bars"] == 24
+        and receipt["live_orders_enabled"] is False
+        and receipt["rest_same_provider_cross_checked"] is cross_check,
+        "unexpected_download_receipt",
+    )
+    # Move only the already verified file into the private manifest directory.
+    (candidate / name).rename(raw_dir / name)
+    publish(receipt_dir / f"{day.isoformat()}.json", receipt)
+    return {"date": day.isoformat(), "sha256": receipt["sha256"]}
+
+
+def export_envelope(output, raw_dir, days, label):
+    manifest = output / f"{label}-manifest.json"
+    head = publish(
+        manifest,
+        {"version": 1, "symbol": SYMBOL, "interval": INTERVAL, "days": days},
+    )
+    return history.export_research(
+        manifest,
+        head,
+        raw_dir,
+        TEMPLATE,
+        start_open_ms=history.midnight(START),
+        count=len(days) * 24,
+    ), head
+
+
+def trial(binary, output, *, downloader=history.download_day, runner=run_research):
+    binary = Path(binary).resolve(strict=True)
+    require(binary.is_file() and os.access(binary, os.X_OK), "invalid_research_binary")
+    output = Path(output)
+    output = output.parent.resolve(strict=True) / output.name
+    require(not os.path.lexists(output), "research_output_exists")
+    output.mkdir(mode=0o700)
+    receipts = output / "receipts"
+    receipts.mkdir(mode=0o700)
+    template_sha256 = publish(output / "template.json", TEMPLATE)
+    with tempfile.TemporaryDirectory(prefix="public-paper-study-") as temporary:
+        root = Path(temporary)
+        raw_dir = root / "raw"
+        raw_dir.mkdir(mode=0o700)
+        days = [
+            collect_day(
+                START + timedelta(days=index), raw_dir, receipts, downloader=downloader
+            )
+            for index in range(DEVELOPMENT_DAYS)
+        ]
+        development, development_head = export_envelope(output, raw_dir, days, "development")
+        dev_path = root / "development.json"
+        publish(dev_path, development)
+        selection_args = [
+            "--train-bars",
+            str(TRAIN_BARS),
+            "--min-train-fills",
+            "1",
+            "--max-train-drawdown-bps",
+            "1000",
+        ]
+        plan, plan_bytes = runner(
+            binary,
+            "paper-holdout-plan",
+            ["--input", str(dev_path), "--holdout-bars", str(TEST_BARS), *selection_args],
+            root,
+        )
+        require(
+            plan["mode"] == "offline_paper_holdout_plan"
+            and plan["source"] == history.SOURCE
+            and plan["development_bar_count"] == DEVELOPMENT_DAYS * 24
+            and plan["holdout_start_ms"] == history.midnight(HOLDOUT_DAY)
+            and plan["holdout_end_ms"] == history.midnight(HOLDOUT_DAY) + history.DAY_MS - 1,
+            "unexpected_holdout_plan",
+        )
+        plan_path = output / "holdout-plan.json"
+        history.write_new(plan_path, plan_bytes)
+        plan_sha256 = history.sha256(plan_bytes)
+        # Emit the exact digest BEFORE requesting the reserved day's data.
+        # This is local/CI evidence, not proof nobody previously viewed the day.
+        print(f"Frozen plan SHA-256: {plan_sha256}", flush=True)
+        walk, _ = runner(
+            binary,
+            "paper-walk-forward",
+            [
+                "--input",
+                str(dev_path),
+                "--archive-input",
+                "--test-bars",
+                str(TEST_BARS),
+                *selection_args,
+            ],
+            root,
+        )
+        require(
+            walk["mode"] == "offline_paper_archive_research"
+            and walk["source"] == history.SOURCE
+            and walk["input_bar_count"] == DEVELOPMENT_DAYS * 24,
+            "unexpected_development_report",
+        )
+        # The selected holdout candidate and its boundaries are fixed.
+        days.append(
+            collect_day(HOLDOUT_DAY, raw_dir, receipts, downloader=downloader, cross_check=True)
+        )
+        full, full_head = export_envelope(output, raw_dir, days, "full")
+        full_path = root / "full.json"
+        publish(full_path, full)
+        holdout, _ = runner(
+            binary,
+            "paper-holdout-evaluate",
+            [
+                "--input",
+                str(full_path),
+                "--plan",
+                str(plan_path),
+                "--expected-plan-sha256",
+                plan_sha256,
+            ],
+            root,
+        )
+        require(
+            holdout["mode"] == "offline_paper_final_holdout"
+            and holdout["selected_strategy"] == plan["selected_strategy"]
+            and holdout["holdout_start_ms"] == plan["holdout_start_ms"]
+            and holdout["holdout_end_ms"] == plan["holdout_end_ms"],
+            "unexpected_holdout_report",
+        )
+        research = walk["research"]
+        tested = holdout["holdout_result"]
+        summary = {
+            "version": 1,
+            "mode": "fixed_public_history_paper_study",
+            "live_orders_enabled": False,
+            "safe_to_submit": False,
+            "actual_account_verified": False,
+            "real_operation_uptime_proven": False,
+            "market_rules_historically_verified": False,
+            "modeled_costs_not_broker_fills": True,
+            "historical_data_only": True,
+            "symbol": SYMBOL,
+            "interval": INTERVAL,
+            "development_days": DEVELOPMENT_DAYS,
+            "development_bars": DEVELOPMENT_DAYS * 24,
+            "holdout_date": HOLDOUT_DAY.isoformat(),
+            "holdout_bars": TEST_BARS,
+            "total_bars": len(days) * 24,
+            "template_sha256": template_sha256,
+            "development_manifest_sha256": development_head,
+            "full_manifest_sha256": full_head,
+            "plan_file_sha256": plan_sha256,
+            "development_research_sha256": walk["research_sha256"],
+            "holdout_evaluation_sha256": holdout["evaluation_sha256"],
+            "development": {
+                "evaluated_folds": research["evaluated_folds"],
+                "skipped_folds": research["skipped_folds"],
+                "positive_test_folds": research["positive_test_folds"],
+                "mean_test_return_bps": research["mean_test_return_bps"],
+                "worst_test_drawdown_bps": research["worst_test_drawdown_bps"],
+            },
+            "holdout": None if tested is None else {
+                "strategy": tested["id"],
+                "return_bps": tested["return_bps"],
+                "max_sampled_drawdown_bps": tested["max_sampled_drawdown_bps"],
+                "fills": tested["fills"],
+                "fees_atoms": tested["fees_atoms"],
+                "quote_scale": TEMPLATE["quote_scale"],
+                "buys_halted": tested["buys_halted"],
+            },
+        }
+        publish(output / "summary.json", summary)
+        history.sync_directory(receipts)
+        history.sync_directory(output)
+        history.sync_directory(output.parent)
+        return summary
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--allow-public-download", action="store_true", required=True)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        result = trial(args.binary, args.output)
+        print(archive.canonical(result))
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        parser.exit(2, "Public research trial refused; inspect retained evidence locally.\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
