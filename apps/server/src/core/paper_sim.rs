@@ -561,7 +561,8 @@ pub struct WalkForwardConfig {
     pub max_train_drawdown_bps: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrainingCandidate {
     pub id: String,
     pub final_equity_atoms: u64,
@@ -604,6 +605,27 @@ pub struct WalkForwardReport {
     pub folds: Vec<WalkForwardFold>,
 }
 
+fn select_training(
+    training: &ReplayInput, config: WalkForwardConfig,
+) -> Result<(Vec<TrainingCandidate>, Option<String>)> {
+    let train_report = simulate(training)?;
+    let candidates: Vec<TrainingCandidate> = train_report.results.iter().map(|r| TrainingCandidate {
+        id: r.id.clone(), final_equity_atoms: r.final_equity_atoms, return_bps: r.return_bps,
+        max_sampled_drawdown_bps: r.max_sampled_drawdown_bps,
+        fills: r.fills, buys_halted: r.buys_halted,
+        eligible: !r.buys_halted && r.fills >= config.min_train_fills
+            && r.max_sampled_drawdown_bps <= config.max_train_drawdown_bps,
+    }).collect();
+    // Exact marked equity ranks equal-starting-cash candidates.
+    // Ties prefer lower drawdown, then lexicographically smaller ID.
+    let chosen = candidates.iter().filter(|c| c.eligible).max_by(|a,b| {
+        a.final_equity_atoms.cmp(&b.final_equity_atoms)
+            .then_with(|| b.max_sampled_drawdown_bps.cmp(&a.max_sampled_drawdown_bps))
+            .then_with(|| b.id.cmp(&a.id))
+    }).map(|c| c.id.clone());
+    Ok((candidates, chosen))
+}
+
 /// Rolling train-only candidate selection. The selected test uses only
 /// prior warmup bars and fresh cash, never the training account's positions.
 /// Skipped folds have no fabricated return. No database writes occur.
@@ -644,21 +666,7 @@ fn walk_forward_bounded(
         let test_end = test_start + config.test_bars;
         let mut training = fixed.clone();
         training.bars = input.bars[train_start - input.warmup_bars..test_start].to_vec();
-        let train_report = simulate(&training)?;
-        let candidates: Vec<TrainingCandidate> = train_report.results.iter().map(|r| TrainingCandidate {
-            id: r.id.clone(), final_equity_atoms: r.final_equity_atoms, return_bps: r.return_bps,
-            max_sampled_drawdown_bps: r.max_sampled_drawdown_bps,
-            fills: r.fills, buys_halted: r.buys_halted,
-            eligible: !r.buys_halted && r.fills >= config.min_train_fills
-                && r.max_sampled_drawdown_bps <= config.max_train_drawdown_bps,
-        }).collect();
-        // Exact marked equity ranks equal-starting-cash candidates.
-        // Ties prefer lower drawdown, then lexicographically smaller ID.
-        let chosen = candidates.iter().filter(|c| c.eligible).max_by(|a,b| {
-            a.final_equity_atoms.cmp(&b.final_equity_atoms)
-                .then_with(|| b.max_sampled_drawdown_bps.cmp(&a.max_sampled_drawdown_bps))
-                .then_with(|| b.id.cmp(&a.id))
-        }).map(|c| c.id.clone());
+        let (candidates, chosen) = select_training(&training, config)?;
         let test_result = if let Some(id) = &chosen {
             let mut testing = fixed.clone();
             testing.bars = input.bars[test_start - input.warmup_bars..test_end].to_vec();
@@ -749,17 +757,163 @@ pub fn read_archive_research_input(path: &Path) -> Result<ArchiveResearchInput> 
     Ok(serde_json::from_slice(&bytes).context("Invalid archive research scenario")?)
 }
 
+
+fn validate_research_source(input: &ArchiveResearchInput) -> Result<()> {
+    ensure!(input.version == 1, "Unsupported archive research version");
+    ensure!(matches!(input.source.as_str(), "binance-spot-public-utc-v1" | "binance-spot-daily-file-v1" | "synthetic-fixture-v1"),
+        "Unsupported research source");
+    ensure!(valid_digest(&input.source_id) && valid_digest(&input.archive_head_sha256)
+        && valid_digest(&input.range_end_sha256), "Invalid archive research provenance");
+    Ok(())
+}
+
+/// Freeze one strategy using a development-only archive input. The future
+/// holdout bars must not be supplied to this function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoldoutPlan {
+    pub version: u32,
+    pub mode: String,
+    pub live_orders_enabled: bool,
+    pub source: String,
+    pub source_id: String,
+    pub development_archive_head: String,
+    pub development_range_end: String,
+    pub development_scenario_sha256: String,
+    pub development_bar_count: usize,
+    pub selection_start_ms: u64,
+    pub selection_end_ms: u64,
+    pub holdout_start_ms: u64,
+    pub holdout_end_ms: u64,
+    /// test_bars is the exact reserved holdout length.
+    pub config: WalkForwardConfig,
+    pub training_candidates: Vec<TrainingCandidate>,
+    pub selected_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HoldoutReport {
+    pub mode: &'static str,
+    pub live_orders_enabled: bool,
+    pub canonical_plan_sha256: String,
+    pub evaluation_sha256: String,
+    pub source: String,
+    pub source_id: String,
+    pub archive_head_sha256: String,
+    pub range_end_sha256: String,
+    pub full_scenario_sha256: String,
+    pub development_scenario_sha256: String,
+    pub holdout_start_ms: u64,
+    pub holdout_end_ms: u64,
+    pub selected_strategy: Option<String>,
+    pub holdout_result: Option<StrategyReport>,
+}
+
+pub fn holdout_plan(input: &ArchiveResearchInput, config: WalkForwardConfig) -> Result<HoldoutPlan> {
+    validate_research_source(input)?;
+    let prepared = prepare_bounded(&input.scenario, MAX_RESEARCH_BARS)?;
+    ensure!(config.train_bars >= 2 && config.test_bars >= 2
+        && config.min_train_fills > 0 && config.min_train_fills <= config.train_bars
+        && config.max_train_drawdown_bps <= 10_000, "Invalid holdout parameters");
+    let scenario = &input.scenario;
+    let train_window = scenario.warmup_bars.checked_add(config.train_bars)
+        .context("Holdout training window overflow")?;
+    let test_window = scenario.warmup_bars.checked_add(config.test_bars)
+        .context("Holdout test window overflow")?;
+    let full_count = scenario.bars.len().checked_add(config.test_bars).context("Holdout size overflow")?;
+    ensure!(train_window <= MAX_BARS && test_window <= MAX_BARS
+        && full_count <= MAX_RESEARCH_BARS, "Holdout window exceeds capacity");
+    let start = scenario.bars.len().checked_sub(train_window)
+        .context("Insufficient development bars")?;
+    let last = prepared.bars.last().context("Empty development history")?;
+    let holdout_start = last.close_ms.checked_add(1).context("Holdout timestamp overflow")?;
+    let holdout_end = holdout_start.checked_add(
+        u64::try_from(config.test_bars)?.checked_mul(interval(&scenario.timeframe)?)
+            .context("Holdout time range overflow")?
+    ).and_then(|end| end.checked_sub(1)).context("Holdout timestamp overflow")?;
+    ensure!(DateTime::<Utc>::from_timestamp_millis(i64::try_from(holdout_end)?).is_some(),
+        "Unsupported holdout timestamp");
+    let mut training = scenario.clone();
+    training.bars = scenario.bars[start..].to_vec();
+    let (candidates, chosen) = select_training(&training, config)?;
+    Ok(HoldoutPlan {
+        version: 1, mode: "offline_paper_holdout_plan".into(), live_orders_enabled: false,
+        source: input.source.clone(), source_id: input.source_id.clone(),
+        development_archive_head: input.archive_head_sha256.clone(),
+        development_range_end: input.range_end_sha256.clone(),
+        development_scenario_sha256: prepared.fingerprint,
+        development_bar_count: scenario.bars.len(),
+        selection_start_ms: prepared.bars[start + scenario.warmup_bars].open_ms,
+        selection_end_ms: last.close_ms, holdout_start_ms: holdout_start, holdout_end_ms: holdout_end,
+        config, training_candidates: candidates, selected_strategy: chosen,
+    })
+}
+
+/// Validate the exact retained file bytes before interpreting the plan. The
+/// caller must obtain the digest independently, not from the same file.
+pub fn read_holdout_plan(path: &Path, expected_sha256: &str) -> Result<HoldoutPlan> {
+    ensure!(valid_digest(expected_sha256), "Invalid expected plan digest");
+    ensure!(fs::symlink_metadata(path)?.file_type().is_file(), "Holdout plan requires a regular file");
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(65_537).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 65_536, "Holdout plan too large");
+    ensure!(hex::encode(Sha256::digest(&bytes)) == expected_sha256, "Holdout plan digest mismatch");
+    Ok(serde_json::from_slice(&bytes).context("Invalid holdout plan")?)
+}
+
+/// Recompute the pinned development prefix and freeze the chosen strategy.
+/// Only that strategy is tested on exactly the next reserved bars, with
+/// fresh cash and prior indicator warmup; no candidate reselection.
+pub fn evaluate_holdout(input: &ArchiveResearchInput, plan: &HoldoutPlan) -> Result<HoldoutReport> {
+    validate_research_source(input)?;
+    let prepared = prepare_bounded(&input.scenario, MAX_RESEARCH_BARS)?;
+    ensure!(input.source == plan.source && input.source_id == plan.source_id,
+        "Holdout source identity mismatch");
+    ensure!(plan.development_bar_count.checked_add(plan.config.test_bars) == Some(input.scenario.bars.len()),
+        "Holdout input must contain exactly development and reserved test bars");
+    ensure!(plan.development_bar_count >= 2 && plan.config.test_bars >= 2, "Invalid holdout plan bounds");
+    // Archive manifests may legitimately extend and change their outer head.
+    // Pin the original declared provenance in the recreated plan; verify the
+    // complete development scenario itself against its original fingerprint.
+    let mut development = input.clone();
+    development.archive_head_sha256 = plan.development_archive_head.clone();
+    development.range_end_sha256 = plan.development_range_end.clone();
+    development.scenario.bars.truncate(plan.development_bar_count);
+    ensure!(holdout_plan(&development, plan.config)? == *plan,
+        "Holdout plan or development history differs");
+    let first = plan.development_bar_count;
+    ensure!(prepared.bars[first].open_ms == plan.holdout_start_ms
+        && prepared.bars.last().context("Missing holdout bars")?.close_ms == plan.holdout_end_ms,
+        "Holdout boundary differs");
+    let result = if let Some(id) = &plan.selected_strategy {
+        let mut testing = input.scenario.clone();
+        let warmup_start = first.checked_sub(testing.warmup_bars).context("Holdout warmup underflow")?;
+        testing.bars = input.scenario.bars[warmup_start..].to_vec();
+        testing.strategies = vec![testing.strategies.iter().find(|candidate| &candidate.id == id)
+            .context("Frozen strategy missing")?.clone()];
+        Some(simulate(&testing)?.results.into_iter().next().context("Missing holdout result")?)
+    } else { None };
+    Ok(HoldoutReport {
+        mode: "offline_paper_final_holdout", live_orders_enabled: false,
+        canonical_plan_sha256: hex::encode(Sha256::digest(serde_json::to_vec(plan)?)),
+        evaluation_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&(plan, input))?)),
+        source: input.source.clone(), source_id: input.source_id.clone(),
+        archive_head_sha256: input.archive_head_sha256.clone(),
+        range_end_sha256: input.range_end_sha256.clone(),
+        full_scenario_sha256: prepared.fingerprint,
+        development_scenario_sha256: plan.development_scenario_sha256.clone(),
+        holdout_start_ms: plan.holdout_start_ms, holdout_end_ms: plan.holdout_end_ms,
+        selected_strategy: plan.selected_strategy.clone(), holdout_result: result,
+    })
+}
+
 /// Offline rolling research over a longer pinned data range. The source and
 /// head are supplied evidence, not authenticated by Rust. No result is used
 /// to enable orders or allocate real funds. Every test fold starts fresh.
 pub fn archive_research(
     input: &ArchiveResearchInput, config: WalkForwardConfig,
 ) -> Result<ArchiveResearchReport> {
-    ensure!(input.version == 1, "Unsupported archive research version");
-    ensure!(matches!(input.source.as_str(), "binance-spot-public-utc-v1" | "synthetic-fixture-v1"),
-        "Unsupported research source");
-    ensure!(valid_digest(&input.source_id) && valid_digest(&input.archive_head_sha256)
-        && valid_digest(&input.range_end_sha256), "Invalid archive research provenance");
+    validate_research_source(input)?;
     let research = walk_forward_bounded(&input.scenario, config, MAX_RESEARCH_BARS, MAX_RESEARCH_FOLDS)?;
     let prepared = prepare_bounded(&input.scenario, MAX_RESEARCH_BARS)?;
     let mut returns = Vec::new();

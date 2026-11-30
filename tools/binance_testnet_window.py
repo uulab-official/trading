@@ -339,7 +339,9 @@ def compare(expected, observed, *, clock=broker.now_ms, max_age_ms=120_000):
         "account_or_scope_mismatch",
     )
     require(expected["finished_ms"] <= observed["started_ms"], "overlapping_observations")
-    require(expected["account_update_ms"] <= observed["account_update_ms"], "account_time_regressed")
+    require(
+        expected["account_update_ms"] <= observed["account_update_ms"], "account_time_regressed"
+    )
     age = broker.integer(clock(), 1) - observed["finished_ms"]
     require(0 <= age <= broker.integer(max_age_ms, 1000, 600_000), "stale_observation")
     differences = {
@@ -377,7 +379,10 @@ def read_evidence(path, expected_sha256):
     with path.open("rb") as handle:
         raw = handle.read(broker.MAX_FILE + 1)
     require(len(raw) <= broker.MAX_FILE, "oversized_evidence")
-    require(hashlib.sha256(raw).hexdigest() == broker.digest(expected_sha256), "evidence_digest_mismatch")
+    require(
+        hashlib.sha256(raw).hexdigest() == broker.digest(expected_sha256),
+        "evidence_digest_mismatch",
+    )
     evidence = validate(broker.decode(raw))
     require(broker.canonical(evidence) == raw, "noncanonical_evidence")
     return evidence
@@ -422,11 +427,15 @@ def main(argv=None):
         observed = read_evidence(args.observed, args.observed_sha256)
         result = compare(expected, observed, max_age_ms=args.max_age_ms)
         print(broker.canonical(result).decode("ascii"))
-        return 0 if (
-            result["scoped_evidence_matches"]
-            and result["covered_open_order_checks_pass"]
-            and result["all_open_orders_covered"]
-        ) else 2
+        return (
+            0
+            if (
+                result["scoped_evidence_matches"]
+                and result["covered_open_order_checks_pass"]
+                and result["all_open_orders_covered"]
+            )
+            else 2
+        )
     except Exception:
         print("Testnet windowed evidence refused; no order was sent.", file=sys.stderr)
         return 2

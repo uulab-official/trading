@@ -1,0 +1,64 @@
+name: Public market history evidence
+
+# Deliberately separate from the required network-isolated CI.
+# Runs a bounded public-data smoke test on changes to this importer, or
+# on explicit manual dispatch. Never runs a worker, an authenticated API,
+# or a deployed service. No repository or account secrets are provided.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/binance_history_evidence.py
+      - .github/workflows/public_history_evidence.yml
+
+permissions:
+  contents: read
+
+jobs:
+  official-daily-files:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@v5.1.0
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6.3.0
+      with:
+        python-version: '3.11'
+    - name: Validate actual archived UTC days across the timestamp-unit transition
+      run: |
+        mkdir -m 700 history-smoke
+        python tools/binance_history_evidence.py download-day --allow-public-download --symbol BTCUSDT --interval 1h --date 2024-12-31 --destination history-smoke/before
+        python tools/binance_history_evidence.py download-day --allow-public-download --symbol BTCUSDT --interval 1h --date 2025-01-01 --destination history-smoke/after
+    - name: Retain receipts only (no raw dataset redistribution)
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: public-daily-file-receipts-${{ github.run_attempt }}
+        path: history-smoke/*/receipt.json
+        if-no-files-found: warn
+        retention-days: 14
+
+  rest-consistency:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@v5.1.0
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6.3.0
+      with:
+        python-version: '3.11'
+    - name: Compare one complete archived day against public REST
+      run: |
+        mkdir -m 700 history-rest-smoke
+        python tools/binance_history_evidence.py download-day --allow-public-download --symbol BTCUSDT --interval 1h --date 2025-01-01 --destination history-rest-smoke/day --cross-check-rest
+    - name: Retain same-provider consistency receipt only
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: public-rest-consistency-receipt-${{ github.run_attempt }}
+        path: history-rest-smoke/day/receipt.json
+        if-no-files-found: warn
+        retention-days: 14

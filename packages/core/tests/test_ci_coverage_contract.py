@@ -130,6 +130,8 @@ class CoverageWorkflowTests(unittest.TestCase):
                 ["paper-forward"],
                 ["paper-forward-stream"],
                 ["paper-journal"],
+                ["paper-holdout-plan"],
+                ["paper-holdout-evaluate"],
                 ["paper-walk-forward"],
             )
         ]

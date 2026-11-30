@@ -228,7 +228,9 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(
                 signature, hmac.new(b"B" * 64, raw.encode(), hashlib.sha256).hexdigest()
             )
-        self.assertEqual(parse_qs(urlsplit(opener.calls[0].full_url).query)["startTime"], [str(START)])
+        self.assertEqual(
+            parse_qs(urlsplit(opener.calls[0].full_url).query)["startTime"], [str(START)]
+        )
         self.assertNotIn("symbol", parse_qs(urlsplit(opener.calls[1].full_url).query))
         for kwargs in (
             {"start_ms": START},
@@ -254,7 +256,10 @@ class WindowTests(unittest.TestCase):
         ]
         self.assertEqual(
             window.flows(data),
-            {"BTC": "-0.000000000000000001", "USDT": "99999999999999999999999999999999.123456789012345677"},
+            {
+                "BTC": "-0.000000000000000001",
+                "USDT": "99999999999999999999999999999999.123456789012345677",
+            },
         )
 
     def test_pair_mapping_and_window_bounds_fail_before_private_reads(self):

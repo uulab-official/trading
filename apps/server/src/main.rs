@@ -79,6 +79,28 @@ enum Cli {
         #[arg(long)]
         html: bool,
     },
+    /// Freeze the candidate and future test boundaries using development data only.
+    PaperHoldoutPlan {
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        train_bars: usize,
+        #[arg(long)]
+        holdout_bars: usize,
+        #[arg(long)]
+        min_train_fills: usize,
+        #[arg(long)]
+        max_train_drawdown_bps: u16,
+    },
+    /// Evaluate one independently pinned plan on the exact reserved bars.
+    PaperHoldoutEvaluate {
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        plan: std::path::PathBuf,
+        #[arg(long)]
+        expected_plan_sha256: String,
+    },
     /// Rolling out-of-sample strategy research; no orders or databases.
     PaperWalkForward {
         #[arg(long)]
@@ -188,6 +210,19 @@ async fn main() -> Result<()> {
             } else {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
+        }
+        Cli::PaperHoldoutPlan { input, train_bars, holdout_bars, min_train_fills, max_train_drawdown_bps } => {
+            let input = core::paper_sim::read_archive_research_input(&input)?;
+            let plan = core::paper_sim::holdout_plan(&input, core::paper_sim::WalkForwardConfig {
+                train_bars, test_bars: holdout_bars, min_train_fills, max_train_drawdown_bps,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        }
+        Cli::PaperHoldoutEvaluate { input, plan, expected_plan_sha256 } => {
+            let plan = core::paper_sim::read_holdout_plan(&plan, &expected_plan_sha256)?;
+            let input = core::paper_sim::read_archive_research_input(&input)?;
+            let report = core::paper_sim::evaluate_holdout(&input, &plan)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Cli::PaperWalkForward {
             input, archive_input, train_bars, test_bars, min_train_fills, max_train_drawdown_bps,
@@ -358,6 +393,8 @@ mod tests {
             Some("paper-forward"),
             Some("paper-forward-stream"),
             Some("paper-journal"),
+            Some("paper-holdout-plan"),
+            Some("paper-holdout-evaluate"),
             Some("paper-walk-forward"),
         ] {
             let mut arguments = vec!["trading-server"];

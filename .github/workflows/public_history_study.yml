@@ -1,0 +1,40 @@
+name: Fixed public historical paper study
+
+# A bounded data-only research trial. No scheduled runs, orders or deployment.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/binance_public_research_trial.py
+      - .github/workflows/public_history_study.yml
+
+permissions:
+  contents: read
+
+jobs:
+  public-research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v5.1.0
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6.3.0
+      with:
+        python-version: '3.11'
+    - name: Build locked research CLI
+      run: |
+        rustup toolchain install 1.99.0 --profile minimal
+        cargo +1.99.0 build --locked --manifest-path apps/server/Cargo.toml
+    - name: Run fixed actual-history research and pinned final holdout
+      run: |
+        python tools/binance_public_research_trial.py --allow-public-download --binary apps/server/target/debug/trading-server --output public-study-evidence
+    - name: Retain study evidence and derived summary only
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: fixed-public-study-evidence-${{ github.run_attempt }}
+        path: public-study-evidence/
+        if-no-files-found: warn
+        retention-days: 14
