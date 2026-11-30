@@ -1,0 +1,212 @@
+"""Synthetic clock and local SQLite evidence tests; no market or broker request."""
+
+import copy
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+
+from tools import binance_paper_soak as soak
+from tools import binance_paper_forward_supervisor as supervisor
+from tools import binance_public_archive as archive
+
+STEP = 900_000
+START = STEP * 2_000_000
+
+
+class SoakTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        accounts = root / "accounts"
+        accounts.mkdir()
+        binary = root / "binary"
+        binary.write_bytes(b"fixture")
+        self.session = SimpleNamespace(
+            directory=accounts,
+            archive_path=root / "archive.sqlite",
+            binary=binary,
+            state_path=root / "status.json",
+            stop_path=root / "STOP",
+            lock_path=root / "owner",
+            identity={"fixture": "not-real-market"},
+            start_ms=START,
+            template={"timeframe": "15m", "strategies": [{"id": "ma"}]},
+        )
+        self.path = root / "evidence.sqlite"
+        self.now = START + 10 * STEP + archive.CLOSE_GRACE_MS
+        self.force_status = "reported_current"
+        self.deep_requests = []
+
+    def clock(self):
+        return self.now
+
+    def collect(self, session, *, clock, max_age_ms, deep_audit):
+        self.assertEqual(session, self.session)
+        self.deep_requests.append(deep_audit)
+        step = archive.INTERVALS[session.template["timeframe"]]
+        count = (self.now - START - archive.CLOSE_GRACE_MS) // step
+        head = f"{count:064x}"
+        return {
+            "live_orders_enabled": False,
+            "status": self.force_status,
+            "verification": soak.DEEP if deep_audit else soak.HEAD_MATCH,
+            "input_bar_count": count,
+            "max_bar_count": 2048,
+            "archive": {
+                "capture_current": True,
+                "head_sha256": head,
+                "interval": session.template["timeframe"],
+                "last_open_ms": START + (count - 1) * step,
+                "last_success_ms": self.now,
+            },
+            "supervisor": {"status": "paper_current", "last_success_ms": self.now},
+            "report_archive_head": head,
+            "session_sha256": "a" * 64,
+            "strategies": [
+                {
+                    "id": "ma",
+                    "events": 3 * count,
+                    "event_limit": 16384,
+                    "checkpoint_sha256": f"{3 * count:064x}",
+                }
+            ],
+        }
+
+    def init(self):
+        return soak.create(self.session, self.path, collector=self.collect, clock=self.clock)
+
+    def sample(self, collector=None):
+        return soak.sample(
+            self.session, self.path, collector=collector or self.collect, clock=self.clock
+        )
+
+    def test_capacity_plan_refuses_one_minute_pilot_without_changing_configuration(self):
+        self.assertTrue(
+            soak.capacity_plan(
+                self.session, collector=self.collect, clock=self.clock
+            )["eligible_for_sample_collection"]
+        )
+        self.session.template["timeframe"] = "1m"
+        plan = soak.capacity_plan(self.session, collector=self.collect, clock=self.clock)
+        self.assertIn("insufficient_bar_capacity", plan["reasons"])
+        self.assertIn("insufficient_conservative_event_capacity", plan["reasons"])
+        self.assertFalse(self.path.exists())
+
+    def test_sample_and_external_checkpoint_are_durable_and_non_overwriting(self):
+        self.init()
+        first = self.sample()
+        self.assertEqual(first["deep_audits"], 1)
+        self.assertFalse(first["sampled_window_complete"])
+        self.now += 300_000
+        second = self.sample()
+        self.assertEqual(second["samples"], 2)
+        self.assertEqual(second["deep_audits"], 1)
+        self.assertNotEqual(first["head_sha256"], second["head_sha256"])
+        report = soak.report(
+            self.session, self.path, expected_head=second["head_sha256"], clock=self.clock
+        )
+        self.assertTrue(report["independent_head_verified"])
+        self.assertFalse(report["safe_to_submit"])
+        with self.assertRaises(supervisor.SupervisorError):
+            soak.report(
+                self.session, self.path, expected_head=first["head_sha256"], clock=self.clock
+            )
+        with self.assertRaises(FileExistsError):
+            self.init()
+
+    def test_failure_and_gap_reset_coverage_and_force_next_deep_audit(self):
+        self.init()
+        self.sample()
+        self.now += 300_000
+        self.force_status = "archive_not_current"
+        failed = self.sample()
+        self.assertEqual(failed["unhealthy_samples"], 1)
+        self.assertEqual(failed["healthy_streak_ms"], 0)
+        self.force_status = "risk_blocked"
+        self.now += 300_000
+        recovered = self.sample()
+        self.assertEqual(recovered["risk_blocked_samples"], 1)
+        self.assertEqual(recovered["deep_audits"], 2)
+        self.now += soak.MAX_GAP_MS + 1
+        gap = self.sample()
+        self.assertEqual(gap["sampling_gaps"], 1)
+        self.assertEqual(gap["healthy_streak_ms"], 0)
+        self.assertEqual(gap["deep_audits"], 3)
+
+    def test_forked_head_is_recorded_as_unhealthy_and_binary_change_refuses(self):
+        self.init()
+        first = self.sample()
+        self.now += 300_000
+
+        def fork(*args, **kwargs):
+            data = self.collect(*args, **kwargs)
+            data["archive"]["head_sha256"] = "e" * 64
+            data["report_archive_head"] = "e" * 64
+            return data
+
+        result = self.sample(collector=fork)
+        self.assertEqual(result["last_status"], "history_regressed")
+        self.assertNotEqual(first["head_sha256"], result["head_sha256"])
+        self.session.binary.write_bytes(b"changed")
+        with self.assertRaises(supervisor.SupervisorError):
+            self.sample()
+
+    def test_tampered_journal_and_regressing_time_are_refused(self):
+        self.init()
+        self.sample()
+        self.now -= 1000
+        with self.assertRaises(supervisor.SupervisorError):
+            self.sample()
+        self.now += 2000
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE soak_samples SET hash=? WHERE seq=1", ("0" * 64,))
+        with self.assertRaises(supervisor.SupervisorError):
+            soak.report(self.session, self.path, clock=self.clock)
+        with self.assertRaises(supervisor.SupervisorError):
+            self.sample()
+
+    def test_full_sampled_window_requires_elapsed_duration_and_periodic_deep_audits(self):
+        cfg = soak.configuration(self.session)
+        coverage = soak.Coverage()
+        initial = self.now
+        for _ in range(soak.DURATION_MS // 300_000 + 1):
+            deep = coverage.deep_due(self.now)
+            data = self.collect(
+                self.session, clock=self.clock, max_age_ms=soak.MAX_AGE_MS, deep_audit=deep
+            )
+            observed = soak.normalize(cfg, data, self.now, self.now, deep)
+            coverage.add(observed)
+            self.now += 300_000
+        report = coverage.report(self.now)
+        self.assertEqual(report["healthy_streak_ms"], soak.DURATION_MS)
+        self.assertTrue(report["sampled_window_complete"])
+        self.assertFalse(report["continuous_uptime_proven"])
+        self.assertFalse(report["actual_exchange_authentication_verified"])
+        self.assertFalse(report["safe_to_submit"])
+        self.assertFalse(coverage.report(self.now + soak.MAX_GAP_MS)["sampled_window_complete"])
+        self.assertEqual(coverage.streak_start_ms, initial)
+        self.now += 300_000
+        failure = soak.failure_sample(self.now, self.now, True, "observer_refused")
+        coverage.add(failure)
+        self.assertFalse(coverage.report(self.now)["sampled_window_complete"])
+
+    def test_requested_deep_audit_cannot_be_replaced_with_head_only_evidence(self):
+        self.init()
+
+        def shallow(*args, **kwargs):
+            data = copy.deepcopy(self.collect(*args, **kwargs))
+            data["verification"] = soak.HEAD_MATCH
+            return data
+
+        self.assertEqual(self.sample(collector=shallow)["last_status"], "observer_refused")
+
+
+if __name__ == "__main__":
+    unittest.main()

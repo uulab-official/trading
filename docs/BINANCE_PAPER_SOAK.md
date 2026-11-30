@@ -1,0 +1,75 @@
+# Paper pilot: capacity planning and 14-day sampled evidence
+
+The monitor is a separate local, read-only observer. It never fetches new
+market data, starts a trading process, or writes the paper accounts. Run
+the existing public collector and initialized paper supervisor first.
+The current forward caps are 2,048 bars and 16,384 events/account. A 14-day
+pilot at 1-minute or 5-minute bars cannot fit; 15-minute or longer intervals
+may fit if enough capacity remains. The planner conservatively budgets
+seven economic/observation/seal events for every additional bar, plus an
+extra boundary bar. It refuses insufficient capacity rather than changing
+a strategy, rotating an account, or resetting funds.
+
+## Local operation
+
+Build the Rust executable using the existing locked build instructions.
+Use the exact same archive, template, binary, account directory, fixed
+start and failure budget as the paper supervisor. The example below
+uses operator-supplied paths; it does not choose strategy parameters.
+
+```sh
+python tools/binance_paper_soak.py plan \
+  --archive /private/archive.sqlite --template /private/template.json \
+  --binary /private/trading-server --session-dir /private/accounts \
+  --start-open-ms SESSION_START_UTC_MS
+```
+
+If eligible, repeat with `init --evidence /private/pilot-evidence.sqlite`.
+Initialization requires a current reported paper state and sufficient
+capacity. It creates only the evidence database, never a paper account.
+Run the same arguments with `sample --evidence ... --loop --poll-seconds 300`
+in a separate local terminal. The monitor persists both healthy and
+unhealthy observations; use Ctrl+C to stop it. No daemon is installed.
+
+The observer requests a full read-only Rust audit on the first sample,
+after a failure or sampling gap, and at least every 50 minutes. Other
+samples use the existing dashboard's archive audit, current status and
+persisted account-head check. A risk-blocked account can still be a
+healthy observation pipeline; the risk-block count remains visible and
+must not be interpreted as permission to buy.
+
+SQLite stores canonical samples in a SHA-256 chain, with a pinned
+session identity, executable hash and policy. Every sample/report
+verifies that history. A new observation must preserve nonregressing
+account/market heads; full historical economic and source-prefix
+verification remains the responsibility of the existing paper auditor.
+Changing executable or session settings refuses the evidence rather
+than silently continuing under another build. A sampling gap exceeding
+six minutes, invalid observation, or missing periodic deep audit
+resets the qualifying streak. The next deep success starts a new
+streak. The 40,000-sample bound is deliberate; no pruning or reset.
+Use trusted local storage; full-chain scans have not been benchmarked.
+
+```sh
+# Same session arguments as plan/init/sample, plus:
+python tools/binance_paper_soak.py report --evidence /private/pilot-evidence.sqlite \
+  --expected-head LAST_INDEPENDENTLY_RETAINED_SHA256 \
+  --archive /private/archive.sqlite --template /private/template.json \
+  --binary /private/trading-server --session-dir /private/accounts \
+  --start-open-ms SESSION_START_UTC_MS
+```
+
+A qualifying report requires at least 14 elapsed days of consecutive
+healthy samples, no excessive gap, recent deep audit and current final
+sample. Keep the latest printed hash independently. A matching supplied
+head detects rollback relative to that head; a local hash chain is not
+a signature, remote witness, or authenticated proof of exchange origin.
+The report permanently marks continuous uptime and real authentication
+as unproven and order submission as forbidden. It measures samples,
+not uninterrupted service or investment profitability. Actual market
+data and the passage of 14 real days must be established separately.
+
+Run offline regressions:
+`python -m unittest discover -s apps/server/tests -p test_binance_paper_soak.py`.
+The full-window regression advances a synthetic clock and is not an
+actual-duration operational result.
