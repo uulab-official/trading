@@ -536,7 +536,9 @@ def main(argv=None):
     parser.add_argument("--max-failures", type=int, default=3)
     parser.add_argument("--initialize", action="store_true")
     parser.add_argument("--loop", action="store_true")
-    parser.add_argument("--incremental", action="store_true", help="keep a verified local Rust process")
+    parser.add_argument(
+        "--incremental", action="store_true", help="keep a verified local Rust process"
+    )
     parser.add_argument("--poll-seconds", type=int, default=60)
     parser.add_argument("--backup-dir", type=Path)
     parser.add_argument("--checkpoint-dir", type=Path)
@@ -565,9 +567,7 @@ def main(argv=None):
         with (
             owner(session) as lock_fd,
             (
-                IncrementalRunner(session, lock_fd)
-                if args.incremental
-                else nullcontext(None)
+                IncrementalRunner(session, lock_fd) if args.incremental else nullcontext(None)
             ) as runner,
         ):
             try:

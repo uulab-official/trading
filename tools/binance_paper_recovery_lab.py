@@ -103,7 +103,9 @@ def run(binary):
                 previous = report
                 if count == 100:
                     audit = ops.collect(session, clock=feed.clock, deep_audit=True)
-                    assert audit["verification"] == "independently_replayed_at_request", audit["status"]
+                    assert audit["verification"] == "independently_replayed_at_request", audit[
+                        "status"
+                    ]
 
         audit = ops.collect(session, clock=feed.clock, deep_audit=True)
         assert audit["verification"] == "independently_replayed_at_request", audit["status"]

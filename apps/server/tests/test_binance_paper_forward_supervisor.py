@@ -161,9 +161,7 @@ class ForwardSupervisorTests(unittest.TestCase):
         self.assertEqual(self.session.state_path.read_text(encoding="utf-8"), "{}")
 
     def install_stream_fixture(self, body):
-        self.session.binary.write_text(
-            f"#!{sys.executable}\n" + body, encoding="utf-8"
-        )
+        self.session.binary.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
         self.session.binary.chmod(0o700)
 
     def test_incremental_runner_reuses_one_process_and_explicit_initialization(self):
