@@ -43,7 +43,7 @@ impl Drop for TempDir {
 #[test]
 fn freeze_development_and_test_exact_reserved_window() {
     let plan = paper_sim::holdout_plan(&development(), config()).unwrap();
-    assert_eq!(plan.selected_strategy.as_deref(), Some("ma"));
+    assert_eq!(plan.selected_strategy.as_deref(), Some("rsi"));
     assert_eq!(plan.development_bar_count, 6);
     let input = full();
     assert_eq!(plan.holdout_start_ms, input.scenario.bars[6].open_ms);
@@ -51,7 +51,7 @@ fn freeze_development_and_test_exact_reserved_window() {
     let report = paper_sim::evaluate_holdout(&input, &plan).unwrap();
     assert!(!report.live_orders_enabled);
     let result = report.holdout_result.as_ref().unwrap();
-    assert_eq!(result.id, "ma");
+    assert_eq!(result.id, "rsi");
     assert_eq!(result.initial_cash_atoms, input.scenario.account.initial_cash);
     assert_eq!(result.equity_curve.len(), 2);
     assert!(result.attempts.iter().all(|a| a.signal_ms >= plan.holdout_start_ms));
@@ -88,7 +88,7 @@ fn refuse_changed_warmup_strategy_settings_or_source_and_extra_missing_bars() {
     changed.scenario.bars.push(extra);
     assert!(paper_sim::evaluate_holdout(&changed, &plan).is_err());
     let mut forged = plan.clone();
-    forged.selected_strategy = Some("rsi".into());
+    forged.selected_strategy = Some("ma".into());
     assert!(paper_sim::evaluate_holdout(&full(), &forged).is_err());
 }
 
