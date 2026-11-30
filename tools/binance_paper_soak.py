@@ -260,6 +260,8 @@ def follows(previous, current):
     if (bars == 0) != (older["archive_head"] == newer["archive_head"]):
         return False
     for left, right in zip(older["accounts"], newer["accounts"]):
+        if bars == 0 and left != right:
+            return False
         if right["sequence"] - left["sequence"] < bars or (
             right["sequence"] == left["sequence"]
         ) != (right["hash"] == left["hash"]):

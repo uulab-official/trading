@@ -175,3 +175,26 @@ References: [public candle snapshot](docs/UPBIT_PUBLIC_PAPER.md),
 [append-only archive](docs/UPBIT_PAPER_ARCHIVE.md),
 [audited offline dashboard](docs/OFFLINE_PAPER_REPORT.md),
 [checkpoint verification](docs/OFFLINE_CHECKPOINT_AUDIT.md).
+
+## Paper operator validation (2026-11-30)
+
+The persistent incremental strategy/ledger stream and Python supervisor are
+verified by the full Rust/Python/Docker CI, including the synthetic recovery
+lab. See [CI 46386097673](https://github.com/uulab-official/trading/actions/runs/46386097673)
+and [incremental runtime](docs/RUST_PAPER_INCREMENTAL.md).
+
+The separate [pilot evidence tool](docs/BINANCE_PAPER_SOAK.md) provides capacity
+preflight, recurring read-only observations, periodic economic replay and an
+audited SQLite evidence chain. Its regression uses a synthetic clock; it
+does not establish 14 actual days of operation.
+
+- [x] Incremental paper runtime and bounded supervised recovery verified in CI.
+- [ ] Pilot evidence tool: complete exact-head CI before operator use.
+- [ ] Explicitly initialize a capacity-compatible paper session on the operator host.
+- [ ] Independently retain the actual market archive and evidence checkpoint.
+- [ ] Complete and independently review the 14-day sampled operational window.
+- [ ] Review real-market results on untouched data, including all modeled costs.
+- [ ] Implement and validate journal segmentation/retention beyond current bounds.
+- [ ] Validate actual testnet account permissions and independently reconcile complete broker evidence.
+
+No gate in this section enables live order placement.

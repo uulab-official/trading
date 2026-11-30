@@ -11,8 +11,8 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
-from tools import binance_paper_soak as soak
 from tools import binance_paper_forward_supervisor as supervisor
+from tools import binance_paper_soak as soak
 from tools import binance_public_archive as archive
 
 STEP = 900_000
@@ -157,6 +157,19 @@ class SoakTests(unittest.TestCase):
         self.session.binary.write_bytes(b"changed")
         with self.assertRaises(supervisor.SupervisorError):
             self.sample()
+
+    def test_account_head_cannot_advance_without_a_new_bar(self):
+        self.init()
+        self.sample()
+        self.now += 300_000
+
+        def changed(*args, **kwargs):
+            data = self.collect(*args, **kwargs)
+            data["strategies"][0]["events"] += 1
+            data["strategies"][0]["checkpoint_sha256"] = "f" * 64
+            return data
+
+        self.assertEqual(self.sample(collector=changed)["last_status"], "history_regressed")
 
     def test_tampered_journal_and_regressing_time_are_refused(self):
         self.init()
