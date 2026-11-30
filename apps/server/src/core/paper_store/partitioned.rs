@@ -161,6 +161,7 @@ fn publish_segment(directory: &Path, d: &SegmentDescriptor, payload: &[u8]) -> R
         }
         Err(e) => return Err(e.into()),
     }
+    fs::File::open(&path)?.sync_all()?;
     sync_directory(&directory.join("segments"))?;
     let saved = stamp(&path)?;
     ensure!(read_bounded_file(&path, MAX_SEGMENT_BYTES)? == payload
@@ -471,7 +472,7 @@ impl PartitionedPaperStore {
             ensure!(result.rows_affected()==1,"Partition segment reference insert mismatch");
             let removed=sqlx::query("DELETE FROM partition_tail WHERE seq<=?").bind(sealed_end).execute(&mut *tx).await?;
             ensure!(removed.rows_affected()==SEGMENT_EVENTS as u64,"Partition seal row count mismatch");
-            pending.drain(..SEGMENT_EVENTS);
+            drop(pending.drain(..SEGMENT_EVENTS));
             new_seal=Some(seal);
         }
         ensure!(pending.len()<SEGMENT_EVENTS,"Unsealed partition tail exceeds bound");
