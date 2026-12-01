@@ -57,3 +57,40 @@ observations. Fresh-cash zero-fill holdouts with nonzero fees, return or
 drawdown are refused as inconsistent. These diagnostics do not modify the
 strategy, execution settings, thresholds or decision criteria, and cannot
 establish statistical independence, real execution costs or profitability.
+
+## Reserved-window market context
+
+The study now records the raw price change from the first reserved bar's
+open to the final reserved bar's close, and sampled price drawdown from
+that opening price and subsequent closes. Calculations use exact rational
+arithmetic; displayed basis points are truncated toward zero. A fixed
+descriptive label is rising at +1% or more, falling at -1% or less,
+and range otherwise. Cash is shown as a zero-return reference.
+
+The market context is computed only after the reserved plan has been
+evaluated, using the same validated historical bars. It does not select
+a candidate, alter the thresholds or establish an executable buy-and-hold
+benchmark. It omits fees, slippage, lot constraints and comparable capital
+exposure. Do not subtract it from the simulated strategy return and call
+the difference risk-adjusted alpha. Older summaries without market context
+remain usable but the suite does not invent missing reference prices.
+
+## Fixed transaction-cost stress study
+
+The optional `--cost-stress` profile doubles the illustrative per-fill
+fee from 10 to 20 basis points and slippage from 5 to 10 basis points.
+All other template settings, historical windows, development selection
+method and review policy remain unchanged. Both profiles pin their own
+template before public data collection and independently freeze their
+candidate before downloading the reserved period. The stress candidate
+may differ because development costs differ; this is a complete
+pipeline sensitivity check, not a fixed-trade fee subtraction or a
+causal estimate of one strategy's cost sensitivity.
+
+The public history CI runs both profiles, checks matching development and
+full historical manifest digests, and retains both negative or positive
+research findings. It does not choose whichever result is higher, lower
+the review threshold, or promote a strategy. Reusing known historical
+windows does not create additional independent out-of-sample evidence.
+The stress assumptions are hypothetical, not current exchange fees or
+a recommendation to trade.

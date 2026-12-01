@@ -37,11 +37,39 @@ jobs:
         policy_sha=$(sha256sum "$policy" | cut -d' ' -f1)
         python tools/binance_public_research_suite.py --allow-public-download --binary apps/server/target/release/trading-server --output public-study-evidence --extended-holdout --policy "$policy" --expected-policy-sha256 "$policy_sha"
         python -c 'import json; r=json.load(open("public-study-evidence/suite-summary.json")); assert r["total_bars"] == 2016 and len(r["windows"]) == 3 and r["operational_approval"] is False and r["safe_to_submit"] is False'
+    - name: Rerun the fixed windows under doubled modeled fees and slippage
+      run: |
+        policy=apps/server/config/paper_research_review_example.json
+        policy_sha=$(sha256sum "$policy" | cut -d' ' -f1)
+        python tools/binance_public_research_suite.py --allow-public-download --binary apps/server/target/release/trading-server --output public-cost-stress-evidence --extended-holdout --cost-stress --policy "$policy" --expected-policy-sha256 "$policy_sha"
+        python - <<'PY'
+        import json
+        base = json.load(open("public-study-evidence/suite-summary.json"))
+        stress = json.load(open("public-cost-stress-evidence/suite-summary.json"))
+        assert base["cost_profile"] == "baseline"
+        assert stress["cost_profile"] == "doubled_cost"
+        assert (base["fee_bps"], base["slippage_bps"]) == (10, 5)
+        assert (stress["fee_bps"], stress["slippage_bps"]) == (20, 10)
+        assert base["template_sha256"] != stress["template_sha256"]
+        assert base["policy_file_sha256"] == stress["policy_file_sha256"]
+        assert base["binary_sha256"] == stress["binary_sha256"]
+        assert base["total_bars"] == stress["total_bars"] == 2016
+        assert len(base["windows"]) == len(stress["windows"]) == 3
+        for a, b in zip(base["windows"], stress["windows"]):
+            for field in ("development_start", "holdout_date", "development_manifest_sha256", "full_manifest_sha256"):
+                assert a[field] == b[field]
+        for report in (base, stress):
+            assert report["safe_to_submit"] is False
+            assert report["operational_approval"] is False
+        print(json.dumps({"cost_stress_comparison": "same_data_digests_verified", "baseline": base["review"]["decision"], "stress": stress["review"]["decision"]}))
+        PY
     - name: Retain study evidence and derived summary only
       if: always()
       uses: actions/upload-artifact@v7.0.2
       with:
         name: fixed-public-study-evidence-${{ github.run_attempt }}
-        path: public-study-evidence/
+        path: |
+          public-study-evidence/
+          public-cost-stress-evidence/
         if-no-files-found: warn
         retention-days: 14

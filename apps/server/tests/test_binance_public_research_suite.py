@@ -34,7 +34,7 @@ class SuiteTests(unittest.TestCase):
         self.policy_sha = hashlib.sha256(self.policy.read_bytes()).hexdigest()
         self.seen = []
 
-    def run_window(self, binary, directory, *, start, extended=False):
+    def run_window(self, binary, directory, *, start, extended=False, cost_stress=False):
         self.assertEqual(binary, self.binary)
         self.assertTrue((self.output / "suite-plan.json").is_file())
         self.assertFalse((self.output / "suite-summary.json").exists())
@@ -52,13 +52,14 @@ class SuiteTests(unittest.TestCase):
             )
         value["plan_file_sha256"] = f"{len(self.seen):064x}"
         value["template_sha256"] = hashlib.sha256(
-            archive.canonical(study.TEMPLATE).encode("ascii")
+            archive.canonical(study.research_template(cost_stress)).encode("ascii")
         ).hexdigest()
+        value["cost_profile"] = "doubled_cost" if cost_stress else "baseline"
         directory.mkdir()
         study.publish(directory / "summary.json", value)
         return value
 
-    def run_suite(self, runner=None, *, extended=False):
+    def run_suite(self, runner=None, *, extended=False, cost_stress=False):
         return suite.suite(
             self.binary,
             self.output,
@@ -66,6 +67,7 @@ class SuiteTests(unittest.TestCase):
             self.policy_sha,
             study_runner=runner or self.run_window,
             extended=extended,
+            cost_stress=cost_stress,
         )
 
     def test_all_fixed_windows_run_even_when_first_study_is_negative(self):
@@ -91,6 +93,89 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(plan["holdout_bars"], 168)
         self.assertEqual(plan["walk_forward_test_bars"], 24)
         self.assertFalse(result["operational_approval"])
+
+    def test_market_context_uses_only_reserved_bars_and_exact_price_arithmetic(self):
+        start = 3_600_000 * 10
+        bars = [
+            {
+                "open_ms": start + i * 3_600_000,
+                "open": opening,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": "1",
+            }
+            for i, (opening, high, low, close) in enumerate(
+                (
+                    ("10", "100", "10", "100"),
+                    ("100", "120", "90", "120"),
+                    ("120", "120", "102", "102"),
+                )
+            )
+        ]
+        envelope = {"scenario": {"bars": bars}}
+        result = study.holdout_price_context(envelope, start + 3_600_000, 2)
+        self.assertEqual(result["opening_price"], "100")
+        self.assertEqual(result["closing_price"], "102")
+        self.assertEqual(result["gross_price_return_bps"], 200)
+        self.assertEqual(result["sampled_price_drawdown_bps"], 1500)
+        self.assertEqual(result["regime"], "rising")
+        self.assertFalse(result["costs_included"])
+        self.assertFalse(result["executable_benchmark"])
+        self.assertEqual(result["cash_reference_return_bps"], 0)
+        bars[-1]["close"] = "99"
+        bars[-1]["low"] = "99"
+        result = study.holdout_price_context(envelope, start + 3_600_000, 2)
+        self.assertEqual(result["regime"], "falling")
+        self.assertEqual(result["gross_price_return_bps"], -100)
+        bars[-1]["open_ms"] += 3_600_000
+        with self.assertRaises(archive.ArchiveError):
+            study.holdout_price_context(envelope, start + 3_600_000, 2)
+
+    def test_suite_retains_context_without_using_it_to_select_a_strategy(self):
+        def contextual(binary, directory, *, start):
+            value = self.run_window(binary, directory, start=start)
+            value["market_context"] = {"method": study.PRICE_CONTEXT_METHOD}
+            (directory / "summary.json").write_text(archive.canonical(value))
+            return value
+
+        result = self.run_suite(contextual)
+        self.assertFalse(result["market_context_used_for_selection"])
+        self.assertEqual(result["review"]["decision"], "blocked")
+        self.assertTrue(
+            all(
+                item["market_context"]["method"] == study.PRICE_CONTEXT_METHOD
+                for item in result["windows"]
+            )
+        )
+        plan = json.loads((self.output / "suite-plan.json").read_text())
+        self.assertEqual(plan["market_context_method"], study.PRICE_CONTEXT_METHOD)
+
+    def test_cost_stress_is_pinned_and_never_mutates_baseline(self):
+        before = archive.canonical(study.TEMPLATE)
+        result = self.run_suite(extended=True, cost_stress=True)
+        self.assertEqual(result["cost_profile"], "doubled_cost")
+        self.assertEqual(result["fee_bps"], 20)
+        self.assertEqual(result["slippage_bps"], 10)
+        self.assertEqual(result["total_bars"], 2016)
+        self.assertEqual(result["review"]["decision"], "blocked")
+        self.assertFalse(result["safe_to_submit"])
+        plan = json.loads((self.output / "suite-plan.json").read_text())
+        self.assertEqual(plan["cost_profile"], "doubled_cost")
+        self.assertEqual(plan["template_sha256"], result["template_sha256"])
+        self.assertEqual(archive.canonical(study.TEMPLATE), before)
+        self.assertEqual(study.research_template()["execution"]["fee_bps"], 10)
+        self.assertEqual(study.research_template()["execution"]["slippage_bps"], 5)
+
+    def test_stress_profile_rejects_baseline_summary(self):
+        def wrong(binary, directory, *, start, extended=False, cost_stress=False):
+            self.assertTrue(cost_stress)
+            return self.run_window(binary, directory, start=start, extended=extended)
+
+        with self.assertRaises(archive.ArchiveError):
+            self.run_suite(wrong, extended=True, cost_stress=True)
+        self.assertEqual(len(self.seen), 1)
+        self.assertFalse((self.output / "suite-summary.json").exists())
 
     def test_wrong_date_or_template_never_produces_complete_summary(self):
         def bad(binary, directory, *, start):

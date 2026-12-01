@@ -36,7 +36,16 @@ def executable_digest(binary):
     return digest.hexdigest()
 
 
-def suite(binary, output, policy_path, policy_sha256, *, study_runner=None, extended=False):
+def suite(
+    binary,
+    output,
+    policy_path,
+    policy_sha256,
+    *,
+    study_runner=None,
+    extended=False,
+    cost_stress=False,
+):
     """Pin all dates and assumptions before fetching, and score every window.
 
     Do not search over the dates or tune against the final holdout. The first
@@ -59,7 +68,9 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None, exte
     holdout_days = study.EXTENDED_HOLDOUT_DAYS if extended else 1
     holdout_bars = holdout_days * 24
     runner = study_runner or study.trial
-    template_sha = history.sha256(archive.canonical(study.TEMPLATE).encode("ascii"))
+    template = study.research_template(cost_stress)
+    cost_profile = "doubled_cost" if cost_stress else "baseline"
+    template_sha = history.sha256(archive.canonical(template).encode("ascii"))
     binary_sha = executable_digest(binary)
     windows = [
         {
@@ -91,6 +102,11 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None, exte
         "walk_forward_test_bars": study.TEST_BARS,
         "selection_min_train_fills": 1,
         "selection_max_train_drawdown_bps": 1000,
+        "cost_profile": cost_profile,
+        "fee_bps": template["execution"]["fee_bps"],
+        "slippage_bps": template["execution"]["slippage_bps"],
+        "market_context_method": study.PRICE_CONTEXT_METHOD,
+        "market_context_used_for_selection": False,
     }
     output.mkdir(mode=0o700)
     plan_sha = study.publish(output / "suite-plan.json", plan)
@@ -100,7 +116,10 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None, exte
     for index, start in enumerate(starts):
         require(executable_digest(binary) == binary_sha, "research_binary_changed")
         directory = output / f"window-{index + 1}"
-        result = runner(binary, directory, start=start, **({"extended": True} if extended else {}))
+        options = {"extended": True} if extended else {}
+        if cost_stress:
+            options["cost_stress"] = True
+        result = runner(binary, directory, start=start, **options)
         summary_path = directory / "summary.json"
         summary_sha = history.sha256(history.read_regular(summary_path, gate.MAX_FILE))
         retained = gate.read_pinned(summary_path, summary_sha)
@@ -110,7 +129,8 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None, exte
             and retained["development_days"] == development_days
             and retained.get("holdout_days", 1) == holdout_days
             and retained["holdout_bars"] == holdout_bars
-            and retained["template_sha256"] == template_sha,
+            and retained["template_sha256"] == template_sha
+            and retained.get("cost_profile", "baseline") == cost_profile,
             "research_window_or_assumptions_changed",
         )
         summaries.append(retained)
@@ -118,11 +138,14 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None, exte
             {
                 **windows[index],
                 "summary_sha256": summary_sha,
+                "development_manifest_sha256": retained["development_manifest_sha256"],
+                "full_manifest_sha256": retained["full_manifest_sha256"],
                 "plan_file_sha256": retained["plan_file_sha256"],
                 "development_research_sha256": retained["development_research_sha256"],
                 "holdout_evaluation_sha256": retained["holdout_evaluation_sha256"],
                 "development": retained["development"],
                 "holdout": retained["holdout"],
+                "market_context": retained.get("market_context"),
             }
         )
     require(executable_digest(binary) == binary_sha, "research_binary_changed")
@@ -140,6 +163,10 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None, exte
         "operational_approval": False,
         "automatic_strategy_promotion": False,
         "statistical_independence_proven": False,
+        "market_context_used_for_selection": False,
+        "cost_profile": cost_profile,
+        "fee_bps": template["execution"]["fee_bps"],
+        "slippage_bps": template["execution"]["slippage_bps"],
         "historical_market_rules_verified": False,
         "suite_plan_sha256": plan_sha,
         "template_sha256": template_sha,
@@ -163,6 +190,7 @@ def main(argv=None):
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--expected-policy-sha256", required=True)
     parser.add_argument("--extended-holdout", action="store_true")
+    parser.add_argument("--cost-stress", action="store_true")
     args = parser.parse_args(argv)
     try:
         result = suite(
@@ -171,6 +199,7 @@ def main(argv=None):
             args.policy,
             args.expected_policy_sha256,
             extended=args.extended_holdout,
+            cost_stress=args.cost_stress,
         )
         print(archive.canonical(result))
         # A negative scientific finding is still a successfully completed study.
