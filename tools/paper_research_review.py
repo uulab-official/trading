@@ -154,6 +154,7 @@ def evaluate_study(study, policy):
         reasons.append("test_drawdown_unverified_or_excessive")
     result = study["holdout"]
     selected = None
+    holdout_metrics = None
     if result is None:
         reasons.append("no_eligible_holdout_strategy")
     else:
@@ -163,9 +164,20 @@ def evaluate_study(study, policy):
         fills = integer(result["fills"], 0, study["holdout_bars"])
         ret = integer(result["return_bps"], -10_000, 10**24)
         dd = integer(result["max_sampled_drawdown_bps"], 0, 10_000)
-        integer(result["fees_atoms"], 0, (1 << 64) - 1)
-        integer(result["quote_scale"], 0, 18)
+        fees = integer(result["fees_atoms"], 0, (1 << 64) - 1)
+        scale = integer(result["quote_scale"], 0, 18)
         require(type(result["buys_halted"]) is bool, "invalid_holdout_risk_flag")
+        # A final holdout starts with fresh cash and no holdings. A nonzero
+        # return, fees or sampled drawdown without any fills is inconsistent.
+        require(fills != 0 or (ret == dd == fees == 0), "inconsistent_zero_fill_holdout")
+        holdout_metrics = {
+            "fills": fills,
+            "return_bps": ret,
+            "max_sampled_drawdown_bps": dd,
+            "fees_atoms": fees,
+            "quote_scale": scale,
+            "buys_halted": result["buys_halted"],
+        }
         if fills < policy["min_holdout_fills"]:
             reasons.append("insufficient_holdout_fills")
         if ret < policy["min_holdout_return_bps"]:
@@ -174,7 +186,46 @@ def evaluate_study(study, policy):
             reasons.append("holdout_drawdown_excessive")
         if result["buys_halted"]:
             reasons.append("holdout_risk_halt")
-    return {"holdout_date": study["holdout_date"], "strategy": selected, "reasons": reasons}
+    return {
+        "holdout_date": study["holdout_date"],
+        "strategy": selected,
+        "development": {
+            "evaluated_folds": evaluated,
+            "skipped_folds": skipped,
+            "positive_test_folds": positive,
+            "mean_test_return_bps": mean,
+            "worst_test_drawdown_bps": drawdown,
+        },
+        "holdout": holdout_metrics,
+        "reasons": reasons,
+    }
+
+
+def descriptive_metrics(findings):
+    """Counts and ranges only, never a compounded multi-window return."""
+    development = [item["development"] for item in findings]
+    holdouts = [item["holdout"] for item in findings if item["holdout"] is not None]
+    returns = [item["return_bps"] for item in holdouts]
+    return {
+        "development": {
+            "evaluated_folds": sum(item["evaluated_folds"] for item in development),
+            "skipped_folds": sum(item["skipped_folds"] for item in development),
+            "positive_test_folds": sum(item["positive_test_folds"] for item in development),
+        },
+        "holdout": {
+            "evaluated_windows": len(holdouts),
+            "missing_windows": len(findings) - len(holdouts),
+            "windows_with_fills": sum(item["fills"] > 0 for item in holdouts),
+            "total_simulated_fills": sum(item["fills"] for item in holdouts),
+            "positive_return_windows": sum(value > 0 for value in returns),
+            "negative_return_windows": sum(value < 0 for value in returns),
+            "flat_return_windows": sum(value == 0 for value in returns),
+            "worst_return_bps": min(returns, default=None),
+            "best_return_bps": max(returns, default=None),
+        },
+        "compounded_return_computed": False,
+        "statistical_independence_proven": False,
+    }
 
 
 def review(policy, studies):
@@ -223,6 +274,7 @@ def review(policy, studies):
         "policy": policy,
         "reasons": reasons,
         "findings": findings,
+        "descriptive_metrics": descriptive_metrics(findings),
         "production_blockers": [
             "independent_research_and_historical_rule_review_required",
             "actual_market_operation_and_profitability_unproven",

@@ -32,3 +32,28 @@ future observation. No statistical independence, real-market profitability,
 historical filters or actual execution quality is established. A negative
 result is valid research, not a reason to relax criteria or promote a
 different strategy. No real money or broker order is used.
+
+## Recorded result and diagnostic review
+
+The actual extended study [run 46570926974](https://github.com/uulab-official/trading/actions/runs/46570926974)
+returned a blocked research decision. All three frozen candidates were RSI-14.
+
+| Holdout start (UTC) | Positive development folds | Mean test return (bps) | Holdout fills | Holdout return (bps) | Holdout sampled MDD (bps) |
+|---|---:|---:|---:|---:|---:|
+| 2025-02-20 | 5/15 | -2 | 3 | -110 | 125 |
+| 2025-03-20 | 2/15 | -4 | 4 | 13 | 4 |
+| 2025-04-17 | 4/15 | 0 | 4 | 24 | 3 |
+
+Only 11 of 45 evaluated development folds had positive returns. The
+reserved windows have 11 simulated fills in total; each starts with
+fresh simulated capital, so their results are not a compounded portfolio
+return. The positive-fold ratio and mean test return fail the unchanged
+review policy in all three windows. No strategy is promoted.
+
+The research review now exposes validated per-window return, fee atoms,
+drawdown, fill and fold counts plus descriptive aggregate counts and
+return ranges. Missing holdout candidates remain missing, not zero-return
+observations. Fresh-cash zero-fill holdouts with nonzero fees, return or
+drawdown are refused as inconsistent. These diagnostics do not modify the
+strategy, execution settings, thresholds or decision criteria, and cannot
+establish statistical independence, real execution costs or profitability.

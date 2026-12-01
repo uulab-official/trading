@@ -98,6 +98,40 @@ class ResearchReviewTests(unittest.TestCase):
         with self.assertRaises(archive.ArchiveError):
             gate.review(self.policy, [first, other])
 
+    def test_zero_fill_holdout_cannot_report_profit_fee_or_drawdown(self):
+        for field in ("return_bps", "fees_atoms", "max_sampled_drawdown_bps"):
+            value = copy.deepcopy(self.study)
+            value["holdout"][field] = 1
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(archive.ArchiveError, "inconsistent_zero_fill_holdout"):
+                    gate.review(self.policy, [value])
+
+    def test_descriptive_metrics_distinguish_missing_flat_and_negative_windows(self):
+        flat = copy.deepcopy(self.study)
+        losing = self.passing_fixture()
+        losing["holdout_date"] = "2025-02-01"
+        losing["plan_file_sha256"] = "1" * 64
+        losing["holdout"].update(return_bps=-100, fees_atoms=200, fills=2)
+        missing = copy.deepcopy(self.study)
+        missing["holdout_date"] = "2025-03-01"
+        missing["plan_file_sha256"] = "2" * 64
+        missing["holdout"] = None
+        report = gate.review(self.policy, [missing, flat, losing])
+        metrics = report["descriptive_metrics"]
+        self.assertEqual(metrics["development"]["evaluated_folds"], 21)
+        self.assertEqual(metrics["development"]["positive_test_folds"], 7)
+        self.assertEqual(metrics["holdout"]["evaluated_windows"], 2)
+        self.assertEqual(metrics["holdout"]["missing_windows"], 1)
+        self.assertEqual(metrics["holdout"]["flat_return_windows"], 1)
+        self.assertEqual(metrics["holdout"]["negative_return_windows"], 1)
+        self.assertEqual(metrics["holdout"]["total_simulated_fills"], 2)
+        self.assertEqual(metrics["holdout"]["worst_return_bps"], -100)
+        self.assertEqual(metrics["holdout"]["best_return_bps"], 0)
+        self.assertEqual(report["findings"][1]["holdout"]["fees_atoms"], 200)
+        self.assertIsNone(report["findings"][2]["holdout"])
+        self.assertFalse(metrics["compounded_return_computed"])
+        self.assertFalse(report["safe_to_submit"])
+
     def test_external_exact_digest_required_and_tampering_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "study.json"
