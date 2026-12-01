@@ -218,3 +218,20 @@ The remaining gates cannot be established by more synthetic data or code complet
 - [x] Historical 14-day acceptance summary replay PR #33 passed [46605414706](https://github.com/uulab-official/trading/actions/runs/46605414706); actual elapsed paper operation remains outstanding.
 - [x] Extended three-window research PR #26 passed CI ([46570927072](https://github.com/uulab-official/trading/actions/runs/46570927072)) and actual public historical study ([46570926974](https://github.com/uulab-official/trading/actions/runs/46570926974)). 2,016 hourly bars, 11/45 positive development folds, three holdout returns -110/+13/+24 bps, 11 simulated fills. Research decision BLOCKED. See [extended holdout results](docs/BINANCE_EXTENDED_HOLDOUT.md).
 - [ ] Validate research diagnostic changes in exact-head CI; no live approval.
+
+## Follow-up research and operational status
+
+- PR #36 historical market context and fixed doubled-cost study passed
+  [CI](https://github.com/uulab-official/trading/actions/runs/46610217450)
+  and [public study](https://github.com/uulab-official/trading/actions/runs/46610217589).
+  Both cost profiles used identical 2,016-bar historical manifests and were
+  blocked by the review policy.
+- PR #37 exploratory channel candidate passed
+  [CI](https://github.com/uulab-official/trading/actions/runs/46652377366),
+  [public smoke](https://github.com/uulab-official/trading/actions/runs/46652377266)
+  and [public study](https://github.com/uulab-official/trading/actions/runs/46652377254).
+  The frozen candidate was RSI-14, not the channel strategy; overall decision
+  remained BLOCKED.
+- Three-window chronological follow-up: new research code, results pending.
+  Actual account authentication, continuous operator-host running and
+  prospective profitability are not established by these tests.
