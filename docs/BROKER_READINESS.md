@@ -1,6 +1,6 @@
 # 브로커 환경변수 설정 진단
 
-`tools/broker_readiness.py`는 Toss와 KIS VTS 기능에 필요한 **환경변수의
+`tools/broker_readiness.py`는 Toss, KIS VTS 및 Binance Spot Testnet 기능에 필요한 **환경변수의
 존재 여부**를 오프라인으로 확인합니다. 모든 설정이 있어도 인증 성공이나
 거래 가능 상태를 의미하지 않습니다. 이 도구는 실제 브로커 요청을 하지
 않으며 토큰을 발급·갱신하거나 주문을 제출하지 않습니다.
@@ -30,7 +30,7 @@ python -S tools/broker_readiness.py --format text
 
 ## 확인하는 기능과 변수
 
-조회 대상은 다음 표의 환경변수 8개로 제한됩니다. 전체 환경변수를 열거하거나
+조회 대상은 다음 표의 환경변수 10개로 제한됩니다. 전체 환경변수를 열거하거나
 다른 이름을 조회하지 않습니다. 각 변수는 한 번 읽고, 여러 기능에서 필요한
 경우 같은 존재 여부를 사용합니다.
 
@@ -40,6 +40,7 @@ python -S tools/broker_readiness.py --format text
 | `toss_token_issuance` | `TOSS_CLIENT_ID`, `TOSS_CLIENT_SECRET` | 기존 수집기에서 명시적으로 선택하는 토큰 발급 경로의 설정. 이 진단이 발급을 허용하거나 수행하는 것은 아닙니다. |
 | `kis_vts_quote` | `KIS_VTS_ACCESS_TOKEN`, `KIS_VTS_APPKEY`, `KIS_VTS_APPSECRET` | KIS VTS 현재가 조회 설정. |
 | `kis_vts_order_inquiry` | `KIS_VTS_ACCESS_TOKEN`, `KIS_VTS_APPKEY`, `KIS_VTS_APPSECRET`, `KIS_VTS_CANO`, `KIS_VTS_ACNT_PRDT_CD` | KIS VTS 일별 주문내역 조회 설정. 현재가 조회용 세 변수만 있으면 계좌 관련 두 변수는 누락으로 표시합니다. |
+| `binance_testnet_readonly` | `BINANCE_TESTNET_API_KEY`, `BINANCE_TESTNET_API_SECRET` | 전용 Testnet 계좌 읽기 전용 조회 설정. 실제 인증과 권한은 별도 확인이 필요합니다. |
 
 존재 여부는 값이 문자열이고 Python의 `str.strip()` 적용 후 빈 문자열이
 아닌지만 확인합니다. 누락, 빈 문자열, 공백만 있는 문자열은 `false`입니다.
@@ -57,7 +58,7 @@ Toss의 두 기능은 별도입니다. 클라이언트 ID와 시크릿만 있어
 
 ## JSON 계약
 
-최상위 구조는 다음과 같습니다. `capabilities`에는 위 표 순서대로 네 항목이
+최상위 구조는 다음과 같습니다. `capabilities`에는 위 표 순서대로 다섯 항목이
 포함됩니다.
 
 ```json
@@ -72,7 +73,7 @@ Toss의 두 기능은 별도입니다. 클라이언트 ID와 시크릿만 있어
 ```
 
 위 예시의 빈 배열은 필드 구조를 보여주기 위한 자리입니다. 실제 응답은 항상
-네 기능을 포함합니다. 각 항목의 필드는 다음과 같습니다.
+다섯 기능을 포함합니다. 기존 네 기능의 순서와 필드는 유지합니다. 각 항목의 필드는 다음과 같습니다.
 
 | 필드 | 내용 |
 | --- | --- |
@@ -134,6 +135,7 @@ print(render_text(report), end="")
 - [Toss 기존 토큰 재사용 및 명시적 토큰 발급 안내](STOCK_PAPER_TOSS_KIS.md)
 - [KIS VTS 현재가 조회 안내](KIS_VTS_READONLY_QUOTE.md)
 - [KIS VTS 일별 주문내역 조회 안내](KIS_VTS_ORDER_SNAPSHOT.md)
+- [Binance Spot Testnet 읽기 전용 계좌 조회 안내](BINANCE_TESTNET_READONLY.md)
 
 환경변수 진단은 실제 인증, 접근 권한, 계좌 연결, 실제 주문·체결 또는
 시스템의 운영 준비 상태를 검증하는 절차를 대체하지 않습니다.

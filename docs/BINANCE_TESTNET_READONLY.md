@@ -15,6 +15,11 @@ locally, not in a committed file, command-line value, shared chat or report.
 Actual key permissions must be verified separately in the broker console.
 Account-level canTrade/canWithdraw/canDeposit flags do not prove key permissions.
 
+Before the separately authorized capture, run the offline presence diagnostic
+`python -S tools/broker_readiness.py --format text`. It checks both dedicated
+Testnet environment variables without revealing their values, loading a secret
+file or contacting the broker. Presence is not authentication or proof of access.
+
 ```sh
 python tools/binance_testnet_readonly.py capture --allow-testnet-readonly \
   --symbol BTCUSDT --trade-limit 100 --output /private/testnet-observed.json
