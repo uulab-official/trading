@@ -64,7 +64,8 @@ def build_config(
     capture = archive.status(session.archive_path)
     require(capture["status"] != "halted", "archive_stopped")
     archive.scenario_from_template(capture["identity"], [], session.template)
-    pilot.latest_anchor(session, evidence, anchors)
+    prior = pilot.latest_anchor(session, evidence, anchors)
+    pilot.require_unfinished_evidence(prior)
     logs = private_log_dir(log_dir)
     for directory in (session.directory, backups, checkpoints):
         require(

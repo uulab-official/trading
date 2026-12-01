@@ -79,7 +79,15 @@ does not silently restart. Ctrl+C stops the foreground command; it does
 not clear financial risk latches or STOP markers. If the 14-day sampled
 window qualifies, the loop returns without launching a new process.
 A gap resets the qualifying streak. Preserve the final receipt and
-independently verify it using the existing soak report command.
+independently verify it using the existing soak report command. A completed
+historical qualifying window is terminal for this evidence journal: startup
+and LaunchAgent export refuse to append further samples, even after current
+health becomes stale. The preserved historical record is still reviewable.
+Future-dated last samples refuse startup as a clock regression. A failed
+pre-cycle integrity check latches the supervisor halted before any market
+request, and STOP detected between cycles prevents the next collection.
+The operator must investigate any refusal rather than deleting or resetting
+evidence.
 The local dashboard can run read-only in another terminal; use the
 same session settings and --partitioned.
 

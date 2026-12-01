@@ -146,6 +146,89 @@ class PilotTests(unittest.TestCase):
             )
         self.assertFalse(self.evidence.exists())
 
+    def test_completed_or_future_evidence_refused_before_collection(self):
+        self.evidence.touch()
+        anchors = pilot.anchor_directory(self.session, self.checkpoints)
+        anchors.mkdir()
+        state = {"status": "paper_current", "last_report": {}}
+        paths = pilot.validate_paths(self.session, self.evidence, self.backups, self.checkpoints)
+        for report in (
+            {"last_sample_ms": self.now, "historical_sampled_window_complete": True},
+            {"last_sample_ms": self.now + 1, "historical_sampled_window_complete": False},
+        ):
+            with (
+                self.subTest(report=report),
+                patch.object(supervisor, "read_state", return_value=state),
+                patch.object(pilot, "latest_anchor", return_value=report),
+                patch.object(archive, "sync_once") as sync,
+                patch.object(supervisor, "cycle") as cycle,
+                self.assertRaises(supervisor.SupervisorError),
+            ):
+                pilot.run_locked(
+                    self.session,
+                    *paths,
+                    None,
+                    initialize=False,
+                    begin_evidence=False,
+                    loop=True,
+                    poll_seconds=300,
+                    clock=self.clock,
+                )
+            sync.assert_not_called()
+            cycle.assert_not_called()
+
+    def test_precycle_integrity_failure_latches_halted_before_collection(self):
+        state = {"status": "paper_current", "last_report": {}}
+        paths = pilot.validate_paths(self.session, self.evidence, self.backups, self.checkpoints)
+        with (
+            patch.object(pilot, "inspect_start", return_value=(state, None, None, {})),
+            patch.object(pilot, "anchor_directory", return_value=self.root / "changed"),
+            patch.object(supervisor, "read_state", return_value=state),
+            patch.object(supervisor, "publish") as publish,
+            patch.object(archive, "sync_once") as sync,
+            self.assertRaises(supervisor.SupervisorError),
+        ):
+            pilot.run_locked(
+                self.session,
+                *paths,
+                None,
+                initialize=False,
+                begin_evidence=True,
+                loop=True,
+                poll_seconds=300,
+                clock=self.clock,
+            )
+        sync.assert_not_called()
+        publish.assert_called_once_with(
+            self.session, state, "halted", "pilot_precycle_refused", self.clock
+        )
+
+    def test_stop_after_startup_refuses_public_collection(self):
+        state = {"status": "paper_current", "last_report": {}, "reason": None}
+        halted = {**state, "status": "halted", "reason": "operator_stop"}
+        paths = pilot.validate_paths(self.session, self.evidence, self.backups, self.checkpoints)
+        self.session.stop_path.touch()
+        with (
+            patch.object(pilot, "inspect_start", return_value=(state, None, None, {})),
+            patch.object(supervisor, "publish", return_value=halted) as publish,
+            patch.object(archive, "sync_once") as sync,
+        ):
+            result = pilot.run_locked(
+                self.session,
+                *paths,
+                None,
+                initialize=False,
+                begin_evidence=True,
+                loop=True,
+                poll_seconds=300,
+                clock=self.clock,
+            )
+        sync.assert_not_called()
+        publish.assert_called_once_with(self.session, state, "halted", "operator_stop", self.clock)
+        self.assertEqual(result["paper_status"], "halted")
+        self.assertEqual(result["archive_status"], "not_collected")
+        self.assertFalse(result["safe_to_submit"])
+
     def test_anchor_requires_contiguous_receipts_and_exact_evidence_head(self):
         directory = pilot.anchor_directory(self.session, self.checkpoints)
         directory.mkdir()

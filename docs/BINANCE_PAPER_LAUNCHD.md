@@ -65,3 +65,9 @@ A successful export or launch is not proof of 14 real days, actual
 profitability, verified broker execution or permission to trade.
 The exporter is portable Python; launchctl behavior requires an actual
 macOS operator-host validation and is not exercised in Linux CI.
+
+The exporter refuses a completed historical pilot or a future-dated retained
+sample. Use the existing soak report to review completed evidence instead
+of restarting its collection. A STOP marker detected between cycles prevents
+the next public request; this does not imply instant interruption of an
+already in-flight request.

@@ -53,11 +53,12 @@ class LaunchdTests(unittest.TestCase):
             self.path, self.accounts, self.binary, self.template, self.start, 3, partitioned=True
         )
         self.state = {"last_report": {}, "status": "paper_current"}
+        self.prior = {"last_sample_ms": None, "historical_sampled_window_complete": False}
 
     def config(self):
         with (
             patch.object(supervisor, "read_state", return_value=self.state),
-            patch.object(launchd.pilot, "latest_anchor", return_value={}) as audit,
+            patch.object(launchd.pilot, "latest_anchor", return_value=self.prior) as audit,
             patch.object(archive, "sync_once") as sync,
         ):
             result = launchd.build_config(
@@ -99,6 +100,11 @@ class LaunchdTests(unittest.TestCase):
         Path(config["StandardOutPath"]).unlink()
         self.logs.chmod(0o755)
         with self.assertRaises(ValueError):
+            self.config()
+
+    def test_refuses_completed_pilot_without_launching_or_exporting(self):
+        self.prior["historical_sampled_window_complete"] = True
+        with self.assertRaisesRegex(ValueError, "pilot_window_already_complete"):
             self.config()
 
     def test_refuses_stop_and_uninitialized_state(self):
