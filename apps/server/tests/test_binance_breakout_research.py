@@ -1,17 +1,20 @@
 """Exploratory hypothesis setup checks; no network."""
 
 import hashlib
+import sys
 import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+
 from tools import binance_breakout_research as breakout
 from tools import binance_public_archive as archive
 from tools import binance_public_research_trial as study
 
-ROOT = Path(__file__).resolve().parents[3]
 POLICY = ROOT / "apps/server/config/paper_research_review_example.json"
 
 

@@ -34,3 +34,18 @@ The public workflow uses no broker credentials. Unit and replay regressions
 test prior-channel boundaries, equality, warmup and delayed simulated fills.
 This does not verify actual execution costs, out-of-sample profitability,
 actual account operation or a live strategy.
+
+## First actual exploratory result
+
+[Public research run 46611217014](https://github.com/uulab-official/trading/actions/runs/46611217014)
+completed on the original exploratory revision. All three candidates met
+the existing training fill/drawdown eligibility screen. Their final
+120-bar development results were MA -20 bps (10 fills), RSI +19 bps
+(3 fills), and channel -22 bps (4 fills). The frozen selection was RSI,
+not the channel candidate. The selected RSI holdout had +47 bps and
+four simulated fills. Only 3 of 15 rolling development test folds were
+positive, with a mean test return of zero bps. The research decision
+remains BLOCKED. No reserved-period performance is claimed for the
+unselected channel or MA candidate. These are historical simulated
+results, not actual broker fills, and this one exploratory study is
+not independent confirmation or permission to deploy.

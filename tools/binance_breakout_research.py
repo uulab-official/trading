@@ -166,7 +166,14 @@ def run(binary, output, policy_path, policy_sha256, *, downloader=history.downlo
         study.publish(full_path, full)
         holdout, _ = invoke(
             "paper-holdout-evaluate",
-            ["--input", str(full_path), "--plan", str(plan_path), "--expected-plan-sha256", plan_sha],
+            [
+                "--input",
+                str(full_path),
+                "--plan",
+                str(plan_path),
+                "--expected-plan-sha256",
+                plan_sha,
+            ],
             root,
         )
         study.require(
@@ -227,7 +234,9 @@ def run(binary, output, policy_path, policy_sha256, *, downloader=history.downlo
             ),
         }
         study.require(suite.executable_digest(binary) == binary_sha, "research_binary_changed")
-        study.require(gate.read_pinned(policy_path, policy_sha256) == policy, "research_policy_changed")
+        study.require(
+            gate.read_pinned(policy_path, policy_sha256) == policy, "research_policy_changed"
+        )
         study.publish(output / "summary.json", summary)
         review = gate.review(policy, [summary])
         result = {

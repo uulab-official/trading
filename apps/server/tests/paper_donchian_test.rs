@@ -16,12 +16,14 @@ fn uses_prior_channel_and_delays_all_fills_to_later_open() {
     let report = paper_sim::simulate(&scenario).unwrap();
     let result = &report.results[0];
     let filled: Vec<_> = result.attempts.iter().filter(|a| a.filled_lots > 0).collect();
-    assert_eq!(filled.len(), 2);
+    assert_eq!(filled.len(), 3);
     assert_eq!(filled[0].signal_ms, 239_999);
     assert_eq!(filled[0].execution_ms, Some(240_000));
     assert_eq!(filled[1].signal_ms, 359_999);
     assert_eq!(filled[1].execution_ms, Some(360_000));
-    assert_eq!(result.remaining_lots, 0);
+    assert_eq!(filled[2].signal_ms, 539_999);
+    assert_eq!(filled[2].execution_ms, Some(540_000));
+    assert_eq!(result.remaining_lots, 4);
     assert_eq!(report, paper_sim::simulate(&scenario).unwrap());
     // A close exactly at the preceding high is not a breakout.
     let mut equal = scenario.clone();
