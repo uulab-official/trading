@@ -5,7 +5,6 @@ No production API, submission, cancellation or transfer route is available.
 """
 
 import argparse
-import hashlib
 import os
 import sys
 from pathlib import Path
@@ -374,15 +373,7 @@ def compare(expected, observed, *, clock=broker.now_ms, max_age_ms=120_000):
 
 
 def read_evidence(path, expected_sha256):
-    path = Path(path)
-    require(path.is_file() and not path.is_symlink(), "unsafe_evidence_file")
-    with path.open("rb") as handle:
-        raw = handle.read(broker.MAX_FILE + 1)
-    require(len(raw) <= broker.MAX_FILE, "oversized_evidence")
-    require(
-        hashlib.sha256(raw).hexdigest() == broker.digest(expected_sha256),
-        "evidence_digest_mismatch",
-    )
+    raw = broker.read_evidence_bytes(path, broker.digest(expected_sha256))
     evidence = validate(broker.decode(raw))
     require(broker.canonical(evidence) == raw, "noncanonical_evidence")
     return evidence
@@ -426,6 +417,11 @@ def main(argv=None):
         expected = read_evidence(args.expected, args.expected_sha256)
         observed = read_evidence(args.observed, args.observed_sha256)
         result = compare(expected, observed, max_age_ms=args.max_age_ms)
+        result.update(
+            expected_sha256=args.expected_sha256,
+            observed_sha256=args.observed_sha256,
+            input_digests_verified=True,
+        )
         print(broker.canonical(result).decode("ascii"))
         return (
             0

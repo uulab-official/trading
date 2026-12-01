@@ -4,6 +4,7 @@ import copy
 import hashlib
 import hmac
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -197,6 +198,18 @@ class WindowTests(unittest.TestCase):
         data["trades"].reverse()
         with self.assertRaises(broker.Refused):
             window.validate(data)
+
+    def test_window_reader_rejects_linked_evidence_even_with_matching_digest(self):
+        data = self.capture()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            digest = broker.publish(path, data)
+            alias = path.with_name("alias.json")
+            os.link(path, alias)
+            with self.assertRaises(broker.Refused):
+                window.read_evidence(path, digest)
+            alias.unlink()
+            self.assertEqual(window.read_evidence(path, digest), data)
 
     def test_signed_window_and_all_orders_use_fixed_testnet_get_only(self):
         class Response:

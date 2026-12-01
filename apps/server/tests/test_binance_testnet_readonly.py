@@ -4,10 +4,11 @@ import copy
 import hashlib
 import hmac
 import json
+import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -235,6 +236,95 @@ class ReadonlyTests(unittest.TestCase):
             path.write_bytes(path.read_bytes() + b" ")
             with self.assertRaises(probe.Refused):
                 probe.read_snapshot(path)
+
+    def test_evidence_read_refuses_hardlink_symlink_and_special_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "snapshot.json"
+            sha = probe.publish(path, self.capture())
+            link = root / "link.json"
+            link.symlink_to(path)
+            with self.assertRaises(probe.Refused):
+                probe.read_snapshot(link, sha)
+            hardlink = root / "hardlink.json"
+            os.link(path, hardlink)
+            for member in (path, hardlink):
+                with self.assertRaises(probe.Refused):
+                    probe.read_snapshot(member, sha)
+            hardlink.unlink()
+            self.assertEqual(probe.read_snapshot(path, sha), self.capture())
+            fifo = root / "fifo"
+            os.mkfifo(fifo)
+            with self.assertRaises(probe.Refused):
+                probe.read_snapshot(fifo, sha)
+
+    def test_read_refuses_replacement_with_same_bytes_after_path_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "snapshot.json"
+            sha = probe.publish(path, self.capture())
+            replacement = root / "replacement.json"
+            replacement.write_bytes(path.read_bytes())
+            real_open = os.open
+
+            def replace_then_open(name, flags):
+                replacement.replace(path)
+                return real_open(name, flags)
+
+            with (
+                patch.object(probe.os, "open", side_effect=replace_then_open),
+                self.assertRaisesRegex(probe.Refused, "snapshot_identity_changed"),
+            ):
+                probe.read_snapshot(path, sha)
+
+    def test_cli_compare_requires_and_verifies_both_external_digests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first.json"
+            second = root / "second.json"
+            snapshot = self.capture()
+            first_sha = probe.publish(first, snapshot)
+            current = copy.deepcopy(snapshot)
+            current["started_ms"] += 1000
+            current["finished_ms"] += 1000
+            second_sha = probe.publish(second, current)
+            args = [
+                "compare",
+                "--expected",
+                str(first),
+                "--expected-sha256",
+                first_sha,
+                "--observed",
+                str(second),
+            ]
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                probe.main(args)
+            real_compare = probe.compare
+
+            def fixed_clock(expected, observed, **kwargs):
+                return real_compare(expected, observed, clock=lambda: NOW + 2000, **kwargs)
+
+            stdout = StringIO()
+            with (
+                patch.object(probe, "compare", side_effect=fixed_clock),
+                redirect_stdout(stdout),
+            ):
+                self.assertEqual(probe.main(args + ["--observed-sha256", second_sha]), 0)
+            report = json.loads(stdout.getvalue())
+            self.assertTrue(report["input_digests_verified"])
+            self.assertEqual(report["expected_sha256"], first_sha)
+            self.assertEqual(report["observed_sha256"], second_sha)
+            self.assertFalse(report["safe_to_submit"])
+            current["balances"][1]["free"] = "99"
+            second.write_bytes(probe.canonical(current))
+            with (
+                patch.object(probe, "compare") as compare,
+                redirect_stderr(StringIO()),
+                redirect_stdout(StringIO()) as output,
+            ):
+                self.assertEqual(probe.main(args + ["--observed-sha256", second_sha]), 2)
+            compare.assert_not_called()
+            self.assertEqual(output.getvalue(), "")
 
     def test_invalid_capture_destination_refuses_before_reader_construction(self):
         with tempfile.TemporaryDirectory() as directory:

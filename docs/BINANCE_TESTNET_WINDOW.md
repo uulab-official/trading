@@ -46,6 +46,12 @@ python tools/binance_testnet_window.py compare \
   --observed /private/current.json --observed-sha256 TRUSTED_CURRENT_SHA256
 ```
 
+The shared bounded descriptor reader refuses final symlinks, hard links,
+special files and detected changes to file identity or metadata while
+reading, even if the supplied digest matches. Use a trusted local Unix
+directory. The report includes both verified input digests; neither
+file consistency nor the digest proves exchange origin.
+
 The report distinguishes changed balances, open orders and trades.
 For an open order whose entire creation-to-update interval lies inside
 the requested window and whose symbol is included, it compares exact

@@ -217,7 +217,7 @@ The remaining gates cannot be established by more synthetic data or code complet
 - [x] Verify strict shared closed-bar freshness in PR #31 CI ([46578656722](https://github.com/uulab-official/trading/actions/runs/46578656722)).
 - [x] Historical 14-day acceptance summary replay PR #33 passed [46605414706](https://github.com/uulab-official/trading/actions/runs/46605414706); actual elapsed paper operation remains outstanding.
 - [x] Extended three-window research PR #26 passed CI ([46570927072](https://github.com/uulab-official/trading/actions/runs/46570927072)) and actual public historical study ([46570926974](https://github.com/uulab-official/trading/actions/runs/46570926974)). 2,016 hourly bars, 11/45 positive development folds, three holdout returns -110/+13/+24 bps, 11 simulated fills. Research decision BLOCKED. See [extended holdout results](docs/BINANCE_EXTENDED_HOLDOUT.md).
-- [ ] Validate research diagnostic changes in exact-head CI; no live approval.
+- [x] Research diagnostics passed exact-head [CI](https://github.com/uulab-official/trading/actions/runs/46607614936) and actual [historical research](https://github.com/uulab-official/trading/actions/runs/46607614876); no live approval.
 
 ## Follow-up research and operational status
 
@@ -232,6 +232,18 @@ The remaining gates cannot be established by more synthetic data or code complet
   and [public study](https://github.com/uulab-official/trading/actions/runs/46652377254).
   The frozen candidate was RSI-14, not the channel strategy; overall decision
   remained BLOCKED.
-- Three-window chronological follow-up: new research code, results pending.
-  Actual account authentication, continuous operator-host running and
-  prospective profitability are not established by these tests.
+- PR #38 three-window chronological follow-up passed
+  [CI](https://github.com/uulab-official/trading/actions/runs/46656210612)
+  and [public study](https://github.com/uulab-official/trading/actions/runs/46656210418).
+  2,016 additional hourly bars; 10/45 positive development folds,
+  holdout returns -28/-15/+50 bps and 16 simulated fills. Different selected
+  candidates and insufficient returns keep the decision BLOCKED.
+- PR #39 integrated offline Testnet readiness and output-path preflight
+  passed [CI](https://github.com/uulab-official/trading/actions/runs/46657204406).
+- PR #40 completed-pilot refusal and pre-cycle stop/integrity protection
+  passed [CI](https://github.com/uulab-official/trading/actions/runs/46657776960)
+  and [public smoke](https://github.com/uulab-official/trading/actions/runs/46657776759).
+
+Actual account authentication, continuous operator-host running and
+prospective profitability are not established by these tests. A verified
+file digest is not proof of authenticated broker origin.
