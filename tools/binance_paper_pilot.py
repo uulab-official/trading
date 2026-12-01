@@ -106,12 +106,26 @@ def latest_anchor(session, evidence, directory, *, clock=archive.now_ms):
         entries.append(int(match.group(1)))
     require(entries and sorted(entries) == list(range(len(entries))), "pilot_anchor_sequence_gap")
     last = len(entries) - 1
-    anchor = supervisor.load_json(supervisor.regular(anchor_path(directory, last)))
-    report = soak.report(session, evidence, expected_head=anchor["head_sha256"], clock=clock)
-    require(
-        report["samples"] == last and anchor_record(session, report) == anchor,
-        "pilot_anchor_mismatch",
+    expected = anchor_record(session, {"samples": 0, "head_sha256": ""})
+    heads = []
+    for seq in range(last + 1):
+        path = supervisor.regular(anchor_path(directory, seq))
+        require(path.stat().st_size <= 4096, "oversized_pilot_receipt")
+        anchor = supervisor.load_json(path)
+        require(isinstance(anchor, dict), "invalid_pilot_receipt")
+        head = soak.digest_text(anchor.get("head_sha256"))
+        require(
+            type(anchor.get("version")) is int
+            and type(anchor.get("samples")) is int
+            and anchor.get("live_orders_enabled") is False
+            and anchor == {**expected, "samples": seq, "head_sha256": head},
+            "pilot_anchor_mismatch",
+        )
+        heads.append(head)
+    report = soak.report(
+        session, evidence, expected_head=heads[-1], expected_heads=heads, clock=clock
     )
+    require(report["samples"] == last, "pilot_anchor_mismatch")
     return report
 
 
@@ -131,7 +145,7 @@ def new_evidence(session, evidence, directory, *, clock=archive.now_ms):
 def sample_and_anchor(session, evidence, directory, prior, *, clock=archive.now_ms):
     checked = soak.report(session, evidence, expected_head=prior["head_sha256"], clock=clock)
     require(checked["samples"] == prior["samples"], "pilot_sample_count_changed")
-    current = soak.sample(session, evidence, clock=clock)
+    current = soak.sample(session, evidence, clock=clock, expected_head=prior["head_sha256"])
     require(current["samples"] == prior["samples"] + 1, "pilot_sample_sequence_mismatch")
     recovery.publish_json_exclusive(
         anchor_path(directory, current["samples"]), anchor_record(session, current)
