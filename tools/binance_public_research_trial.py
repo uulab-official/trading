@@ -165,7 +165,9 @@ def holdout_price_context(envelope, start_ms, bars_count):
     """Describe the reserved market window, not an executable benchmark."""
     step = archive.INTERVALS[INTERVAL]
     require(type(bars_count) is int and 2 <= bars_count <= 240, "invalid_context_count")
-    require(type(start_ms) is int and start_ms > 0 and start_ms % step == 0, "invalid_context_start")
+    require(
+        type(start_ms) is int and start_ms > 0 and start_ms % step == 0, "invalid_context_start"
+    )
     bars = envelope["scenario"]["bars"][-bars_count:]
     require(len(bars) == bars_count, "incomplete_context_window")
     opening = None
