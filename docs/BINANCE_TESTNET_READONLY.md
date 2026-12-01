@@ -25,6 +25,11 @@ python tools/binance_testnet_readonly.py capture --allow-testnet-readonly \
   --symbol BTCUSDT --trade-limit 100 --output /private/testnet-observed.json
 ```
 
+Use a new filename in an existing writable directory. The CLI checks the
+resolved parent and destination before constructing the authenticated reader;
+exclusive publication checks them again. This is not a guarantee against
+concurrent filesystem changes or later disk failures.
+
 Only GET time, account, openOrders (one symbol) and myTrades (one symbol,
 at most 100 recent trades) are available. The probe bounds clock skew,
 duration, bytes and row counts, uses HMAC SHA-256 signing and a 5s receive

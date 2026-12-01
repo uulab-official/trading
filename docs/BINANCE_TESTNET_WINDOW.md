@@ -15,6 +15,11 @@ python tools/binance_testnet_window.py capture --allow-testnet-readonly \
   --output /private/window-evidence.json
 ```
 
+The same output preflight as the single-symbol collector rejects an occupied
+path or missing, non-directory or unwritable parent before account access.
+The final publication is still exclusive; filesystem races or disk failures
+can prevent evidence retention.
+
 Explicit base/quote mappings avoid guessing the market denomination. Up
 to four symbols share one already-closed, inclusive time window shorter
 than 24 hours. The tool reads all nonzero balances and all returned open
