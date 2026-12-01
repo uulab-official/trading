@@ -189,6 +189,9 @@ def inspect_start(session, evidence, anchors, *, initialize, begin_evidence, clo
     exists = os.path.lexists(evidence)
     require(exists == os.path.lexists(anchors), "incomplete_pilot_evidence_pair")
     require(not (exists and (begin_evidence or initialize)), "pilot_evidence_already_exists")
+    capture = archive.status(session.archive_path, clock=clock)
+    require(capture["status"] != "halted", "archive_stopped")
+    archive.scenario_from_template(capture["identity"], [], session.template)
     capacity = None
     if exists:
         archive.existing_archive(evidence)
@@ -198,7 +201,7 @@ def inspect_start(session, evidence, anchors, *, initialize, begin_evidence, clo
         archive.new_archive_path(evidence)
         capacity = initial_capacity(session, clock=clock)
         prior = None
-    return state, prior, capacity
+    return state, prior, capacity, capture
 
 
 def preflight(
@@ -217,10 +220,12 @@ def preflight(
     evidence, _backups, anchors, _checkpoints = validate_paths(
         session, evidence, backup_dir, checkpoint_dir
     )
-    state, prior, capacity = inspect_start(
+    state, prior, capacity, capture = inspect_start(
         session, evidence, anchors, initialize=initialize, begin_evidence=begin_evidence, clock=clock
     )
-    capture = archive.status(session.archive_path, clock=clock)
+    start_mode = "initialize" if initialize else "resume"
+    if begin_evidence:
+        start_mode = "begin_evidence"
     return {
         "version": 1,
         "mode": "local_paper_pilot_preflight",
@@ -240,9 +245,7 @@ def preflight(
         "archive_status": capture["status"],
         "capture_current": capture["capture_current"],
         "paper_status": state["status"],
-        "start_mode": (
-            "initialize" if initialize else "begin_evidence" if begin_evidence else "resume"
-        ),
+        "start_mode": start_mode,
         "poll_seconds": poll_seconds,
         "capacity_plan": capacity,
         "retained_evidence": prior,
@@ -267,7 +270,7 @@ def run_locked(
     sleep=time.sleep,
 ):
     """Both existing owner locks must be held for this entire foreground run."""
-    state, prior, _capacity = inspect_start(
+    state, prior, _capacity, _capture = inspect_start(
         session, evidence, anchors, initialize=initialize, begin_evidence=begin_evidence, clock=clock
     )
     last_backup_day = None
