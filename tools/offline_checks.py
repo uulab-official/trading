@@ -72,6 +72,7 @@ def main():
         ("apps/server/tests", "test_paper_partition_files.py"),
         ("apps/server/tests", "test_binance_testnet_readonly.py"),
         ("apps/server/tests", "test_binance_testnet_order_evidence.py"),
+        ("apps/server/tests", "test_binance_testnet_terminal_review.py"),
         ("apps/server/tests", "test_binance_testnet_window.py"),
         ("apps/server/tests", "test_binance_testnet_balance_delta.py"),
         ("apps/server/tests", "test_review_paper_backfill.py"),
