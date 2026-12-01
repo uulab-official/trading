@@ -101,7 +101,7 @@ def review(before, after, coverage, terminal_evidence):
         "terminal_orders_mismatched": len(needed) - matched,
         "terminal_subset_matches": subset_matches,
         "balance_and_terminal_subset_match": balance["scoped_review_pass"] and subset_matches,
-        "remaining_visible_orders_unreviewed_here": len(new & (old.keys() | grouped.keys())),
+        "remaining_visible_orders_unreviewed_here": len(new),
         "observed_interior_trade_count": balance["interior_trade_count"],
     }
 
