@@ -144,6 +144,52 @@ def run(binary, *, partitioned=False):
             assert not (root / "bad-restore").exists()
         else:
             raise AssertionError("Tampered bundle accepted")
+        migration_checked = False
+        if not partitioned:
+            # Exercise the actual stopped v1 -> partitioned whole-session
+            # migration, using the earlier independently audited bundle digest.
+            with supervisor.owner(session):
+                archive.reserve_file(session.stop_path)
+                original = supervisor.read_state(session)
+                original = supervisor.publish(
+                    session, original, "stopped", "fixture_review", feed.clock
+                )
+            migrated_dir = root / "partition-migration"
+            migration = recovery.migrate_partitioned(
+                session, migrated_dir, receipt["report_sha256"], clock=feed.clock
+            )
+            assert migration["operator_review_required"]
+            assert not migration["live_orders_enabled"]
+            migrated = recovery.session_at(migrated_dir, binary, START, 3, partitioned=True)
+            migrated_state = supervisor.read_state(migrated)
+            assert migrated_state["status"] == "halted"
+            assert migrated_state["last_report"] == recovery.expected_partition_report(previous)
+            assert migrated.stop_path.is_file()
+            assert archive.stop_requested(migrated.archive_path)
+            assert supervisor.read_state(session) == original
+            with supervisor.owner(migrated):
+                assert supervisor.cycle(migrated, clock=feed.clock) == migrated_state
+
+            # Resume ONLY the isolated synthetic candidate after explicit review.
+            migrated.stop_path.unlink()
+            Path(f"{migrated.archive_path}.STOP").unlink()
+            reviewed = recovery.review_resume(
+                migrated, migration["report_sha256"], clock=feed.clock
+            )
+            assert reviewed["status"] == "stopped"
+            feed.count = BARS + 1
+            assert (
+                archive.sync_once(migrated.archive_path, fetch=feed.fetch, clock=feed.clock)
+                == "caught_up"
+            )
+            with supervisor.owner(migrated):
+                advanced = supervisor.cycle(migrated, clock=feed.clock)
+            assert advanced["status"] == "paper_current", advanced["reason"]
+            assert advanced["last_report"]["input_bar_count"] == BARS + 1
+            assert advanced["last_report"]["session_sha256"] == previous["session_sha256"]
+            assert supervisor.read_state(session) == original
+            assert session.stop_path.is_file()
+            migration_checked = True
         # Exercise one-command operator lifecycle on a separate synthetic
         # session, including the real backup and independent sample receipts.
         pilot_root = root / "pilot"
@@ -193,6 +239,7 @@ def run(binary, *, partitioned=False):
             "live_orders_enabled": False,
             "bars": BARS,
             "storage": "partitioned" if partitioned else "sqlite",
+            "whole_session_migration_checked": migration_checked,
             "foreground_pilot_checked": True,
             "simulated_interval": "1h",
             "session_sha256": previous["session_sha256"],

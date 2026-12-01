@@ -260,6 +260,72 @@ class RecoveryBundleTests(unittest.TestCase):
                 )
         self.assertEqual(len(list(backups.iterdir())), 1)
 
+    def stopped_source(self):
+        archive.reserve_file(self.session.stop_path)
+        return supervisor.publish(
+            self.session,
+            supervisor.read_state(self.session),
+            "stopped",
+            "fixture_stop",
+            self.clock,
+        )
+
+    def test_migration_requires_stopped_source_and_external_digest_before_creating_target(self):
+        destination = self.root / "migration"
+        digest = recovery.report_digest(self.report)
+        with self.assertRaises(supervisor.SupervisorError):
+            recovery.migrate_partitioned(
+                self.session, destination, digest, runner=self.audit_runner
+            )
+        self.assertFalse(destination.exists())
+        stopped = self.stopped_source()
+        with self.assertRaises(supervisor.SupervisorError):
+            recovery.migrate_partitioned(
+                self.session, destination, "0" * 64, runner=self.audit_runner
+            )
+        self.assertFalse(destination.exists())
+        self.assertEqual(supervisor.read_state(self.session), stopped)
+        self.assertEqual(self.audits, 0)
+
+    def test_failed_migration_leaves_new_candidate_stopped_without_review_receipt(self):
+        original = self.stopped_source()
+        destination = self.root / "migration"
+
+        def refused(*args):
+            raise supervisor.SupervisorError("injected_migration_failure")
+
+        with self.assertRaises(supervisor.SupervisorError):
+            recovery.migrate_partitioned(
+                self.session,
+                destination,
+                recovery.report_digest(self.report),
+                runner=self.audit_runner,
+                migrator=refused,
+                clock=self.clock,
+            )
+        self.assertTrue((destination / "accounts.forward.STOP").is_file())
+        self.assertTrue((destination / "archive.sqlite.STOP").is_file())
+        self.assertFalse((destination / "REVIEW.json").exists())
+        self.assertEqual(supervisor.read_state(self.session), original)
+        self.assertTrue(self.session.stop_path.is_file())
+        self.assertTrue(self.account_path.is_file())
+        with self.assertRaises(supervisor.SupervisorError):
+            recovery.migrate_partitioned(
+                self.session, destination, recovery.report_digest(self.report)
+            )
+
+    def test_migration_capacity_change_does_not_modify_original_report_or_checkpoints(self):
+        original = json.loads(json.dumps(self.report))
+        changed = recovery.expected_partition_report(self.report)
+        self.assertEqual(self.report, original)
+        self.assertEqual(changed["replay"], original["replay"])
+        self.assertEqual(changed["session_sha256"], original["session_sha256"])
+        self.assertEqual(changed["accounts"][0]["checkpoint"], self.checkpoint)
+        self.assertEqual(changed["max_event_count"], supervisor.MAX_PARTITION_EVENTS)
+        self.assertEqual(
+            changed["accounts"][0]["remaining_event_capacity"], supervisor.MAX_PARTITION_EVENTS - 5
+        )
+
     def test_extra_zip_member_is_refused_even_with_matching_outer_digest(self):
         bundle, _ = self.bundle()
         with zipfile.ZipFile(bundle, "a") as handle:

@@ -205,6 +205,7 @@ Long-minute capacity extension, closed-order history optimization and integrated
 
 - [x] Integrated partitioned runtime + historical research review CI: [46565418376](https://github.com/uulab-official/trading/actions/runs/46565418376).
 - [x] Actual public historical three-window study executed: [46566460255](https://github.com/uulab-official/trading/actions/runs/46566460255), 1,008 BTCUSDT hourly bars. Mean independent fold returns -1, +1 and +2 basis points, positive folds 1/7, 2/7, 3/7; all three final holdouts had zero fills. Research decision BLOCKED, not proof of profitability. Full ordinary CI of the research change must also pass.
+- [x] Reviewed whole-session v1 to partitioned migration verified in CI ([46566145546](https://github.com/uulab-official/trading/actions/runs/46566145546)); no actual operator account was moved.
 - [ ] Complete exact-head CI for [foreground pilot operator](docs/BINANCE_PAPER_PILOT.md) before use.
 - [ ] Run the explicitly configured paper-only pilot on the operator host with independently retained backups and anchors; complete the actual elapsed 14-day sampled window. No continuous uptime claim is made by synthetic tests.
 - [ ] Validate actual broker/testnet permissions, authentication, complete scoped and unscoped reconciliation, and actual operational risk controls. No broker credentials or orders were used in these development checks.
