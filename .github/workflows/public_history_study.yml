@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
       - tools/binance_public_research_trial.py
+      - tools/binance_public_research_suite.py
       - tools/paper_research_review.py
       - apps/server/config/paper_research_review_example.json
       - .github/workflows/public_history_study.yml
@@ -28,22 +29,14 @@ jobs:
     - name: Build locked research CLI
       run: |
         rustup toolchain install 1.99.0 --profile minimal
-        cargo +1.99.0 build --locked --manifest-path apps/server/Cargo.toml
-    - name: Run fixed actual-history research and pinned final holdout
-      run: |
-        python tools/binance_public_research_trial.py --allow-public-download --binary apps/server/target/debug/trading-server --output public-study-evidence
-    - name: Evaluate explicit example research screen without approving operation
+        cargo +1.99.0 build --release --locked --manifest-path apps/server/Cargo.toml
+        wc -c apps/server/target/release/trading-server
+    - name: Run all three fixed historical windows and pinned holdouts
       run: |
         policy=apps/server/config/paper_research_review_example.json
-        study=public-study-evidence/summary.json
         policy_sha=$(sha256sum "$policy" | cut -d' ' -f1)
-        study_sha=$(sha256sum "$study" | cut -d' ' -f1)
-        status=0
-        python tools/paper_research_review.py --policy "$policy" --expected-policy-sha256 "$policy_sha" --study "$study" --expected-study-sha256 "$study_sha" > public-study-evidence/research-review.json || status=$?
-        cat public-study-evidence/research-review.json
-        # A valid negative research result is evidence, not a pipeline crash.
-        test "$status" -eq 0 || test "$status" -eq 2
-        python -c 'import json; r=json.load(open("public-study-evidence/research-review.json")); assert r["operational_approval"] is False and r["safe_to_submit"] is False'
+        python tools/binance_public_research_suite.py --allow-public-download --binary apps/server/target/release/trading-server --output public-study-evidence --policy "$policy" --expected-policy-sha256 "$policy_sha"
+        python -c 'import json; r=json.load(open("public-study-evidence/suite-summary.json")); assert r["total_bars"] == 1008 and len(r["windows"]) == 3 and r["operational_approval"] is False and r["safe_to_submit"] is False'
     - name: Retain study evidence and derived summary only
       if: always()
       uses: actions/upload-artifact@v7.0.2

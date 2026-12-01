@@ -34,3 +34,5 @@ No automatically selected strategy is activated. The sample does not
 establish ongoing profitability, real-market uptime or authenticated broker
 reconciliation. See [holdout research](RUST_PAPER_HOLDOUT.md) and
 [historical file evidence](BINANCE_HISTORY_EVIDENCE.md).
+
+The public study workflow now also uses the fixed three-window suite described in [BINANCE_PUBLIC_RESEARCH_SUITE.md](BINANCE_PUBLIC_RESEARCH_SUITE.md). The single-window CLI remains available.
