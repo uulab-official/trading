@@ -12,20 +12,23 @@ use super::{
     models::{Candle, normalize_market_symbol},
     paper_ledger::{Action, JournalEvent, LedgerError, OrderTerms, PaperConfig, PaperLedger, Side},
     paper_risk::{Mark, RiskObservation, RiskPolicy},
-    paper_store::{IncrementalPaperWriter, JournalCheckpoint, PaperStore, MAX_EVENTS},
+    paper_store::{IncrementalPaperWriter, JournalCheckpoint, PaperStore, MAX_EVENTS, SEGMENT_EVENTS,
+        partitioned::{PartitionedPaperStore, MAX_PARTITION_EVENTS}},
 };
 use crate::strategy::{ma_cross::MaCrossStrategy, rsi::RsiStrategy, Signal, Strategy, StrategyBinding};
 
 const MAX_BARS: usize = 240;
 /// Forward sessions have a larger but still bounded fixed-start history.
 pub const MAX_FORWARD_BARS: usize = 24_576;
+/// Separate opt-in partitioned forward limit, below the public archive bound.
+pub const MAX_PARTITION_FORWARD_BARS: usize = 65_536;
 /// Separate offline research bound; not a forward account capacity.
 pub const MAX_RESEARCH_BARS: usize = 8192;
 pub const MAX_RESEARCH_FOLDS: usize = 256;
 const MAX_RESEARCH_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_STRATEGIES: usize = 8;
 const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_FORWARD_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FORWARD_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXACT_F64: u64 = (1u64 << 53) - 1;
 const BPS: u128 = 10_000;
 
@@ -440,7 +443,7 @@ impl ReplayRunner {
 
     /// Only process the new validated suffix. The caller must pin all previous
     /// bars and parameters before reusing a runner across multiple requests.
-    fn consume(&mut self, input: &ReplayInput, prepared: &Prepared, seal_bars: bool) -> Result<()> {
+    fn consume(&mut self, input: &ReplayInput, prepared: &Prepared, seal_bars: bool, event_limit: i64) -> Result<()> {
         let Self { ledger, strategy, pending, attempts, equity_curve,
             buy_signals, sell_signals, max_dd, processed_bars } = self;
         let asset = input.market.base_asset.as_str();
@@ -494,18 +497,18 @@ impl ReplayRunner {
             }
         }
         *processed_bars = prepared.bars.len();
-        ensure!(ledger.journal().len() <= MAX_EVENTS as usize, "Replay journal capacity exceeded");
+        ensure!(ledger.journal().len() <= event_limit as usize, "Replay journal capacity exceeded");
         Ok(())
     }
 
-    fn report(&self, input: &ReplayInput, spec: &StrategySpec, seal_bars: bool) -> Result<StrategyReport> {
+    fn report(&self, input: &ReplayInput, spec: &StrategySpec, seal_bars: bool, event_limit: i64) -> Result<StrategyReport> {
         let mut attempts = self.attempts.clone();
         if let Some(intent) = self.pending.as_ref() {
             attempts.push(Attempt { side: intent.side, signal_ms: intent.signal_ms,
                 execution_ms: None, requested_lots: intent.lots, filled_lots: 0,
                 fill_price_atoms_per_lot: None, fee_atoms: 0, status: if seal_bars { AttemptStatus::AwaitingNextBar } else { AttemptStatus::Expired } });
         }
-        ensure!(self.ledger.journal().len() <= MAX_EVENTS as usize, "Replay journal capacity exceeded");
+        ensure!(self.ledger.journal().len() <= event_limit as usize, "Replay journal capacity exceeded");
         let account = self.ledger.active_snapshot()?;
         let last = account.risk.as_ref().and_then(|risk| risk.last_report.as_ref()).context("No evaluation sample")?;
         let fees_atoms = attempts.iter().try_fold(0u64, |total, a| total.checked_add(a.fee_atoms).context("Report fee overflow"))?;
@@ -523,10 +526,10 @@ impl ReplayRunner {
     }
 }
 
-fn run_one(input: &ReplayInput, prepared: &Prepared, spec: &StrategySpec, seal_bars: bool) -> Result<Run> {
+fn run_one(input: &ReplayInput, prepared: &Prepared, spec: &StrategySpec, seal_bars: bool, event_limit: i64) -> Result<Run> {
     let mut runner = ReplayRunner::new(input, prepared, spec)?;
-    runner.consume(input, prepared, seal_bars)?;
-    let report = runner.report(input, spec, seal_bars)?;
+    runner.consume(input, prepared, seal_bars, event_limit)?;
+    let report = runner.report(input, spec, seal_bars, event_limit)?;
     Ok(Run { report, ledger: runner.ledger })
 }
 
@@ -535,8 +538,13 @@ fn experiment(input: &ReplayInput) -> Result<(ReplayReport, Vec<Run>)> {
 }
 
 fn experiment_mode(input: &ReplayInput, seal_bars: bool) -> Result<(ReplayReport, Vec<Run>)> {
-    let prepared = prepare_bounded(input, if seal_bars { MAX_FORWARD_BARS } else { MAX_BARS })?;
-    let runs = input.strategies.iter().map(|spec| run_one(input, &prepared, spec, seal_bars)).collect::<Result<Vec<_>>>()?;
+    experiment_bounded(input, seal_bars, if seal_bars { MAX_FORWARD_BARS } else { MAX_BARS }, MAX_EVENTS)
+}
+
+fn experiment_bounded(input: &ReplayInput, seal_bars: bool, max_bars: usize, event_limit: i64)
+    -> Result<(ReplayReport, Vec<Run>)> {
+    let prepared = prepare_bounded(input, max_bars)?;
+    let runs = input.strategies.iter().map(|spec| run_one(input, &prepared, spec, seal_bars, event_limit)).collect::<Result<Vec<_>>>()?;
     let report = ReplayReport {
         mode: if seal_bars { "offline_paper_forward_reconstruction" } else { "offline_paper_replay" }, scenario_sha256: prepared.fingerprint,
         base_asset: input.market.base_asset.clone(), quote_asset: input.account.quote_asset.clone(),
@@ -1140,6 +1148,24 @@ fn forward_session(input: &ForwardInput) -> Result<String> {
     ))?)))
 }
 
+/// Storage is an explicit operational choice, not a strategy parameter.
+/// v1 and partitioned copies must never be operated simultaneously.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardStorage { Sqlite, Partitioned }
+
+impl ForwardStorage {
+    fn bar_limit(self) -> usize { match self {
+        Self::Sqlite => MAX_FORWARD_BARS, Self::Partitioned => MAX_PARTITION_FORWARD_BARS,
+    }}
+    fn event_limit(self) -> i64 { match self {
+        Self::Sqlite => MAX_EVENTS, Self::Partitioned => MAX_PARTITION_EVENTS,
+    }}
+    fn path(self, directory: &Path, id: &str) -> std::path::PathBuf { match self {
+        Self::Sqlite => forward_path(directory, id),
+        Self::Partitioned => directory.join(format!("forward-{id}.partition")),
+    }}
+}
+
 fn forward_path(directory: &Path, id: &str) -> std::path::PathBuf {
     directory.join(format!("forward-{id}.sqlite"))
 }
@@ -1151,6 +1177,7 @@ fn sealed_at(ledger: &PaperLedger, count: usize) -> bool {
 
 async fn preflight_forward(
     input: &ForwardInput, directory: &Path, session: &str, runs: &[Run], mode: ForwardMode,
+    storage: ForwardStorage,
 ) -> Result<Vec<JournalCheckpoint>> {
     let mut checkpoints = Vec::with_capacity(runs.len());
     if mode == ForwardMode::Initialize {
@@ -1164,27 +1191,62 @@ async fn preflight_forward(
     for floor in floors {
         ensure!(identities.insert(floor.ledger_id.as_str()), "Duplicate forward checkpoint");
     }
+    // Refuse an ambiguous mixed-backend directory rather than choosing a copy.
     for run in runs {
+        let alternate = match storage { ForwardStorage::Sqlite => ForwardStorage::Partitioned,
+            ForwardStorage::Partitioned => ForwardStorage::Sqlite };
+        match fs::symlink_metadata(alternate.path(directory, &run.report.id)) {
+            Ok(_) => anyhow::bail!("Mixed forward storage backends"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         let id = format!("forward-{session}-{}", run.report.id);
-        let path = forward_path(directory, &run.report.id);
-        let store = if floors.is_empty() {
-            PaperStore::open_read_only(&path, &id, input.scenario.account.clone()).await?
-        } else {
-            let floor = floors.iter().find(|floor| floor.ledger_id == id)
-                .context("Missing trusted forward checkpoint")?;
-            PaperStore::open_read_only_with_checkpoint(&path, &id,
-                input.scenario.account.clone(), floor.clone()).await?
+        let path = storage.path(directory, &run.report.id);
+        let floor = if floors.is_empty() { None } else {
+            Some(floors.iter().find(|floor| floor.ledger_id == id).context("Missing trusted forward checkpoint")?)
         };
-        let verified = store.verify_replay_prefix(&run.ledger).await?;
-        store.close().await;
-        let count = usize::try_from(verified.head.sequence)?;
+        let head = match storage {
+            ForwardStorage::Sqlite => {
+                let store = if let Some(floor) = floor {
+                    PaperStore::open_read_only_with_checkpoint(&path, &id, input.scenario.account.clone(), floor.clone()).await?
+                } else {
+                    PaperStore::open_read_only(&path, &id, input.scenario.account.clone()).await?
+                };
+                let verified = store.verify_replay_prefix(&run.ledger).await?;
+                store.close().await;
+                verified.head
+            }
+            ForwardStorage::Partitioned => {
+                PartitionedPaperStore::verify_replay_prefix(&path, &id, &run.ledger, floor, mode == ForwardMode::Audit)
+                    .await?.receipt.checkpoint.head
+            }
+        };
+        let count = usize::try_from(head.sequence)?;
         ensure!(sealed_at(&run.ledger, count), "Forward history does not end at a verified bar boundary");
         if mode == ForwardMode::Audit {
             ensure!(count == run.ledger.journal().len(), "Forward account is behind input");
         }
-        checkpoints.push(JournalCheckpoint { ledger_id: id, head: verified.head });
+        checkpoints.push(JournalCheckpoint { ledger_id: id, head });
     }
     Ok(checkpoints)
+}
+
+/// Partition appends never commit a partial bar. On interruption the last
+/// complete prefix is recoverable through independent replay.
+async fn append_partitioned(
+    writer: &mut PartitionedPaperStore, mut head: JournalCheckpoint, events: &[JournalEvent],
+) -> Result<JournalCheckpoint> {
+    let mut start = 0;
+    while start < events.len() {
+        let limit = (start + SEGMENT_EVENTS).min(events.len());
+        let last = events[start..limit].iter().rposition(|event|
+            matches!(&event.action, Action::SealReplayBar { .. }))
+            .context("Complete bar exceeds partition append capacity")?;
+        let end = start + last + 1;
+        head = writer.append(&head, &events[start..end]).await?.batch_end;
+        start = end;
+    }
+    Ok(head)
 }
 
 /// Extend an existing bounded offline experiment from a fixed start to a
@@ -1196,59 +1258,121 @@ async fn preflight_forward(
 pub async fn forward(
     input: &ForwardInput, directory: &Path, mode: ForwardMode,
 ) -> Result<ForwardReport> {
+    forward_with_storage(input, directory, mode, ForwardStorage::Sqlite).await
+}
+
+pub async fn forward_with_storage(
+    input: &ForwardInput, directory: &Path, mode: ForwardMode, storage: ForwardStorage,
+) -> Result<ForwardReport> {
     let session = forward_session(input)?;
-    let (replay, runs) = experiment_mode(&input.scenario, true)?;
+    let (replay, runs) = experiment_bounded(&input.scenario, true, storage.bar_limit(), storage.event_limit())?;
     ensure!(fs::symlink_metadata(directory)?.file_type().is_dir(), "Forward directory must already exist");
-    let checkpoints = preflight_forward(input, directory, &session, &runs, mode).await?;
+    let checkpoints = preflight_forward(input, directory, &session, &runs, mode, storage).await?;
     for (index, run) in runs.iter().enumerate() {
         let id = format!("forward-{session}-{}", run.report.id);
-        let path = forward_path(directory, &run.report.id);
-        match mode {
-            ForwardMode::Initialize => {
+        let path = storage.path(directory, &run.report.id);
+        match (storage, mode) {
+            (ForwardStorage::Sqlite, ForwardMode::Initialize) => {
                 let store = PaperStore::persist_replay(&path, &id, run.ledger.clone()).await?;
                 store.close().await;
             }
-            ForwardMode::Advance => {
+            (ForwardStorage::Sqlite, ForwardMode::Advance) => {
                 let checkpoint = checkpoints[index].clone();
                 let store = PaperStore::open_with_checkpoint(&path, &id,
                     input.scenario.account.clone(), checkpoint.clone()).await?;
                 store.extend_verified_replay(&checkpoint, &run.ledger).await?;
                 store.close().await;
             }
-            ForwardMode::Audit => {}
+            (ForwardStorage::Partitioned, ForwardMode::Initialize) => {
+                let mut store = PartitionedPaperStore::create(&path, &id, input.scenario.account.clone()).await?;
+                let head = store.checked_state().await?.receipt.checkpoint;
+                append_partitioned(&mut store, head, run.ledger.journal()).await?;
+                store.close().await;
+            }
+            (ForwardStorage::Partitioned, ForwardMode::Advance) => {
+                let checkpoint = checkpoints[index].clone();
+                let mut store = PartitionedPaperStore::open(&path, input.scenario.account.clone(), checkpoint.clone()).await?;
+                let state = store.checked_state().await?;
+                ensure!(state.receipt.checkpoint == checkpoint, "Partition changed since preflight");
+                let start = usize::try_from(checkpoint.head.sequence)?;
+                append_partitioned(&mut store, checkpoint, &run.ledger.journal()[start..]).await?;
+                store.close().await;
+            }
+            (_, ForwardMode::Audit) => {}
         }
     }
     let mut accounts = Vec::with_capacity(runs.len());
     for run in &runs {
         let id = format!("forward-{session}-{}", run.report.id);
-        let path = forward_path(directory, &run.report.id);
-        let store = if let Some(floor) = input.trusted_checkpoints.iter().find(|floor| floor.ledger_id == id) {
-            PaperStore::open_read_only_with_checkpoint(&path, &id,
-                input.scenario.account.clone(), floor.clone()).await?
-        } else {
-            PaperStore::open_read_only(&path, &id, input.scenario.account.clone()).await?
+        let path = storage.path(directory, &run.report.id);
+        let floor = input.trusted_checkpoints.iter().find(|floor| floor.ledger_id == id);
+        let head = match storage {
+            ForwardStorage::Sqlite => {
+                let store = if let Some(floor) = floor {
+                    PaperStore::open_read_only_with_checkpoint(&path, &id,
+                        input.scenario.account.clone(), floor.clone()).await?
+                } else {
+                    PaperStore::open_read_only(&path, &id, input.scenario.account.clone()).await?
+                };
+                let verified = store.verify_replay(&run.ledger).await?;
+                store.close().await;
+                verified.head
+            }
+            ForwardStorage::Partitioned => {
+                PartitionedPaperStore::verify_replay_prefix(&path, &id, &run.ledger, floor, true)
+                    .await?.receipt.checkpoint.head
+            }
         };
-        let verified = store.verify_replay(&run.ledger).await?;
-        store.close().await;
         accounts.push(AuditedAccount {
             strategy_id: run.report.id.clone(),
-            remaining_event_capacity: MAX_EVENTS - verified.head.sequence,
-            checkpoint: JournalCheckpoint { ledger_id: id, head: verified.head },
+            remaining_event_capacity: storage.event_limit() - head.sequence,
+            checkpoint: JournalCheckpoint { ledger_id: id, head },
         });
     }
     Ok(ForwardReport {
-        mode: "offline_paper_forward", max_event_count: MAX_EVENTS, live_orders_enabled: false,
+        mode: "offline_paper_forward", max_event_count: storage.event_limit(), live_orders_enabled: false,
         source: input.source.clone(), source_id: input.source_id.clone(),
         archive_head_sha256: input.archive_head_sha256.clone(), session_sha256: session,
-        input_bar_count: input.scenario.bars.len(), max_bar_count: MAX_FORWARD_BARS,
+        input_bar_count: input.scenario.bars.len(), max_bar_count: storage.bar_limit(),
         replay, accounts,
     })
 }
 
+enum StreamWriter {
+    Sqlite(IncrementalPaperWriter),
+    Partitioned(PartitionedPaperStore),
+}
+
+impl StreamWriter {
+    async fn checked_state(&mut self) -> Result<(JournalCheckpoint, super::paper_ledger::AccountSnapshot)> {
+        match self {
+            Self::Sqlite(writer) => {
+                let state = writer.checked_state().await?;
+                Ok((state.checkpoint, state.account))
+            }
+            Self::Partitioned(writer) => {
+                let state = writer.checked_state().await?;
+                Ok((state.receipt.checkpoint, state.account))
+            }
+        }
+    }
+
+    async fn append(&mut self, checkpoint: JournalCheckpoint, events: &[JournalEvent]) -> Result<JournalCheckpoint> {
+        match self {
+            Self::Sqlite(writer) => Ok(writer.append(&checkpoint, events).await?.current_head),
+            Self::Partitioned(writer) => append_partitioned(writer, checkpoint, events).await,
+        }
+    }
+
+    async fn close(self) { match self {
+        Self::Sqlite(writer) => writer.close().await,
+        Self::Partitioned(writer) => writer.close().await,
+    }}
+}
 
 struct StreamAccount {
     runner: ReplayRunner,
-    writer: IncrementalPaperWriter,
+    writer: StreamWriter,
     checkpoint: JournalCheckpoint,
 }
 
@@ -1257,6 +1381,7 @@ struct StreamAccount {
 /// only new economic events are appended. Each input still supplies and
 /// validates the exact full bar prefix. No broker or network integration.
 pub struct ForwardStream {
+    storage: ForwardStorage,
     session: String,
     bars: Vec<ReplayBar>,
     archive_head: String,
@@ -1270,27 +1395,37 @@ impl ForwardStream {
     pub async fn start(
         input: &ForwardInput, directory: &Path, initialize: bool,
     ) -> Result<(Self, ForwardReport)> {
+        Self::start_with_storage(input, directory, initialize, ForwardStorage::Sqlite).await
+    }
+
+    pub async fn start_with_storage(
+        input: &ForwardInput, directory: &Path, initialize: bool, storage: ForwardStorage,
+    ) -> Result<(Self, ForwardReport)> {
         let mode = if initialize { ForwardMode::Initialize } else { ForwardMode::Advance };
-        let report = forward(input, directory, mode).await?;
-        let prepared = prepare_bounded(&input.scenario, MAX_FORWARD_BARS)?;
+        let report = forward_with_storage(input, directory, mode, storage).await?;
+        let prepared = prepare_bounded(&input.scenario, storage.bar_limit())?;
         let mut accounts = Vec::with_capacity(report.accounts.len());
         for (index, spec) in input.scenario.strategies.iter().enumerate() {
             let mut runner = ReplayRunner::new(&input.scenario, &prepared, spec)?;
-            runner.consume(&input.scenario, &prepared, true)?;
-            ensure!(runner.report(&input.scenario, spec, true)? == report.replay.results[index],
+            runner.consume(&input.scenario, &prepared, true, storage.event_limit())?;
+            ensure!(runner.report(&input.scenario, spec, true, storage.event_limit())? == report.replay.results[index],
                 "Initial incremental strategy reconstruction differs");
             let checkpoint = report.accounts[index].checkpoint.clone();
-            let path = forward_path(directory, &spec.id);
-            let mut writer = PaperStore::open_with_checkpoint(&path, &checkpoint.ledger_id,
-                input.scenario.account.clone(), checkpoint.clone()).await?
-                .into_incremental().await?;
-            let verified = writer.checked_state().await?;
-            ensure!(verified.checkpoint == checkpoint && verified.account == runner.ledger.snapshot()?,
+            let path = storage.path(directory, &spec.id);
+            let mut writer = match storage {
+                ForwardStorage::Sqlite => StreamWriter::Sqlite(PaperStore::open_with_checkpoint(
+                    &path, &checkpoint.ledger_id, input.scenario.account.clone(), checkpoint.clone())
+                    .await?.into_incremental().await?),
+                ForwardStorage::Partitioned => StreamWriter::Partitioned(PartitionedPaperStore::open(
+                    &path, input.scenario.account.clone(), checkpoint.clone()).await?),
+            };
+            let (verified_head, account) = writer.checked_state().await?;
+            ensure!(verified_head == checkpoint && account == runner.ledger.snapshot()?,
                 "Initial incremental account reconstruction differs");
             accounts.push(StreamAccount { runner, writer, checkpoint });
         }
         Ok((Self {
-            session: report.session_sha256.clone(), bars: input.scenario.bars.clone(),
+            storage, session: report.session_sha256.clone(), bars: input.scenario.bars.clone(),
             archive_head: input.archive_head_sha256.clone(), accounts, poisoned: false,
         }, report))
     }
@@ -1318,19 +1453,19 @@ impl ForwardStream {
                 && self.accounts.iter().all(|account| input.trusted_checkpoints.contains(&account.checkpoint)),
                 "Forward stream checkpoint set differs from previous report");
         }
-        let prepared = prepare_bounded(&input.scenario, MAX_FORWARD_BARS)?;
+        let prepared = prepare_bounded(&input.scenario, self.storage.bar_limit())?;
         // Verify every account before advancing any strategy or writing events.
         for account in &mut self.accounts {
-            let state = account.writer.checked_state().await?;
-            ensure!(state.checkpoint == account.checkpoint
-                && state.account == account.runner.ledger.snapshot()?,
+            let (head, snapshot) = account.writer.checked_state().await?;
+            ensure!(head == account.checkpoint
+                && snapshot == account.runner.ledger.snapshot()?,
                 "Forward stream account changed before advance");
         }
         let mut results = Vec::with_capacity(self.accounts.len());
         // All candidates must validate the entire suffix before any DB changes.
         for (account, spec) in self.accounts.iter_mut().zip(&input.scenario.strategies) {
-            account.runner.consume(&input.scenario, &prepared, true)?;
-            results.push(account.runner.report(&input.scenario, spec, true)?);
+            account.runner.consume(&input.scenario, &prepared, true, self.storage.event_limit())?;
+            results.push(account.runner.report(&input.scenario, spec, true, self.storage.event_limit())?);
         }
         let mut accounts = Vec::with_capacity(self.accounts.len());
         for (account, spec) in self.accounts.iter_mut().zip(&input.scenario.strategies) {
@@ -1338,16 +1473,15 @@ impl ForwardStream {
             let suffix = account.runner.ledger.journal().get(previous..)
                 .context("Forward stream journal regressed")?;
             if !suffix.is_empty() {
-                let receipt = account.writer.append(&account.checkpoint, suffix).await?;
-                account.checkpoint = receipt.current_head;
+                account.checkpoint = account.writer.append(account.checkpoint.clone(), suffix).await?;
             }
-            let state = account.writer.checked_state().await?;
-            ensure!(state.checkpoint == account.checkpoint
-                && state.account == account.runner.ledger.snapshot()?,
+            let (head, snapshot) = account.writer.checked_state().await?;
+            ensure!(head == account.checkpoint
+                && snapshot == account.runner.ledger.snapshot()?,
                 "Forward stream committed account differs");
             accounts.push(AuditedAccount {
                 strategy_id: spec.id.clone(), checkpoint: account.checkpoint.clone(),
-                remaining_event_capacity: MAX_EVENTS - account.checkpoint.head.sequence,
+                remaining_event_capacity: self.storage.event_limit() - account.checkpoint.head.sequence,
             });
         }
         let replay = ReplayReport {
@@ -1362,10 +1496,10 @@ impl ForwardStream {
         self.bars = input.scenario.bars.clone();
         self.archive_head = input.archive_head_sha256.clone();
         Ok(ForwardReport {
-            mode: "offline_paper_forward", max_event_count: MAX_EVENTS, live_orders_enabled: false,
+            mode: "offline_paper_forward", max_event_count: self.storage.event_limit(), live_orders_enabled: false,
             source: input.source.clone(), source_id: input.source_id.clone(),
             archive_head_sha256: input.archive_head_sha256.clone(), session_sha256: self.session.clone(),
-            input_bar_count: self.bars.len(), max_bar_count: MAX_FORWARD_BARS, replay, accounts,
+            input_bar_count: self.bars.len(), max_bar_count: self.storage.bar_limit(), replay, accounts,
         })
     }
 
@@ -1378,7 +1512,13 @@ impl ForwardStream {
 /// one compact ForwardReport per accepted line. An invalid request terminates
 /// the process. Only the first request may initialize a new directory.
 pub async fn run_forward_stream<R: BufRead, W: Write>(
-    directory: &Path, initialize: bool, mut reader: R, mut writer: W,
+    directory: &Path, initialize: bool, reader: R, writer: W,
+) -> Result<()> {
+    run_forward_stream_with_storage(directory, initialize, reader, writer, ForwardStorage::Sqlite).await
+}
+
+pub async fn run_forward_stream_with_storage<R: BufRead, W: Write>(
+    directory: &Path, initialize: bool, mut reader: R, mut writer: W, storage: ForwardStorage,
 ) -> Result<()> {
     let mut stream: Option<ForwardStream> = None;
     let result: Result<()> = async {
@@ -1392,7 +1532,7 @@ pub async fn run_forward_stream<R: BufRead, W: Write>(
             let report = if let Some(active) = &mut stream {
                 active.advance(&input).await?
             } else {
-                let (active, report) = ForwardStream::start(&input, directory, initialize).await?;
+                let (active, report) = ForwardStream::start_with_storage(&input, directory, initialize, storage).await?;
                 stream = Some(active);
                 report
             };

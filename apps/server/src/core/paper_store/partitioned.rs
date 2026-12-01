@@ -185,7 +185,10 @@ async fn connect(directory: &Path, readonly: bool) -> Result<SqlitePool> {
 
 async fn check_schema(tx: &mut Transaction<'_, Sqlite>, readonly: bool) -> Result<()> {
     let mode: String = sqlx::query_scalar("PRAGMA main.journal_mode").fetch_one(&mut **tx).await?;
-    ensure!(mode.eq_ignore_ascii_case("wal"), "Partition catalog requires WAL");
+    // A standalone native backup may be in DELETE mode for read-only audit.
+    // Writable open explicitly enables WAL/FULL before accepting events.
+    ensure!(mode.eq_ignore_ascii_case("wal") || (readonly && mode.eq_ignore_ascii_case("delete")),
+        "Partition catalog requires WAL for writes");
     if !readonly {
         let sync: i64 = sqlx::query_scalar("PRAGMA main.synchronous").fetch_one(&mut **tx).await?;
         ensure!(sync >= 2, "Partition catalog requires FULL sync");
@@ -323,6 +326,39 @@ async fn prefix_hash(tx: &mut Transaction<'_, Sqlite>, id: &str, ledger: &PaperL
 }
 
 impl PartitionedPaperStore {
+    pub(crate) fn genesis_checkpoint(id: &str, config: &PaperConfig) -> Result<JournalCheckpoint> {
+        validate_identity(id, config)?;
+        Ok(JournalCheckpoint { ledger_id: id.to_owned(), head: JournalHead {
+            sequence: 0, hash: genesis(id, &encode(config)?),
+        }})
+    }
+
+    /// A read-only exact-prefix audit against independently reconstructed events.
+    /// An optional floor may be older than the current complete prefix.
+    pub(crate) async fn verify_replay_prefix(
+        directory: &Path, id: &str, expected: &PaperLedger,
+        floor: Option<&JournalCheckpoint>, exact: bool,
+    ) -> Result<PartitionState> {
+        let genesis = Self::genesis_checkpoint(id, expected.config())?;
+        let floor = floor.unwrap_or(&genesis);
+        validate_anchor(expected.config(), floor)?;
+        ensure!(floor.ledger_id == id, "Partition replay identity mismatch");
+        let pool = connect(directory, true).await?;
+        let mut tx = pool.begin().await?;
+        check_schema(&mut tx, true).await?;
+        let loaded = load(&mut tx, directory, expected.config(), floor).await?;
+        ensure!(expected.journal().get(..loaded.ledger.journal().len()) == Some(loaded.ledger.journal()),
+            "Stored partition history is not the expected replay prefix");
+        let account = loaded.ledger.snapshot()?;
+        if exact {
+            ensure!(loaded.ledger.journal().len() == expected.journal().len()
+                && account == expected.snapshot()?, "Stored partition replay differs");
+        }
+        let state = PartitionState { receipt: receipt(id, &loaded.head, loaded.seals.len()), account };
+        tx.commit().await?;
+        pool.close().await;
+        Ok(state)
+    }
     pub async fn create(directory: &Path, id: &str, config: PaperConfig) -> Result<Self> {
         ensure!(cfg!(unix), "Partitioned paper storage currently requires Unix");
         validate_identity(id, &config)?;

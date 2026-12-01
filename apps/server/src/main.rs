@@ -39,6 +39,9 @@ enum Cli {
     },
     /// Initialize, advance or audit an append-only closed-bar paper experiment.
     PaperForward {
+        /// Explicit partitioned paper backend (new or separately migrated directory).
+        #[arg(long)]
+        partitioned: bool,
         #[arg(long)]
         input: std::path::PathBuf,
         #[arg(long)]
@@ -52,6 +55,8 @@ enum Cli {
     },
     /// Persistent local NDJSON closed-bar simulation; no broker or network.
     PaperForwardStream {
+        #[arg(long)]
+        partitioned: bool,
         #[arg(long)]
         output_dir: std::path::PathBuf,
         #[arg(long)]
@@ -173,22 +178,25 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
         }
-        Cli::PaperForward { input, output_dir, initialize, audit_only, html } => {
-            use core::paper_sim::ForwardMode;
+        Cli::PaperForward { input, output_dir, initialize, audit_only, html, partitioned } => {
+            use core::paper_sim::{ForwardMode, ForwardStorage};
             let input = core::paper_sim::read_forward_input(&input)?;
             let mode = if initialize { ForwardMode::Initialize }
                 else if audit_only { ForwardMode::Audit }
                 else { ForwardMode::Advance };
-            let report = core::paper_sim::forward(&input, &output_dir, mode).await?;
+            let storage = if partitioned { ForwardStorage::Partitioned } else { ForwardStorage::Sqlite };
+            let report = core::paper_sim::forward_with_storage(&input, &output_dir, mode, storage).await?;
             if html {
                 println!("{}", core::paper_sim::forward_html(&report)?);
             } else {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
         }
-        Cli::PaperForwardStream { output_dir, initialize } => {
-            core::paper_sim::run_forward_stream(&output_dir, initialize,
-                std::io::stdin().lock(), std::io::stdout().lock()).await?;
+        Cli::PaperForwardStream { output_dir, initialize, partitioned } => {
+            use core::paper_sim::ForwardStorage;
+            let storage = if partitioned { ForwardStorage::Partitioned } else { ForwardStorage::Sqlite };
+            core::paper_sim::run_forward_stream_with_storage(&output_dir, initialize,
+                std::io::stdin().lock(), std::io::stdout().lock(), storage).await?;
         }
         Cli::PaperJournal { mode, input, archive, database } => {
             use core::paper_store::{PaperStore, read_journal_transfer_input};
