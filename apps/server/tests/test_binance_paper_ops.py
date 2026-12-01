@@ -150,6 +150,43 @@ class OperatorDashboardTests(unittest.TestCase):
         self.assertEqual(self.snapshot()["status"], "halted")
         self.assertFalse(self.snapshot()["ready"])
 
+    def test_capacity_exhaustion_takes_priority_over_risk_latch(self):
+        self.report["replay"]["results"][0]["buys_halted"] = True
+        self.report["max_bar_count"] = self.report["input_bar_count"]
+        data = self.snapshot()
+        self.assertEqual(data["status"], "capacity_reached")
+        self.assertTrue(data["strategies"][0]["buys_halted"])
+        self.assertFalse(data["ready"])
+
+    def test_archive_stop_visible_even_without_first_report(self):
+        Path(f"{self.session.archive_path}.STOP").touch()
+        self.assertEqual(self.snapshot()["status"], "halted")
+        self.state["last_report"] = None
+        self.assertEqual(self.snapshot()["status"], "halted")
+        self.assertFalse(self.snapshot()["ready"])
+
+    def test_expired_snapshot_is_not_healthy_after_collection(self):
+        with (
+            patch.object(ops.archive, "status", return_value=self.capture),
+            patch.object(ops.supervisor, "read_state", return_value=self.state),
+        ):
+            clock = iter((self.now, self.now + 180_001))
+            data = ops.collect(self.session, clock=lambda: next(clock))
+        self.assertEqual(data["status"], "report_stale")
+        self.assertFalse(data["ready"])
+        self.assertEqual(data["report_age_ms"], 180_001)
+
+    def test_state_change_during_observation_refuses_healthy_snapshot(self):
+        changed = {**self.state, "status": "halted"}
+        with (
+            patch.object(ops.archive, "status", return_value=self.capture),
+            patch.object(ops.supervisor, "read_state", side_effect=[self.state, changed]),
+        ):
+            data = ops.collect(self.session, clock=lambda: self.now)
+        self.assertEqual(data["status"], "audit_or_state_refused")
+        self.assertEqual(data["strategies"], [])
+        self.assertFalse(data["ready"])
+
     def test_missing_or_changed_ledger_refuses_success_without_repair(self):
         with sqlite3.connect(self.path) as db:
             db.execute("UPDATE paper_meta SET head_hash=?", ("0" * 64,))

@@ -22,7 +22,12 @@ simulation as historical and distinguishes missing, halted, stale,
 unsynchronized, risk-blocked, capacity-exhausted and reported-current states.
 A matching head is NOT a full economic audit. The /api/status route emits the
 same JSON; /healthz returns 503 when the local paper pipeline is not current
-and unblocked. This is not a broker or live strategy health probe.
+and unblocked. Exhausted capacity takes precedence over a strategy risk
+latch, and both archive and session STOP markers are shown as halted even
+before the first paper report. Before returning an otherwise current
+snapshot the collector rechecks elapsed freshness, STOP and supervisor
+state; a changed snapshot is refused. This is still a sampled local view,
+not a synchronized multi-file transaction or a broker health probe.
 The program does not fetch new market data or launch an execution process
 when serving HTTP.
 

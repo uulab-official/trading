@@ -201,9 +201,15 @@ def collect(session, *, clock=archive.now_ms, max_age_ms=180_000, deep_audit=Fal
                 "consecutive_failures",
             )
         }
+        stopped = (
+            state["status"] == "halted"
+            or capture["status"] == "halted"
+            or os.path.lexists(session.stop_path)
+            or archive.stop_requested(session.archive_path)
+        )
         report = state["last_report"]
         if report is None:
-            result["status"] = "waiting_for_report"
+            result["status"] = "halted" if stopped else "waiting_for_report"
             return result
         rows, count, limit = report_rows(session, report, identity)
         result.update(
@@ -217,7 +223,7 @@ def collect(session, *, clock=archive.now_ms, max_age_ms=180_000, deep_audit=Fal
         )
         age = now - state["last_success_ms"]
         result["report_age_ms"] = age
-        if state["status"] == "halted" or os.path.lexists(session.stop_path):
+        if stopped:
             result["status"] = "halted"
         elif not capture["capture_current"]:
             result["status"] = "archive_not_current"
@@ -227,10 +233,12 @@ def collect(session, *, clock=archive.now_ms, max_age_ms=180_000, deep_audit=Fal
             result["status"] = "report_stale"
         elif report["archive_head_sha256"] != capture["head_sha256"]:
             result["status"] = "awaiting_paper_update"
+        elif count >= limit or any(row["events"] >= row["event_limit"] for row in rows):
+            # A risk latch is safe, but exhausted storage is not a healthy
+            # pilot sample even if every strategy is already risk-blocked.
+            result["status"] = "capacity_reached"
         elif any(row["buys_halted"] for row in rows):
             result["status"] = "risk_blocked"
-        elif count >= limit or any(row["events"] >= row["event_limit"] for row in rows):
-            result["status"] = "capacity_reached"
         else:
             result["status"] = "reported_current"
             result["ready"] = True
@@ -262,6 +270,25 @@ def collect(session, *, clock=archive.now_ms, max_age_ms=180_000, deep_audit=Fal
                 "deep_checkpoint_mismatch",
             )
             result["verification"] = "independently_replayed_at_request"
+        if result["status"] in ("reported_current", "risk_blocked", "capacity_reached"):
+            # A deep audit may take long enough for the original snapshot to
+            # become stale or for an operator to stop the session.
+            finished = clock()
+            result["as_of_ms"] = finished
+            result["report_age_ms"] = finished - state["last_success_ms"]
+            if os.path.lexists(session.stop_path) or archive.stop_requested(session.archive_path):
+                result.update(ready=False, status="halted")
+            elif not (
+                now <= finished
+                and 0 <= result["report_age_ms"] <= max_age_ms
+                and 0 <= finished - capture["last_success_ms"] <= max_age_ms
+            ):
+                result.update(ready=False, status="report_stale")
+            elif supervisor.read_state(session) != state:
+                result.update(
+                    ready=False, status="audit_or_state_refused", verification="not_verified"
+                )
+                result["strategies"] = []
         return result
     except (
         supervisor.SupervisorError,
