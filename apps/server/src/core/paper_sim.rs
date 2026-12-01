@@ -15,7 +15,7 @@ use super::{
     paper_store::{IncrementalPaperWriter, JournalCheckpoint, PaperStore, MAX_EVENTS, SEGMENT_EVENTS,
         partitioned::{PartitionedPaperStore, MAX_PARTITION_EVENTS}},
 };
-use crate::strategy::{ma_cross::MaCrossStrategy, rsi::RsiStrategy, Signal, Strategy, StrategyBinding};
+use crate::strategy::{donchian::DonchianStrategy, ma_cross::MaCrossStrategy, rsi::RsiStrategy, Signal, Strategy, StrategyBinding};
 
 const MAX_BARS: usize = 240;
 /// Forward sessions have a larger but still bounded fixed-start history.
@@ -81,6 +81,7 @@ pub struct StrategySpec {
 pub enum StrategyKind {
     MaCross { fast: usize, slow: usize },
     Rsi { period: usize, oversold: u8, overbought: u8 },
+    DonchianBreakout { entry_period: usize, exit_period: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +243,10 @@ fn prepare_bounded(input: &ReplayInput, max_bars: usize) -> Result<Prepared> {
             StrategyKind::Rsi { period, oversold, overbought } => {
                 ensure!(period > 0 && period < MAX_BARS && oversold < overbought && overbought <= 100, "Invalid RSI parameters");
                 ensure!(input.warmup_bars >= period, "Insufficient RSI warmup");
+            }
+            StrategyKind::DonchianBreakout { entry_period, exit_period } => {
+                ensure!(exit_period > 0 && exit_period <= entry_period && entry_period < MAX_BARS, "Invalid breakout periods");
+                ensure!(input.warmup_bars >= entry_period, "Insufficient breakout warmup");
             }
         }
     }
@@ -414,6 +419,8 @@ fn strategy(spec: &StrategySpec, input: &ReplayInput, prepared: &Prepared) -> Re
         StrategyKind::MaCross { fast, slow } => Box::new(MaCrossStrategy::new(spec.id.clone(), fast, slow)),
         StrategyKind::Rsi { period, oversold, overbought } => Box::new(RsiStrategy::new(
             spec.id.clone(), period, f64::from(oversold), f64::from(overbought))),
+        StrategyKind::DonchianBreakout { entry_period, exit_period } => Box::new(DonchianStrategy::new(
+            spec.id.clone(), entry_period, exit_period)),
     };
     StrategyBinding::new(&prepared.symbol, &input.timeframe, implementation)
 }
