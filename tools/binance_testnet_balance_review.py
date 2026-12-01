@@ -25,8 +25,7 @@ def bounds(opening, closing):
     opening = window.validate(opening)
     closing = window.validate(closing)
     require(
-        opening["account_ref"] == closing["account_ref"]
-        and opening["pairs"] == closing["pairs"],
+        opening["account_ref"] == closing["account_ref"] and opening["pairs"] == closing["pairs"],
         "account_or_scope_mismatch",
     )
     require(
@@ -144,8 +143,7 @@ def reconcile(opening, closing, history):
     scope = bounds(opening, closing)
     history = window.validate(history)
     require(
-        history["account_ref"] == opening["account_ref"]
-        and history["pairs"] == scope["pairs"],
+        history["account_ref"] == opening["account_ref"] and history["pairs"] == scope["pairs"],
         "account_or_scope_mismatch",
     )
     require(
