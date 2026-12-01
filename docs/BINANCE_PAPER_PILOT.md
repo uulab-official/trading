@@ -90,6 +90,10 @@ that a successful test authorizes production. The Docker lab exercises
 this entry point using synthetic data and the actual Rust executable;
 no real 14-day duration is simulated as an operational success.
 
+For a manually started macOS LaunchAgent after successful foreground
+initialization, see [BINANCE_PAPER_LAUNCHD.md](BINANCE_PAPER_LAUNCHD.md).
+No job is automatically installed or restarted.
+
 ## Bounded real public-data acceptance smoke
 
 The separate public-paper smoke workflow runs a locked release executable

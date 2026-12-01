@@ -65,6 +65,7 @@ def main():
         ("apps/server/tests", "test_binance_paper_ops.py"),
         ("apps/server/tests", "test_binance_paper_soak.py"),
         ("apps/server/tests", "test_binance_paper_pilot.py"),
+        ("apps/server/tests", "test_binance_paper_launchd.py"),
         ("apps/server/tests", "test_binance_paper_public_smoke.py"),
         ("apps/server/tests", "test_binance_paper_recovery.py"),
         ("apps/server/tests", "test_paper_partition_files.py"),

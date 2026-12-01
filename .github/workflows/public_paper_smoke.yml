@@ -7,7 +7,34 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - tools/binance_public_archive.py
+      - tools/binance_public_research_trial.py
       - tools/binance_paper_public_smoke.py
+      - tools/binance_paper_forward_supervisor.py
+      - tools/binance_paper_pilot.py
+      - tools/binance_paper_ops.py
+      - tools/binance_paper_recovery.py
+      - tools/binance_paper_soak.py
+      - tools/paper_partition_files.py
+      - apps/server/src/**
+      - apps/server/Cargo.toml
+      - apps/server/Cargo.lock
+      - .github/workflows/public_paper_smoke.yml
+  push:
+    branches: [main]
+    paths:
+      - tools/binance_public_archive.py
+      - tools/binance_public_research_trial.py
+      - tools/binance_paper_public_smoke.py
+      - tools/binance_paper_forward_supervisor.py
+      - tools/binance_paper_pilot.py
+      - tools/binance_paper_ops.py
+      - tools/binance_paper_recovery.py
+      - tools/binance_paper_soak.py
+      - tools/paper_partition_files.py
+      - apps/server/src/**
+      - apps/server/Cargo.toml
+      - apps/server/Cargo.lock
       - .github/workflows/public_paper_smoke.yml
 
 permissions:
