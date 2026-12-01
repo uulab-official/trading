@@ -63,6 +63,16 @@ def review(before, after, coverage):
     )
     for left, right in ((before, after), (before, coverage), (after, coverage)):
         broker.require(overlap_matches(left, right), "overlapping_trade_evidence_changed")
+    # Trade identities are immutable within an account and symbol, even
+    # when contradictory timestamps put their records in disjoint windows.
+    seen_trades = {}
+    for evidence in (before, after, coverage):
+        for row in evidence["trades"]:
+            identity = (row["symbol"], row["trade_id"])
+            broker.require(
+                seen_trades.setdefault(identity, row) == row,
+                "trade_identity_changed",
+            )
     interior = [row for row in coverage["trades"] if start < row["time_ms"] < end]
     boundary = [
         row
@@ -90,10 +100,12 @@ def review(before, after, coverage):
     symbols = {pair["symbol"] for pair in before["pairs"]}
     unscoped = sum(
         row["symbol"] not in symbols
-        for evidence in (before, after)
+        for evidence in (before, after, coverage)
         for row in evidence["open_orders"]
     )
-    flags_changed = before["account_flags"] != after["account_flags"]
+    flags_changed = any(
+        before["account_flags"] != evidence["account_flags"] for evidence in (after, coverage)
+    )
     matches = all(row["unexplained_delta"] == "0" for row in rows)
     return {
         "version": 1,

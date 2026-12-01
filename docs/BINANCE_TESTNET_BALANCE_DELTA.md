@@ -17,7 +17,9 @@ key reference and explicit pair scope:
 Use an interval with enough room for both capture intervals and clock
 margins. If any overlapping historical trade lists disagree, any trade
 falls in an uncertain boundary, account time regresses, or the scope is
-not covered, the tool fails closed. The exact interior is strictly
+not covered, the tool fails closed. The same (symbol, trade ID) must also
+refer to identical records across all three observations, even when their
+reported timestamps lie in disjoint historical windows. The exact interior is strictly
 between the earlier capture finish plus clock skew and the later capture
 start minus clock skew. It includes fee movements in their actual asset.
 
@@ -32,8 +34,11 @@ python tools/binance_testnet_balance_delta.py \
 Totals include free and locked amounts; arithmetic uses integer 18-place
 units. The report lists exact observed, scoped predicted and unexplained
 deltas by asset, including assets outside the selected pairs. Boundary
-trades, changed account flags, unscoped open orders or a nonzero residual
-return exit 2. A validated blocked report is still retained for review;
+trades, changed account flags across any of the three captures, unscoped
+open orders observed in any of the three captures, or a nonzero residual
+return exit 2. These additional scope checks intentionally block review
+even when the endpoint balance delta matches; they do not imply that
+later account changes caused the earlier balance delta. A validated blocked report is still retained for review;
 malformed inputs refuse publication. Output is private and exclusive,
 with only a digest and scoped result printed. Keep each input and output
 digest independently; do not put account evidence or keys in Git.

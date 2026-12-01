@@ -119,6 +119,44 @@ class TestBalanceDelta(unittest.TestCase):
             with self.assertRaises(broker.Refused):
                 delta.review(before, after, coverage)
 
+    def test_immutable_trade_identity_across_disjoint_windows(self):
+        before, after, coverage = fixtures()
+        before["trades"] = [trade(-15_000)]
+        with self.assertRaisesRegex(broker.Refused, "trade_identity_changed"):
+            delta.review(before, after, coverage)
+
+    def test_coverage_account_flag_change_blocks(self):
+        before, after, coverage = fixtures()
+        coverage["account_flags"]["canWithdraw"] = True
+        report = delta.review(before, after, coverage)
+        self.assertTrue(report["scoped_balance_delta_matches"])
+        self.assertTrue(report["account_flags_changed"])
+        self.assertFalse(report["scoped_review_pass"])
+
+    def test_unscoped_open_order_in_coverage_blocks(self):
+        before, after, coverage = fixtures()
+        coverage["open_orders"] = [
+            {
+                "symbol": "ETHUSDT",
+                "order_id": 42,
+                "side": "BUY",
+                "type": "LIMIT",
+                "status": "NEW",
+                "price": "1",
+                "original_qty": "1",
+                "filled_qty": "0",
+                "cumulative_quote_qty": "0",
+                "stop_price": "0",
+                "iceberg_qty": "0",
+                "created_ms": T + 50_000,
+                "updated_ms": T + 50_000,
+            }
+        ]
+        report = delta.review(before, after, coverage)
+        self.assertTrue(report["scoped_balance_delta_matches"])
+        self.assertEqual(report["unscoped_open_order_observations"], 1)
+        self.assertFalse(report["scoped_review_pass"])
+
     def test_cli_digest_mismatch_and_exclusive_publication(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
