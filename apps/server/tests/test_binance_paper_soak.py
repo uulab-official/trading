@@ -246,12 +246,39 @@ class SoakTests(unittest.TestCase):
         self.assertFalse(report["continuous_uptime_proven"])
         self.assertFalse(report["actual_exchange_authentication_verified"])
         self.assertFalse(report["safe_to_submit"])
-        self.assertFalse(coverage.report(self.now + soak.MAX_GAP_MS)["sampled_window_complete"])
+        window = report["first_qualifying_window"]
+        self.assertTrue(report["historical_sampled_window_complete"])
+        self.assertEqual(window["started_ms"], initial)
+        self.assertEqual(window["elapsed_ms"], soak.DURATION_MS)
+        self.assertEqual(window["qualifying_sample_number"], coverage.count)
+        stale = coverage.report(self.now + soak.MAX_GAP_MS)
+        self.assertFalse(stale["sampled_window_complete"])
+        self.assertTrue(stale["historical_sampled_window_complete"])
+        self.assertEqual(stale["first_qualifying_window"], window)
+        future = coverage.report(window["qualified_ms"] - 1)
+        self.assertFalse(future["historical_sampled_window_complete"])
+        self.assertIsNone(future["first_qualifying_window"])
         self.assertEqual(coverage.streak_start_ms, initial)
         self.now += 300_000
         failure = soak.failure_sample(self.now, self.now, True, "observer_refused")
         coverage.add(failure)
-        self.assertFalse(coverage.report(self.now)["sampled_window_complete"])
+        after = coverage.report(self.now)
+        self.assertFalse(after["sampled_window_complete"])
+        self.assertTrue(after["historical_sampled_window_complete"])
+        self.assertEqual(after["first_qualifying_window"], window)
+        self.assertFalse(after["safe_to_submit"])
+
+    def test_incomplete_sample_history_never_has_a_qualifying_window(self):
+        self.init()
+        first = self.sample()
+        self.assertFalse(first["historical_sampled_window_complete"])
+        self.assertIsNone(first["first_qualifying_window"])
+        self.now += soak.DURATION_MS
+        later = self.sample()
+        self.assertFalse(later["sampled_window_complete"])
+        self.assertFalse(later["historical_sampled_window_complete"])
+        self.assertIsNone(later["first_qualifying_window"])
+        self.assertEqual(later["sampling_gaps"], 1)
 
     def test_requested_deep_audit_cannot_be_replaced_with_head_only_evidence(self):
         self.init()

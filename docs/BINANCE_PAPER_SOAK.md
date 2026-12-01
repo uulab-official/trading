@@ -62,7 +62,15 @@ python tools/binance_paper_soak.py report --evidence /private/pilot-evidence.sql
 
 A qualifying report requires at least 14 elapsed days of consecutive
 healthy samples, no excessive gap, recent deep audit and current final
-sample. Keep the latest printed hash independently. A matching supplied
+sample. The separate `historical_sampled_window_complete` field records
+whether a qualifying interval was previously observed in the audited
+journal. `first_qualifying_window` reports its bounds and terminal sample
+number even after collection stops or a later failure resets current
+health. Future-dated journal tails cannot qualify historical evidence.
+This historical summary is derived during replay, not a new persisted
+approval; retain the independent expected head and independently review
+the clock and original observations. The current health and live-order
+flags do not change. Keep the latest printed hash independently. A matching supplied
 head detects rollback relative to that head; a local hash chain is not
 a signature, remote witness, or authenticated proof of exchange origin.
 The report permanently marks continuous uptime and real authentication
