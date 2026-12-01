@@ -73,3 +73,5 @@ no network. Rust tests cover migration, matching original heads/economics,
 multi-segment append, restart, stale complete-prefix recovery, mixed
 backends and crossing the old forward bar cap. Tests do not establish
 real operator uptime, broker connectivity or profitability.
+
+For reviewed whole-session migration (including supervisor state and the public archive), see [BINANCE_PAPER_MIGRATION.md](BINANCE_PAPER_MIGRATION.md).

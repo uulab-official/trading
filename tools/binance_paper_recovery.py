@@ -1,7 +1,7 @@
 """Verified, portable backup and isolated restore of a closed-bar paper session.
 
-All data is local. The only executable invoked is the explicit paper-forward
-audit-only CLI. Never submit orders, contact an exchange, or start a supervisor.
+All data is local. Executable access is limited to paper-forward audit-only and explicit
+paper-partition migration of already accepted simulated events. Never submit orders, contact an exchange, or start a supervisor.
 """
 
 import argparse
@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -720,6 +721,211 @@ def restore(bundle, expected_sha256, binary, destination, *, runner=None, clock=
         return review
 
 
+def report_digest(report):
+    return hashlib.sha256(archive.canonical(report).encode("ascii")).hexdigest()
+
+
+def invoke_partition_migration(source, destination, config, checkpoint, binary):
+    """Fixed local migration command; no generic subcommand or environment."""
+    with tempfile.TemporaryDirectory(prefix="paper-migrate-anchor-") as temporary:
+        root = Path(temporary)
+        anchor = root / "anchor.json"
+        write_json(anchor, {"config": config, "checkpoint": checkpoint})
+        output = root / "receipt.json"
+        command = [
+            str(binary),
+            "paper-partition",
+            "--mode",
+            "migrate",
+            "--input",
+            str(anchor),
+            "--database",
+            str(source),
+            "--directory",
+            str(destination),
+        ]
+        try:
+            with output.open("wb") as handle:
+                process = subprocess.run(
+                    command,
+                    cwd=root,
+                    env={},
+                    stdout=handle,
+                    stderr=subprocess.DEVNULL,
+                    timeout=180,
+                    check=False,
+                )
+        except subprocess.TimeoutExpired:
+            raise supervisor.SupervisorError("partition_migration_timeout") from None
+        require(process.returncode == 0, "partition_migration_refused")
+        return supervisor.load_json(output)
+
+
+def expected_partition_report(report):
+    """Only backend limits may change; original economics and heads cannot."""
+    return {
+        **report,
+        "max_event_count": supervisor.MAX_PARTITION_EVENTS,
+        "max_bar_count": archive.MAX_PARTITION_FORWARD_BARS,
+        "accounts": [
+            {
+                **item,
+                "remaining_event_capacity": (
+                    supervisor.MAX_PARTITION_EVENTS - item["checkpoint"]["head"]["sequence"]
+                ),
+            }
+            for item in report["accounts"]
+        ],
+    }
+
+
+def migration_destination(session, path):
+    destination = Path(path)
+    destination = destination.parent.resolve(strict=True) / destination.name
+    require(not os.path.lexists(destination), "migration_destination_exists")
+    require(
+        not destination.is_relative_to(session.directory)
+        and not session.directory.is_relative_to(destination)
+        and destination not in (
+            session.archive_path,
+            session.binary,
+            session.state_path,
+            session.stop_path,
+            session.lock_path,
+        ),
+        "migration_destination_overlaps_source",
+    )
+    return destination
+
+
+def migrate_partitioned(
+    session, destination, expected_report_sha256, *, runner=None, migrator=None, clock=archive.now_ms
+):
+    """Create an audited, separately stopped partitioned session candidate.
+
+    The source must already be stopped, independently pinned, and fully
+    replayable. Preserve the source account and supervisor state. A public
+    archive snapshot may include more bars than the last paper report, but
+    only the exact reported historical prefix is migrated.
+    """
+    require(not supervisor.is_partitioned(session), "migration_requires_v1_source")
+    require(
+        isinstance(expected_report_sha256, str)
+        and supervisor.DIGEST.fullmatch(expected_report_sha256),
+        "invalid_expected_report_digest",
+    )
+    destination = migration_destination(session, destination)
+    runner = runner or supervisor.invoke_paper_binary
+    migrator = migrator or invoke_partition_migration
+    with supervisor.owner(session):
+        state = supervisor.read_state(session)
+        require(
+            state["status"] in ("stopped", "halted") and os.path.lexists(session.stop_path),
+            "migration_source_must_be_stopped",
+        )
+        supervisor.regular(session.stop_path)
+        report = state["last_report"]
+        require(report is not None, "no_successful_paper_report")
+        require(report_digest(report) == expected_report_sha256, "external_report_digest_mismatch")
+        envelope, _ = historical_envelope(session, report)
+        audit_report(session, report, runner=runner)
+        sources = strategy_files(session.template)
+        require(
+            all(
+                not os.path.lexists(session.directory / Path(root).name)
+                for root in partition_roots(session.template)
+            ),
+            "mixed_source_storage",
+        )
+        for name in sources:
+            supervisor.regular(session.directory / Path(name).name)
+
+        # Create only after the source and independent digest have been checked.
+        destination.mkdir(mode=0o700)
+        (destination / "accounts").mkdir(mode=0o700)
+        archive.reserve_file(destination / "accounts.forward.STOP")
+        write_json(destination / "template.json", session.template)
+        write_json(destination / "source-report.json", report)
+        snapshot = archive.backup(session.archive_path, destination / "archive.sqlite")
+        archive.reserve_file(destination / "archive.sqlite.STOP")
+        target = session_at(
+            destination,
+            session.binary,
+            session.start_ms,
+            session.max_failures,
+            partitioned=True,
+        )
+        with supervisor.owner(target):
+            expected = expected_partition_report(report)
+            for name, (root, checkpoint) in zip(
+                sources, partition_checkpoints(session.template, report)
+            ):
+                receipt = migrator(
+                    session.directory / Path(name).name,
+                    destination / root,
+                    session.template["account"],
+                    checkpoint,
+                    session.binary,
+                )
+                sequence = checkpoint["head"]["sequence"]
+                sealed, tail = divmod(sequence, partition_files.SEGMENT_EVENTS)
+                require(
+                    receipt.get("mode") == "local_partitioned_paper_journal"
+                    and receipt.get("live_orders_enabled") is False
+                    and receipt.get("checkpoint") == checkpoint
+                    and receipt.get("sealed_segments") == sealed
+                    and receipt.get("active_tail_events") == tail
+                    and receipt.get("max_events") == supervisor.MAX_PARTITION_EVENTS,
+                    "partition_migration_receipt_mismatch",
+                )
+                partition_files.check_head(destination / root, checkpoint)
+
+            # Independent read-only Rust replay from the original closed bars.
+            # Verify the candidate's archive as well as its economic journal.
+            migrated = runner(target, envelope, False, audit_only=True)
+            supervisor.verify_report(envelope, migrated, report, partitioned=True)
+            require(migrated == expected, "migration_changed_economic_report")
+            audit_report(
+                target, migrated, archive_head=snapshot["head_sha256"], runner=runner
+            )
+            # Before publishing a review receipt, ensure the original remains
+            # stopped at exactly the retained report. Never modify source data.
+            require(
+                os.path.lexists(session.stop_path) and supervisor.read_state(session) == state,
+                "migration_source_state_changed",
+            )
+            audit_report(session, report, runner=runner)
+            write_json(destination / "report.json", migrated)
+            supervisor.publish(
+                target,
+                supervisor.new_state(target),
+                "halted",
+                "migration_review_required",
+                clock,
+                consecutive_failures=state["consecutive_failures"],
+                last_success_ms=state["last_success_ms"],
+                last_report=migrated,
+            )
+            result = {
+                "version": 1,
+                "mode": "paper_partition_migration_candidate",
+                "live_orders_enabled": False,
+                "safe_to_submit": False,
+                "operator_review_required": True,
+                "source_report_sha256": expected_report_sha256,
+                "report_sha256": report_digest(migrated),
+                "session_sha256": migrated["session_sha256"],
+                "archive_head_sha256": snapshot["head_sha256"],
+                "report_archive_head_sha256": migrated["archive_head_sha256"],
+                "accounts": migrated["accounts"],
+            }
+            fsync_tree_directories(destination)
+            write_json(destination / "REVIEW.json", result)
+            fsync_directory(destination)
+            fsync_directory(destination.parent)
+            return result
+
+
 def review_resume(session, expected_report_sha256, *, runner=None, clock=archive.now_ms):
     """Clear only the local supervisor halt after explicit independently pinned review.
 
@@ -741,8 +947,20 @@ def review_resume(session, expected_report_sha256, *, runner=None, clock=archive
         )
         report = state["last_report"]
         require(report is not None, "no_successful_paper_report")
-        actual = hashlib.sha256(archive.canonical(report).encode("ascii")).hexdigest()
+        actual = report_digest(report)
         require(actual == expected_report_sha256, "external_report_digest_mismatch")
+        if state["reason"] == "migration_review_required":
+            review = supervisor.load_json(
+                supervisor.regular(session.directory.parent / "REVIEW.json")
+            )
+            require(
+                review.get("mode") == "paper_partition_migration_candidate"
+                and review.get("operator_review_required") is True
+                and review.get("report_sha256") == actual
+                and review.get("session_sha256") == report["session_sha256"]
+                and review.get("accounts") == report["accounts"],
+                "migration_review_receipt_mismatch",
+            )
         audit_report(session, report, runner=runner)
         return supervisor.publish(
             session, state, "stopped", "operator_reviewed", clock, consecutive_failures=0
@@ -781,6 +999,10 @@ def main(argv=None):
     add_session_arguments(daily)
     daily.add_argument("--backup-dir", type=Path, required=True)
     daily.add_argument("--checkpoint-dir", type=Path, required=True)
+    migrate = sub.add_parser("migrate-partitioned")
+    add_session_arguments(migrate)
+    migrate.add_argument("--destination", type=Path, required=True)
+    migrate.add_argument("--expected-report-sha256", required=True)
     resume = sub.add_parser("review-resume")
     add_session_arguments(resume)
     resume.add_argument("--expected-report-sha256", required=True)
@@ -799,6 +1021,10 @@ def main(argv=None):
             session = cli_session(args)
             with supervisor.owner(session):
                 result = daily_backup_locked(session, args.backup_dir, args.checkpoint_dir)
+        elif args.command == "migrate-partitioned":
+            result = migrate_partitioned(
+                cli_session(args), args.destination, args.expected_report_sha256
+            )
         elif args.command == "review-resume":
             state = review_resume(cli_session(args), args.expected_report_sha256)
             result = {
