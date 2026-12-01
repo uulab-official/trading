@@ -34,13 +34,22 @@ class SuiteTests(unittest.TestCase):
         self.policy_sha = hashlib.sha256(self.policy.read_bytes()).hexdigest()
         self.seen = []
 
-    def run_window(self, binary, directory, *, start):
+    def run_window(self, binary, directory, *, start, extended=False):
         self.assertEqual(binary, self.binary)
         self.assertTrue((self.output / "suite-plan.json").is_file())
         self.assertFalse((self.output / "suite-summary.json").exists())
         self.seen.append(start)
         value = json.loads(FIXTURE.read_text())
-        value["holdout_date"] = (start + timedelta(days=study.DEVELOPMENT_DAYS)).isoformat()
+        days = study.EXTENDED_DEVELOPMENT_DAYS if extended else study.DEVELOPMENT_DAYS
+        value["holdout_date"] = (start + timedelta(days=days)).isoformat()
+        if extended:
+            value.update(
+                development_days=21,
+                development_bars=504,
+                holdout_days=7,
+                holdout_bars=168,
+                total_bars=672,
+            )
         value["plan_file_sha256"] = f"{len(self.seen):064x}"
         value["template_sha256"] = hashlib.sha256(
             archive.canonical(study.TEMPLATE).encode("ascii")
@@ -49,13 +58,14 @@ class SuiteTests(unittest.TestCase):
         study.publish(directory / "summary.json", value)
         return value
 
-    def run_suite(self, runner=None):
+    def run_suite(self, runner=None, *, extended=False):
         return suite.suite(
             self.binary,
             self.output,
             self.policy,
             self.policy_sha,
             study_runner=runner or self.run_window,
+            extended=extended,
         )
 
     def test_all_fixed_windows_run_even_when_first_study_is_negative(self):
@@ -68,6 +78,19 @@ class SuiteTests(unittest.TestCase):
         self.assertFalse(result["operational_approval"])
         self.assertFalse(result["statistical_independence_proven"])
         self.assertEqual(result, json.loads((self.output / "suite-summary.json").read_text()))
+
+    def test_extended_profile_scores_all_three_seven_day_holdouts(self):
+        result = self.run_suite(extended=True)
+        self.assertEqual(self.seen, list(study.EXTENDED_STARTS))
+        self.assertEqual(result["total_bars"], 2016)
+        self.assertEqual(result["mode"], "fixed_extended_holdout_public_paper_research")
+        self.assertTrue(all(item["holdout_days"] == 7 for item in result["windows"]))
+        self.assertEqual(result["review"]["studies"], 3)
+        self.assertEqual(result["review"]["decision"], "blocked")
+        plan = json.loads((self.output / "suite-plan.json").read_text())
+        self.assertEqual(plan["holdout_bars"], 168)
+        self.assertEqual(plan["walk_forward_test_bars"], 24)
+        self.assertFalse(result["operational_approval"])
 
     def test_wrong_date_or_template_never_produces_complete_summary(self):
         def bad(binary, directory, *, start):

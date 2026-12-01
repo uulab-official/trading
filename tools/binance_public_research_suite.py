@@ -36,7 +36,7 @@ def executable_digest(binary):
     return digest.hexdigest()
 
 
-def suite(binary, output, policy_path, policy_sha256, *, study_runner=None):
+def suite(binary, output, policy_path, policy_sha256, *, study_runner=None, extended=False):
     """Pin all dates and assumptions before fetching, and score every window.
 
     Do not search over the dates or tune against the final holdout. The first
@@ -53,20 +53,30 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None):
         policy["symbol"] == study.SYMBOL and policy["interval"] == study.INTERVAL,
         "study_policy_market_mismatch",
     )
+    require(type(extended) is bool, "invalid_study_profile")
+    starts = study.EXTENDED_STARTS if extended else study.STUDY_STARTS
+    development_days = study.EXTENDED_DEVELOPMENT_DAYS if extended else study.DEVELOPMENT_DAYS
+    holdout_days = study.EXTENDED_HOLDOUT_DAYS if extended else 1
+    holdout_bars = holdout_days * 24
     runner = study_runner or study.trial
     template_sha = history.sha256(archive.canonical(study.TEMPLATE).encode("ascii"))
     binary_sha = executable_digest(binary)
     windows = [
         {
             "development_start": start.isoformat(),
-            "development_days": study.DEVELOPMENT_DAYS,
-            "holdout_date": (start + timedelta(days=study.DEVELOPMENT_DAYS)).isoformat(),
+            "development_days": development_days,
+            "holdout_date": (start + timedelta(days=development_days)).isoformat(),
+            **({"holdout_days": holdout_days} if extended else {}),
         }
-        for start in study.STUDY_STARTS
+        for start in starts
     ]
     plan = {
         "version": 1,
-        "mode": "fixed_three_window_paper_research_plan",
+        "mode": (
+            "fixed_extended_holdout_research_plan"
+            if extended
+            else "fixed_three_window_paper_research_plan"
+        ),
         "live_orders_enabled": False,
         "safe_to_submit": False,
         "symbol": study.SYMBOL,
@@ -77,7 +87,8 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None):
         "policy": policy,
         "windows": windows,
         "train_bars": study.TRAIN_BARS,
-        "holdout_bars": study.TEST_BARS,
+        "holdout_bars": holdout_bars,
+        "walk_forward_test_bars": study.TEST_BARS,
         "selection_min_train_fills": 1,
         "selection_max_train_drawdown_bps": 1000,
     }
@@ -86,17 +97,19 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None):
     print(f"Fixed suite plan SHA-256: {plan_sha}", flush=True)
     summaries = []
     receipts = []
-    for index, start in enumerate(study.STUDY_STARTS):
+    for index, start in enumerate(starts):
         require(executable_digest(binary) == binary_sha, "research_binary_changed")
         directory = output / f"window-{index + 1}"
-        result = runner(binary, directory, start=start)
+        result = runner(binary, directory, start=start, **({"extended": True} if extended else {}))
         summary_path = directory / "summary.json"
         summary_sha = history.sha256(history.read_regular(summary_path, gate.MAX_FILE))
         retained = gate.read_pinned(summary_path, summary_sha)
         require(
             retained == result
             and retained["holdout_date"] == windows[index]["holdout_date"]
-            and retained["development_days"] == study.DEVELOPMENT_DAYS
+            and retained["development_days"] == development_days
+            and retained.get("holdout_days", 1) == holdout_days
+            and retained["holdout_bars"] == holdout_bars
             and retained["template_sha256"] == template_sha,
             "research_window_or_assumptions_changed",
         )
@@ -117,7 +130,11 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None):
     reviewed = gate.review(policy, summaries)
     result = {
         "version": 1,
-        "mode": "fixed_three_window_public_paper_research",
+        "mode": (
+            "fixed_extended_holdout_public_paper_research"
+            if extended
+            else "fixed_three_window_public_paper_research"
+        ),
         "live_orders_enabled": False,
         "safe_to_submit": False,
         "operational_approval": False,
@@ -145,9 +162,16 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--expected-policy-sha256", required=True)
+    parser.add_argument("--extended-holdout", action="store_true")
     args = parser.parse_args(argv)
     try:
-        result = suite(args.binary, args.output, args.policy, args.expected_policy_sha256)
+        result = suite(
+            args.binary,
+            args.output,
+            args.policy,
+            args.expected_policy_sha256,
+            extended=args.extended_holdout,
+        )
         print(archive.canonical(result))
         # A negative scientific finding is still a successfully completed study.
         return 0
