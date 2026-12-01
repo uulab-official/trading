@@ -221,7 +221,12 @@ def preflight(
         session, evidence, backup_dir, checkpoint_dir
     )
     state, prior, capacity, capture = inspect_start(
-        session, evidence, anchors, initialize=initialize, begin_evidence=begin_evidence, clock=clock
+        session,
+        evidence,
+        anchors,
+        initialize=initialize,
+        begin_evidence=begin_evidence,
+        clock=clock,
     )
     start_mode = "initialize" if initialize else "resume"
     if begin_evidence:
@@ -271,7 +276,12 @@ def run_locked(
 ):
     """Both existing owner locks must be held for this entire foreground run."""
     state, prior, _capacity, _capture = inspect_start(
-        session, evidence, anchors, initialize=initialize, begin_evidence=begin_evidence, clock=clock
+        session,
+        evidence,
+        anchors,
+        initialize=initialize,
+        begin_evidence=begin_evidence,
+        clock=clock,
     )
     last_backup_day = None
     while True:
