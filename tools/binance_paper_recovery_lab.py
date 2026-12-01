@@ -182,9 +182,12 @@ def run(binary, *, partitioned=False):
         assert second_pilot["evidence"]["sampling_gaps"] == 1
         anchor_dir = pilot.anchor_directory(pilot_session, checkpoints)
         assert pilot.anchor_path(anchor_dir, 2).is_file()
-        assert pilot.latest_anchor(
-            pilot_session, evidence, anchor_dir, clock=feed.clock
-        )["head_sha256"] == second_pilot["evidence"]["head_sha256"]
+        assert (
+            pilot.latest_anchor(pilot_session, evidence, anchor_dir, clock=feed.clock)[
+                "head_sha256"
+            ]
+            == second_pilot["evidence"]["head_sha256"]
+        )
         return {
             "mode": "synthetic_paper_recovery_lab",
             "live_orders_enabled": False,

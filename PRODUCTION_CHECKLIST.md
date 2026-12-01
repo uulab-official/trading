@@ -27,7 +27,7 @@ may automatically enable live order placement.
 - [x] Black/isort failures now block CI across packages, apps and tools; pinned direct tools and 148-file local check recorded in [quality verification](docs/QUALITY_UTC_VERIFICATION_2026_11_21.md)
 - [x] Deprecated UTC clock calls removed while preserving legacy timestamp formats; timezone-independent historical request epochs regression-tested
 - [x] Rust binary reuses the public library, package compiler warnings are errors, and parser-only compatibility checks cover every CLI mode; operational Rust broker paths remain unvalidated
-- [ ] Obtain real market sample and manually verify candles against exchange history
+- [x] Actual Binance historical sample checked against official public REST ([46403304067](https://github.com/uulab-official/trading/actions/runs/46403304067)); independent vendor/manual review remains separate.
 - [ ] Evaluate long history and market regime diversity; remove survivorship/lookahead biases
 
 ## Gate B — continuously supervised PAPER operation (NOT complete)
@@ -194,9 +194,19 @@ does not establish 14 actual days of operation.
 - [ ] Independently retain the actual market archive and evidence checkpoint.
 - [ ] Complete and independently review the 14-day sampled operational window.
 - [ ] Review real-market results on untouched data, including all modeled costs.
-- [ ] Implement and validate journal segmentation/retention beyond current bounds.
+- [x] Active partitioned journal and integrated forward/backup/recovery code verified ([46557654851](https://github.com/uulab-official/trading/actions/runs/46557654851)); finite 65,536-bar / 1,048,576-event bounds remain. Compacted/unbounded state and retention policy remain unverified.
 - [ ] Validate actual testnet account permissions and independently reconcile complete broker evidence.
 
 No gate in this section enables live order placement.
 
-Long-minute capacity extension and closed-order history optimization are development changes, pending exact-head CI and real operator validation.
+Long-minute capacity extension, closed-order history optimization and integrated partitioned runtime passed CI. Actual operator validation is still outstanding.
+
+## December 1 operational readiness update
+
+- [x] Integrated partitioned runtime + historical research review CI: [46565418376](https://github.com/uulab-official/trading/actions/runs/46565418376).
+- [x] Actual public historical three-window study executed: [46566460255](https://github.com/uulab-official/trading/actions/runs/46566460255), 1,008 BTCUSDT hourly bars. Mean independent fold returns -1, +1 and +2 basis points, positive folds 1/7, 2/7, 3/7; all three final holdouts had zero fills. Research decision BLOCKED, not proof of profitability. Full ordinary CI of the research change must also pass.
+- [ ] Complete exact-head CI for [foreground pilot operator](docs/BINANCE_PAPER_PILOT.md) before use.
+- [ ] Run the explicitly configured paper-only pilot on the operator host with independently retained backups and anchors; complete the actual elapsed 14-day sampled window. No continuous uptime claim is made by synthetic tests.
+- [ ] Validate actual broker/testnet permissions, authentication, complete scoped and unscoped reconciliation, and actual operational risk controls. No broker credentials or orders were used in these development checks.
+
+The remaining gates cannot be established by more synthetic data or code completion alone. No automatic promotion, approval or live trading is authorized by the study or pilot.

@@ -38,8 +38,7 @@ def validate_paths(session, evidence, backup_dir, checkpoint_dir):
     backup_dir, checkpoint_dir = recovery.backup_directories(session, backup_dir, checkpoint_dir)
     evidence = soak.evidence_path(session, evidence)
     require(
-        not evidence.is_relative_to(backup_dir)
-        and not evidence.is_relative_to(checkpoint_dir),
+        not evidence.is_relative_to(backup_dir) and not evidence.is_relative_to(checkpoint_dir),
         "evidence_must_be_separate_from_backups",
     )
     return evidence, backup_dir, anchor_directory(session, checkpoint_dir), checkpoint_dir
@@ -209,9 +208,7 @@ def run_locked(
             )
             require(
                 checked["samples"] == prior["samples"]
-                and supervisor.load_json(
-                    supervisor.regular(anchor_path(anchors, prior["samples"]))
-                )
+                and supervisor.load_json(supervisor.regular(anchor_path(anchors, prior["samples"])))
                 == anchor_record(session, checked),
                 "pilot_anchor_mismatch",
             )
@@ -255,9 +252,7 @@ def run_locked(
         ):
             # Keep both journals, the last successful report and all risk
             # latches. No automatic retry after ambiguous evidence publication.
-            supervisor.publish(
-                session, state, "halted", "pilot_evidence_or_backup_refused", clock
-            )
+            supervisor.publish(session, state, "halted", "pilot_evidence_or_backup_refused", clock)
             raise
         result = outcome(session, capture_status, state, prior)
         if emit is not None:
