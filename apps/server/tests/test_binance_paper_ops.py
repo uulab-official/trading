@@ -125,6 +125,7 @@ class OperatorDashboardTests(unittest.TestCase):
         self.assertEqual(data["status"], "reported_current")
         self.assertEqual(data["verification"], "persisted_head_match_only")
         self.assertFalse(data["live_orders_enabled"])
+        self.assertFalse(data["safe_to_submit"])
         self.assertEqual(data["strategies"][0]["equity"], "101.23")
         self.assertEqual(data["strategies"][0]["realized_pnl"], "-0.10")
         self.assertEqual(data["strategies"][0]["return_pct"], "1.23%")
@@ -184,6 +185,40 @@ class OperatorDashboardTests(unittest.TestCase):
         self.assertEqual(data["status"], "report_stale")
         self.assertFalse(data["ready"])
         self.assertEqual(data["report_age_ms"], 180_001)
+
+    def test_newly_closed_bar_invalidates_preboundary_report(self):
+        self.now = 240_000 + archive.CLOSE_GRACE_MS - 1
+        self.capture["last_success_ms"] = self.now
+        self.state["last_success_ms"] = self.now
+        with (
+            patch.object(ops.archive, "status", return_value=self.capture),
+            patch.object(ops.supervisor, "read_state", return_value=self.state),
+        ):
+            clock = iter((self.now, self.now + 1))
+            data = ops.collect(self.session, clock=lambda: next(clock))
+        self.assertEqual(data["status"], "archive_not_current")
+        self.assertFalse(data["ready"])
+
+    def test_archive_changes_after_ledger_check_refuse_current_snapshot(self):
+        for changes, status in (
+            ({"status": "halted"}, "halted"),
+            ({"capture_current": False}, "archive_not_current"),
+            ({"head_sha256": "e" * 64}, "audit_or_state_refused"),
+            ({"count": 3, "last_open_ms": 180_000}, "audit_or_state_refused"),
+        ):
+            with (
+                self.subTest(changes=changes),
+                patch.object(
+                    ops.archive, "status", side_effect=[self.capture, {**self.capture, **changes}]
+                ) as read,
+                patch.object(ops.supervisor, "read_state", return_value=self.state),
+            ):
+                data = ops.collect(self.session, clock=lambda: self.now)
+                self.assertEqual(read.call_count, 2)
+                self.assertEqual(data["status"], status)
+                self.assertFalse(data["ready"])
+                if status == "audit_or_state_refused":
+                    self.assertEqual(data["strategies"], [])
 
     def test_state_change_during_observation_refuses_healthy_snapshot(self):
         changed = {**self.state, "status": "halted"}

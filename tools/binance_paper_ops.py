@@ -163,6 +163,7 @@ def collect(session, *, clock=archive.now_ms, max_age_ms=180_000, deep_audit=Fal
     result = {
         "mode": "paper_operator_dashboard",
         "live_orders_enabled": False,
+        "safe_to_submit": False,
         "as_of_ms": now,
         "ready": False,
         "status": "unavailable",
@@ -271,12 +272,19 @@ def collect(session, *, clock=archive.now_ms, max_age_ms=180_000, deep_audit=Fal
             )
             result["verification"] = "independently_replayed_at_request"
         if result["status"] in ("reported_current", "risk_blocked", "capacity_reached"):
-            # A deep audit may take long enough for the original snapshot to
-            # become stale or for an operator to stop the session.
+            # A read-only observation may cross a candle boundary or race
+            # another writer. Recheck the archive before claiming readiness.
+            latest = archive.status(session.archive_path, clock=clock, max_age_ms=max_age_ms)
             finished = clock()
+            step = archive.INTERVALS[identity["interval"]]
+            target = (finished - archive.CLOSE_GRACE_MS) // step * step - step
             result["as_of_ms"] = finished
             result["report_age_ms"] = finished - state["last_success_ms"]
-            if os.path.lexists(session.stop_path) or archive.stop_requested(session.archive_path):
+            if (
+                latest["status"] == "halted"
+                or os.path.lexists(session.stop_path)
+                or archive.stop_requested(session.archive_path)
+            ):
                 result.update(ready=False, status="halted")
             elif not (
                 now <= finished
@@ -284,6 +292,20 @@ def collect(session, *, clock=archive.now_ms, max_age_ms=180_000, deep_audit=Fal
                 and 0 <= finished - capture["last_success_ms"] <= max_age_ms
             ):
                 result.update(ready=False, status="report_stale")
+            elif any(
+                latest[key] != capture[key]
+                for key in ("identity", "count", "head_sha256", "last_open_ms")
+            ):
+                result.update(
+                    ready=False, status="audit_or_state_refused", verification="not_verified"
+                )
+                result["strategies"] = []
+            elif (
+                not latest["capture_current"]
+                or latest["last_open_ms"] != target
+                or not 0 <= finished - latest["last_success_ms"] <= max_age_ms
+            ):
+                result.update(ready=False, status="archive_not_current")
             elif supervisor.read_state(session) != state:
                 result.update(
                     ready=False, status="audit_or_state_refused", verification="not_verified"
