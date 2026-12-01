@@ -786,7 +786,8 @@ def migration_destination(session, path):
     require(
         not destination.is_relative_to(session.directory)
         and not session.directory.is_relative_to(destination)
-        and destination not in (
+        and destination
+        not in (
             session.archive_path,
             session.binary,
             session.state_path,
@@ -799,7 +800,13 @@ def migration_destination(session, path):
 
 
 def migrate_partitioned(
-    session, destination, expected_report_sha256, *, runner=None, migrator=None, clock=archive.now_ms
+    session,
+    destination,
+    expected_report_sha256,
+    *,
+    runner=None,
+    migrator=None,
+    clock=archive.now_ms,
 ):
     """Create an audited, separately stopped partitioned session candidate.
 
@@ -885,9 +892,7 @@ def migrate_partitioned(
             migrated = runner(target, envelope, False, audit_only=True)
             supervisor.verify_report(envelope, migrated, report, partitioned=True)
             require(migrated == expected, "migration_changed_economic_report")
-            audit_report(
-                target, migrated, archive_head=snapshot["head_sha256"], runner=runner
-            )
+            audit_report(target, migrated, archive_head=snapshot["head_sha256"], runner=runner)
             # Before publishing a review receipt, ensure the original remains
             # stopped at exactly the retained report. Never modify source data.
             require(
