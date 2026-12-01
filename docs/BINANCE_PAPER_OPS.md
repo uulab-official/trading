@@ -25,8 +25,12 @@ same JSON; /healthz returns 503 when the local paper pipeline is not current
 and unblocked. Exhausted capacity takes precedence over a strategy risk
 latch, and both archive and session STOP markers are shown as halted even
 before the first paper report. Before returning an otherwise current
-snapshot the collector rechecks elapsed freshness, STOP and supervisor
-state; a changed snapshot is refused. This is still a sampled local view,
+snapshot the collector audits the archive again and rechecks the local
+closed-bar boundary, elapsed freshness, STOP and supervisor state. If
+another bar closes during the observation or the archive head/count changes,
+the response cannot be marked ready. The second archive audit adds read cost
+for otherwise current observations. JSON always includes safe_to_submit=false.
+This is still a sampled local view,
 not a synchronized multi-file transaction or a broker health probe.
 The program does not fetch new market data or launch an execution process
 when serving HTTP.
