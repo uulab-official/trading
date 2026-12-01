@@ -74,3 +74,17 @@ changes the research candidate, chooses real-money capital, or claims
 that a successful test authorizes production. The Docker lab exercises
 this entry point using synthetic data and the actual Rust executable;
 no real 14-day duration is simulated as an operational success.
+
+## Bounded real public-data acceptance smoke
+
+The separate public-paper smoke workflow runs a locked release executable
+on an isolated temporary partitioned account directory using the existing
+illustrative research template and approximately 48 current closed hourly
+BTCUSDT bars. It checks the provider clock, performs one actual public
+collection and paper cycle, independently audits the first health sample
+and its retained anchor, verifies the backup and restores it to a stopped
+candidate. It uploads only the derived receipt and deletes the temporary
+simulation files. It does not create an operator's long-running session,
+access a broker key, or establish actual uptime or profitability. A failed
+or unhealthy sample returns nonzero; no synthetic substitution or hidden
+retry. Ordinary CI remains network-isolated.

@@ -337,7 +337,12 @@ def main(argv=None):
             poll_seconds=args.poll_seconds,
             emit=lambda data: print(archive.canonical(data), flush=True),
         )
-        return 0 if result["paper_status"] == "paper_current" and result["evidence"] else 2
+        healthy = (
+            result["paper_status"] == "paper_current"
+            and result["evidence"] is not None
+            and result["evidence"]["last_status"] in soak.GOOD
+        )
+        return 0 if healthy else 2
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):

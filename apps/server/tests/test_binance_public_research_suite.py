@@ -1,0 +1,114 @@
+"""Fixed dates, pinned assumptions and suite refusal tests. No public requests."""
+
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+
+from tools import binance_public_archive as archive
+from tools import binance_public_research_suite as suite
+from tools import binance_public_research_trial as study
+
+POLICY = ROOT / "apps/server/config/paper_research_review_example.json"
+FIXTURE = ROOT / "apps/server/tests/fixtures/public_study_20261130.json"
+
+
+class SuiteTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.binary = self.root / "fixture"
+        self.binary.write_bytes(b"fixture-binary")
+        self.binary.chmod(0o700)
+        self.output = self.root / "suite"
+        self.policy = self.root / "policy.json"
+        self.policy.write_bytes(POLICY.read_bytes())
+        self.policy_sha = hashlib.sha256(self.policy.read_bytes()).hexdigest()
+        self.seen = []
+
+    def run_window(self, binary, directory, *, start):
+        self.assertEqual(binary, self.binary)
+        self.assertTrue((self.output / "suite-plan.json").is_file())
+        self.assertFalse((self.output / "suite-summary.json").exists())
+        self.seen.append(start)
+        value = json.loads(FIXTURE.read_text())
+        value["holdout_date"] = (start + timedelta(days=study.DEVELOPMENT_DAYS)).isoformat()
+        value["plan_file_sha256"] = f"{len(self.seen):064x}"
+        value["template_sha256"] = hashlib.sha256(
+            archive.canonical(study.TEMPLATE).encode("ascii")
+        ).hexdigest()
+        directory.mkdir()
+        study.publish(directory / "summary.json", value)
+        return value
+
+    def run_suite(self, runner=None):
+        return suite.suite(
+            self.binary,
+            self.output,
+            self.policy,
+            self.policy_sha,
+            study_runner=runner or self.run_window,
+        )
+
+    def test_all_fixed_windows_run_even_when_first_study_is_negative(self):
+        result = self.run_suite()
+        self.assertEqual(self.seen, list(study.STUDY_STARTS))
+        self.assertEqual(result["total_bars"], 1008)
+        self.assertEqual(result["review"]["studies"], 3)
+        self.assertEqual(result["review"]["decision"], "blocked")
+        self.assertFalse(result["safe_to_submit"])
+        self.assertFalse(result["operational_approval"])
+        self.assertFalse(result["statistical_independence_proven"])
+        self.assertEqual(result, json.loads((self.output / "suite-summary.json").read_text()))
+
+    def test_wrong_date_or_template_never_produces_complete_summary(self):
+        def bad(binary, directory, *, start):
+            value = self.run_window(binary, directory, start=start)
+            value["holdout_date"] = "2025-03-01"
+            return value
+
+        with self.assertRaises(archive.ArchiveError):
+            self.run_suite(bad)
+        self.assertEqual(len(self.seen), 1)
+        self.assertFalse((self.output / "suite-summary.json").exists())
+
+    def test_changed_binary_after_first_study_stops_without_publishing(self):
+        def changed(binary, directory, *, start):
+            value = self.run_window(binary, directory, start=start)
+            binary.write_bytes(b"different-binary")
+            return value
+
+        with self.assertRaises(archive.ArchiveError):
+            self.run_suite(changed)
+        self.assertEqual(len(self.seen), 1)
+        self.assertFalse((self.output / "suite-summary.json").exists())
+
+    def test_binary_size_refusal_happens_before_any_data_request(self):
+        with patch.object(suite, "MAX_BINARY_BYTES", 1):
+            with self.assertRaises(archive.ArchiveError) as caught:
+                self.run_suite()
+        self.assertEqual(caught.exception.reason, "research_binary_size")
+        self.assertEqual(self.seen, [])
+        self.assertFalse(self.output.exists())
+
+    def test_wrong_policy_digest_and_existing_output_refuse_before_research(self):
+        self.policy_sha = "0" * 64
+        with self.assertRaises(archive.ArchiveError):
+            self.run_suite()
+        self.assertFalse(self.output.exists())
+        self.output.mkdir()
+        with self.assertRaises(archive.ArchiveError):
+            self.run_suite()
+        self.assertEqual(self.seen, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

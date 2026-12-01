@@ -1,0 +1,41 @@
+name: Actual public paper pilot smoke
+
+# One isolated, explicitly bounded public-data sample. No broker secrets,
+# deployed services, scheduled runtime or real orders.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/binance_paper_public_smoke.py
+      - .github/workflows/public_paper_smoke.yml
+
+permissions:
+  contents: read
+
+jobs:
+  current-public-paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v5.1.0
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6.3.0
+      with:
+        python-version: '3.11'
+    - name: Build the locked release executable
+      run: |
+        rustup toolchain install 1.99.0 --profile minimal
+        cargo +1.99.0 build --release --locked --manifest-path apps/server/Cargo.toml
+    - name: Observe actual closed public bars and verify one paper recovery cycle
+      run: |
+        python tools/binance_paper_public_smoke.py --allow-public-collection --binary apps/server/target/release/trading-server --output public-paper-smoke.json
+    - name: Retain derived receipt only
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: public-paper-smoke-${{ github.run_attempt }}
+        path: public-paper-smoke.json
+        if-no-files-found: warn
+        retention-days: 14
