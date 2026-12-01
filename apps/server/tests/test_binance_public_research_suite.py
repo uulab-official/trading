@@ -34,7 +34,7 @@ class SuiteTests(unittest.TestCase):
         self.policy_sha = hashlib.sha256(self.policy.read_bytes()).hexdigest()
         self.seen = []
 
-    def run_window(self, binary, directory, *, start, extended=False):
+    def run_window(self, binary, directory, *, start, extended=False, cost_stress=False):
         self.assertEqual(binary, self.binary)
         self.assertTrue((self.output / "suite-plan.json").is_file())
         self.assertFalse((self.output / "suite-summary.json").exists())
@@ -52,13 +52,14 @@ class SuiteTests(unittest.TestCase):
             )
         value["plan_file_sha256"] = f"{len(self.seen):064x}"
         value["template_sha256"] = hashlib.sha256(
-            archive.canonical(study.TEMPLATE).encode("ascii")
+            archive.canonical(study.research_template(cost_stress)).encode("ascii")
         ).hexdigest()
+        value["cost_profile"] = "doubled_cost" if cost_stress else "baseline"
         directory.mkdir()
         study.publish(directory / "summary.json", value)
         return value
 
-    def run_suite(self, runner=None, *, extended=False):
+    def run_suite(self, runner=None, *, extended=False, cost_stress=False):
         return suite.suite(
             self.binary,
             self.output,
@@ -66,6 +67,7 @@ class SuiteTests(unittest.TestCase):
             self.policy_sha,
             study_runner=runner or self.run_window,
             extended=extended,
+            cost_stress=cost_stress,
         )
 
     def test_all_fixed_windows_run_even_when_first_study_is_negative(self):
@@ -148,6 +150,32 @@ class SuiteTests(unittest.TestCase):
         )
         plan = json.loads((self.output / "suite-plan.json").read_text())
         self.assertEqual(plan["market_context_method"], study.PRICE_CONTEXT_METHOD)
+
+    def test_cost_stress_is_pinned_and_never_mutates_baseline(self):
+        before = archive.canonical(study.TEMPLATE)
+        result = self.run_suite(extended=True, cost_stress=True)
+        self.assertEqual(result["cost_profile"], "doubled_cost")
+        self.assertEqual(result["fee_bps"], 20)
+        self.assertEqual(result["slippage_bps"], 10)
+        self.assertEqual(result["total_bars"], 2016)
+        self.assertEqual(result["review"]["decision"], "blocked")
+        self.assertFalse(result["safe_to_submit"])
+        plan = json.loads((self.output / "suite-plan.json").read_text())
+        self.assertEqual(plan["cost_profile"], "doubled_cost")
+        self.assertEqual(plan["template_sha256"], result["template_sha256"])
+        self.assertEqual(archive.canonical(study.TEMPLATE), before)
+        self.assertEqual(study.research_template()["execution"]["fee_bps"], 10)
+        self.assertEqual(study.research_template()["execution"]["slippage_bps"], 5)
+
+    def test_stress_profile_rejects_baseline_summary(self):
+        def wrong(binary, directory, *, start, extended=False, cost_stress=False):
+            self.assertTrue(cost_stress)
+            return self.run_window(binary, directory, start=start, extended=extended)
+
+        with self.assertRaises(archive.ArchiveError):
+            self.run_suite(wrong, extended=True, cost_stress=True)
+        self.assertEqual(len(self.seen), 1)
+        self.assertFalse((self.output / "suite-summary.json").exists())
 
     def test_wrong_date_or_template_never_produces_complete_summary(self):
         def bad(binary, directory, *, start):

@@ -5,6 +5,7 @@ Only public historical file download and local offline Rust research are used.
 """
 
 import argparse
+import copy
 import json
 import os
 import subprocess
@@ -142,7 +143,18 @@ def collect_day(day, raw_dir, receipt_dir, *, downloader, cross_check=False):
     return {"date": day.isoformat(), "sha256": receipt["sha256"]}
 
 
-def export_envelope(output, raw_dir, days, label, *, start=START):
+def research_template(cost_stress=False):
+    """Return a fresh template with a fixed, illustrative cost profile."""
+    require(type(cost_stress) is bool, "invalid_cost_profile")
+    template = copy.deepcopy(TEMPLATE)
+    if cost_stress:
+        template["execution"]["fee_bps"] = 20
+        template["execution"]["slippage_bps"] = 10
+    return template
+
+
+def export_envelope(output, raw_dir, days, label, *, start=START, template=None):
+    template = TEMPLATE if template is None else template
     manifest = output / f"{label}-manifest.json"
     head = publish(
         manifest,
@@ -153,7 +165,7 @@ def export_envelope(output, raw_dir, days, label, *, start=START):
             manifest,
             head,
             raw_dir,
-            TEMPLATE,
+            template,
             start_open_ms=history.midnight(start),
             count=len(days) * 24,
         ),
@@ -224,8 +236,10 @@ def trial(
     runner=run_research,
     start=START,
     extended=False,
+    cost_stress=False,
 ):
     require(type(extended) is bool, "invalid_study_profile")
+    template = research_template(cost_stress)
     starts = EXTENDED_STARTS if extended else STUDY_STARTS
     require(start in starts, "unsupported_study_window")
     development_days = EXTENDED_DEVELOPMENT_DAYS if extended else DEVELOPMENT_DAYS
@@ -241,7 +255,7 @@ def trial(
     output.mkdir(mode=0o700)
     receipts = output / "receipts"
     receipts.mkdir(mode=0o700)
-    template_sha256 = publish(output / "template.json", TEMPLATE)
+    template_sha256 = publish(output / "template.json", template)
     with tempfile.TemporaryDirectory(prefix="public-paper-study-") as temporary:
         root = Path(temporary)
         raw_dir = root / "raw"
@@ -251,7 +265,7 @@ def trial(
             for index in range(development_days)
         ]
         development, development_head = export_envelope(
-            output, raw_dir, days, "development", start=start
+            output, raw_dir, days, "development", start=start, template=template
         )
         dev_path = root / "development.json"
         publish(dev_path, development)
@@ -314,7 +328,9 @@ def trial(
                     cross_check=True,
                 )
             )
-        full, full_head = export_envelope(output, raw_dir, days, "full", start=start)
+        full, full_head = export_envelope(
+            output, raw_dir, days, "full", start=start, template=template
+        )
         full_path = root / "full.json"
         publish(full_path, full)
         holdout, _ = runner(
@@ -359,6 +375,7 @@ def trial(
             "total_bars": len(days) * 24,
             "template_sha256": template_sha256,
             "market_context": market_context,
+            "cost_profile": "doubled_cost" if cost_stress else "baseline",
             "development_manifest_sha256": development_head,
             "full_manifest_sha256": full_head,
             "plan_file_sha256": plan_sha256,
@@ -380,7 +397,7 @@ def trial(
                     "max_sampled_drawdown_bps": tested["max_sampled_drawdown_bps"],
                     "fills": tested["fills"],
                     "fees_atoms": tested["fees_atoms"],
-                    "quote_scale": TEMPLATE["quote_scale"],
+                    "quote_scale": template["quote_scale"],
                     "buys_halted": tested["buys_halted"],
                 }
             ),

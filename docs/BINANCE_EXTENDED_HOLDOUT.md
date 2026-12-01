@@ -74,3 +74,23 @@ benchmark. It omits fees, slippage, lot constraints and comparable capital
 exposure. Do not subtract it from the simulated strategy return and call
 the difference risk-adjusted alpha. Older summaries without market context
 remain usable but the suite does not invent missing reference prices.
+
+## Fixed transaction-cost stress study
+
+The optional `--cost-stress` profile doubles the illustrative per-fill
+fee from 10 to 20 basis points and slippage from 5 to 10 basis points.
+All other template settings, historical windows, development selection
+method and review policy remain unchanged. Both profiles pin their own
+template before public data collection and independently freeze their
+candidate before downloading the reserved period. The stress candidate
+may differ because development costs differ; this is a complete
+pipeline sensitivity check, not a fixed-trade fee subtraction or a
+causal estimate of one strategy's cost sensitivity.
+
+The public history CI runs both profiles, checks matching development and
+full historical manifest digests, and retains both negative or positive
+research findings. It does not choose whichever result is higher, lower
+the review threshold, or promote a strategy. Reusing known historical
+windows does not create additional independent out-of-sample evidence.
+The stress assumptions are hypothetical, not current exchange fees or
+a recommendation to trade.
