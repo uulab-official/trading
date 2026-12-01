@@ -351,9 +351,7 @@ def run_followup(binary, output, policy_path, policy_sha256, *, study_runner=Non
             }
         )
     study.require(suite.executable_digest(binary) == binary_sha, "research_binary_changed")
-    study.require(
-        gate.read_pinned(policy_path, policy_sha256) == policy, "research_policy_changed"
-    )
+    study.require(gate.read_pinned(policy_path, policy_sha256) == policy, "research_policy_changed")
     result = {
         "version": 1,
         "mode": "fixed_channel_followup_result",
