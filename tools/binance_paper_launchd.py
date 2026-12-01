@@ -29,9 +29,7 @@ def private_log_dir(path):
     path = Path(path)
     info = path.lstat()
     require(
-        stat.S_ISDIR(info.st_mode)
-        and info.st_uid == os.getuid()
-        and info.st_mode & 0o077 == 0,
+        stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0,
         "log_directory_must_be_private",
     )
     return path.resolve(strict=True)
@@ -60,8 +58,7 @@ def build_config(
         "initialized_unhalted_session_required",
     )
     require(
-        not os.path.lexists(session.stop_path)
-        and not archive.stop_requested(session.archive_path),
+        not os.path.lexists(session.stop_path) and not archive.stop_requested(session.archive_path),
         "operator_stop",
     )
     capture = archive.status(session.archive_path)
