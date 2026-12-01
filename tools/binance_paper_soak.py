@@ -87,7 +87,7 @@ def configuration(session):
         and len({item.lower() for item in strategies}) == len(strategies),
         "invalid_pilot_strategies",
     )
-    return {
+    cfg = {
         "version": 1,
         "session_identity_sha256": archive.digest("paper-soak-identity-v1", session.identity),
         "binary_sha256": binary_digest(session.binary),
@@ -99,6 +99,9 @@ def configuration(session):
         "max_deep_gap_ms": MAX_DEEP_GAP_MS,
         "max_age_ms": MAX_AGE_MS,
     }
+    if supervisor.is_partitioned(session):
+        cfg["storage"] = "partitioned"
+    return cfg
 
 
 def capacity_plan(session, *, collector=ops.collect, clock=archive.now_ms):
@@ -115,7 +118,7 @@ def capacity_plan(session, *, collector=ops.collect, clock=archive.now_ms):
     if (
         type(count) is not int
         or type(limit) is not int
-        or not 2 <= count <= limit <= archive.MAX_FORWARD_BARS
+        or not 2 <= count <= limit <= supervisor.bar_capacity(session)
     ):
         reasons.append("bar_capacity_unverified")
     elif count + future_bars > limit:
@@ -127,7 +130,7 @@ def capacity_plan(session, *, collector=ops.collect, clock=archive.now_ms):
         capacities = []
         for row in rows:
             events = integer(row["events"], 1)
-            cap = integer(row["event_limit"], events, supervisor.MAX_EVENT_COUNT)
+            cap = integer(row["event_limit"], events, supervisor.event_capacity(session))
             capacities.append(cap - events)
         remaining = min(capacities)
         if remaining < future_bars * MAX_EVENTS_PER_BAR:
@@ -227,7 +230,12 @@ def valid_sample(cfg, sample):
     digest_text(evidence["session_sha256"])
     digest_text(evidence["archive_head"])
     step = archive.INTERVALS[cfg["interval"]]
-    count = integer(evidence["bar_count"], 2, archive.MAX_FORWARD_BARS)
+    bar_limit = (
+        archive.MAX_PARTITION_FORWARD_BARS
+        if cfg.get("storage") == "partitioned"
+        else archive.MAX_FORWARD_BARS
+    )
+    count = integer(evidence["bar_count"], 2, bar_limit)
     last = integer(evidence["last_open_ms"], 1)
     require(last == cfg["start_ms"] + (count - 1) * step, "sample_range_mismatch")
     # Evaluate the close boundary at the time of collection, not at report time.
@@ -243,7 +251,12 @@ def valid_sample(cfg, sample):
     )
     for row in accounts:
         require(set(row) == {"id", "sequence", "hash"}, "invalid_sample_account")
-        integer(row["sequence"], count, supervisor.MAX_EVENT_COUNT)
+        event_limit = (
+            supervisor.MAX_PARTITION_EVENTS
+            if cfg.get("storage") == "partitioned"
+            else supervisor.MAX_EVENT_COUNT
+        )
+        integer(row["sequence"], count, event_limit)
         digest_text(row["hash"])
     return sample
 
@@ -493,6 +506,7 @@ def main(argv=None):
     parser.add_argument("--start-open-ms", type=int, required=True)
     parser.add_argument("--max-failures", type=int, default=3)
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--partitioned", action="store_true")
     parser.add_argument("--expected-head")
     parser.add_argument("--loop", action="store_true")
     parser.add_argument("--poll-seconds", type=int, default=300)
@@ -508,6 +522,7 @@ def main(argv=None):
             args.template,
             args.start_open_ms,
             args.max_failures,
+            partitioned=args.partitioned,
         )
         if args.command == "plan":
             data = capacity_plan(session)

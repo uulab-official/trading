@@ -29,6 +29,7 @@ from tools import binance_public_archive as archive
 MAX_REPORT_BYTES = 128 * 1024 * 1024
 MAX_EVENT_COUNT = 196_608
 SUPPORTED_EVENT_LIMITS = (2048, 16_384, MAX_EVENT_COUNT)
+MAX_PARTITION_EVENTS = 1_048_576
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 STATUSES = {"initializing", "running", "paper_current", "degraded", "halted", "stopped"}
 
@@ -63,6 +64,7 @@ class Session:
     template: dict
     start_ms: int
     max_failures: int
+    partitioned: bool = False
 
     @property
     def state_path(self):
@@ -78,7 +80,7 @@ class Session:
 
     @property
     def identity(self):
-        return {
+        result = {
             "archive_path": str(self.archive_path),
             "directory": str(self.directory),
             "binary": str(self.binary),
@@ -86,9 +88,28 @@ class Session:
             "start_ms": self.start_ms,
             "max_failures": self.max_failures,
         }
+        if self.partitioned:
+            result["storage"] = "partitioned"
+        return result
 
 
-def make_session(archive_path, directory, binary, template_path, start_ms, max_failures):
+def is_partitioned(session):
+    return getattr(session, "partitioned", False)
+
+
+def bar_capacity(session):
+    return (
+        archive.MAX_PARTITION_FORWARD_BARS if is_partitioned(session) else archive.MAX_FORWARD_BARS
+    )
+
+
+def event_capacity(session):
+    return MAX_PARTITION_EVENTS if is_partitioned(session) else MAX_EVENT_COUNT
+
+
+def make_session(
+    archive_path, directory, binary, template_path, start_ms, max_failures, *, partitioned=False
+):
     archive_path = archive.existing_archive(archive_path)
     directory = Path(directory)
     require(directory.is_dir() and not directory.is_symlink(), "invalid_session_directory")
@@ -101,7 +122,8 @@ def make_session(archive_path, directory, binary, template_path, start_ms, max_f
     require(type(max_failures) is int and 1 <= max_failures <= 10, "invalid_failure_budget")
     template = archive.read_template(template_path)
     require(isinstance(template, dict), "invalid_template")
-    session = Session(archive_path, directory, binary, template, start_ms, max_failures)
+    require(type(partitioned) is bool, "invalid_forward_storage")
+    session = Session(archive_path, directory, binary, template, start_ms, max_failures, partitioned)
     inputs = [archive_path, binary, template_path]
     reserved = [session.state_path, session.lock_path, session.stop_path]
     for item in inputs:
@@ -181,6 +203,8 @@ def read_state(session):
             and DIGEST.fullmatch(report["session_sha256"]),
             "invalid_saved_report",
         )
+    if report is not None:
+        validate_storage_report(report, is_partitioned(session))
     return state
 
 
@@ -241,6 +265,8 @@ def invoke_paper_binary(session, envelope, initialize, *, audit_only=False):
             "--output-dir",
             str(session.directory),
         ]
+        if is_partitioned(session):
+            command.append("--partitioned")
         if initialize:
             command.append("--initialize")
         if audit_only:
@@ -271,7 +297,7 @@ class IncrementalRunner:
     release ownership while its last request is still being processed.
     """
 
-    MAX_INPUT_BYTES = 32 * 1024 * 1024
+    MAX_INPUT_BYTES = 64 * 1024 * 1024
 
     def __init__(self, session, owner_fd, *, timeout=180):
         require(0 < timeout <= 180, "invalid_stream_timeout")
@@ -304,6 +330,8 @@ class IncrementalRunner:
             "--output-dir",
             str(self.session.directory),
         ]
+        if is_partitioned(self.session):
+            command.append("--partitioned")
         if initialize:
             command.append("--initialize")
         self.process = subprocess.Popen(
@@ -400,7 +428,23 @@ class IncrementalRunner:
                 self.temporary = None
 
 
-def verify_report(envelope, report, previous):
+def validate_storage_report(report, partitioned):
+    capacity = report.get("max_event_count", 2048)
+    limits = (MAX_PARTITION_EVENTS,) if partitioned else SUPPORTED_EVENT_LIMITS
+    require(type(capacity) is int and capacity in limits, "invalid_event_capacity")
+    if partitioned:
+        require(
+            report.get("max_bar_count") == archive.MAX_PARTITION_FORWARD_BARS,
+            "invalid_partition_bar_capacity",
+        )
+    elif "max_bar_count" in report:
+        require(
+            report["max_bar_count"] in (240, 2048, archive.MAX_FORWARD_BARS), "invalid_bar_capacity"
+        )
+    return capacity
+
+
+def verify_report(envelope, report, previous, *, partitioned=False):
     require(
         isinstance(report, dict)
         and report.get("mode") == "offline_paper_forward"
@@ -432,8 +476,7 @@ def verify_report(envelope, report, previous):
         "report_strategy_mismatch",
     )
     # Old reports remain readable; new output must advertise the supported limit.
-    capacity = report.get("max_event_count", 2048)
-    require(type(capacity) is int and capacity in SUPPORTED_EVENT_LIMITS, "invalid_event_capacity")
+    capacity = validate_storage_report(report, partitioned)
     for item in accounts:
         checkpoint = item["checkpoint"]
         head = checkpoint["head"]
@@ -465,7 +508,7 @@ def previous_prefix(session, report):
     count = report["input_bar_count"]
     interval = session.template.get("timeframe")
     require(interval in archive.INTERVALS, "invalid_saved_interval")
-    require(type(count) is int and 2 <= count <= archive.MAX_FORWARD_BARS, "invalid_saved_count")
+    require(type(count) is int and 2 <= count <= bar_capacity(session), "invalid_saved_count")
     stamp = session.start_ms + (count - 1) * archive.INTERVALS[interval]
     return stamp, report["archive_head_sha256"]
 
@@ -495,6 +538,7 @@ def cycle(session, *, initialize=False, exporter=None, runner=None, clock=archiv
             session.template,
             clock=clock,
             expected_prefix=previous_prefix(session, previous),
+            **({"partitioned": True} if is_partitioned(session) else {}),
         )
         if previous is not None:
             require(envelope["source_id"] == previous["source_id"], "changed_archive_identity")
@@ -505,7 +549,10 @@ def cycle(session, *, initialize=False, exporter=None, runner=None, clock=archiv
         if os.path.lexists(session.stop_path):
             return publish(session, state, "halted", "operator_stop", clock)
         report = verify_report(
-            envelope, runner(session, envelope, initialize), state["last_report"]
+            envelope,
+            runner(session, envelope, initialize),
+            state["last_report"],
+            partitioned=is_partitioned(session),
         )
     except archive.ArchiveError as error:
         retryable = error.reason == "capture_not_current"
@@ -535,6 +582,7 @@ def main(argv=None):
     parser.add_argument("--session-dir", type=Path, required=True)
     parser.add_argument("--start-open-ms", type=int, required=True)
     parser.add_argument("--max-failures", type=int, default=3)
+    parser.add_argument("--partitioned", action="store_true")
     parser.add_argument("--initialize", action="store_true")
     parser.add_argument("--loop", action="store_true")
     parser.add_argument(
@@ -554,6 +602,7 @@ def main(argv=None):
             args.template,
             args.start_open_ms,
             args.max_failures,
+            partitioned=args.partitioned,
         )
         require(
             (args.backup_dir is None) == (args.checkpoint_dir is None),

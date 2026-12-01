@@ -39,6 +39,7 @@ INTERVALS = {
 }
 MAX_ROWS = 100_000
 MAX_FORWARD_BARS = 24_576
+MAX_PARTITION_FORWARD_BARS = 65_536
 MAX_RESEARCH_BARS = 8192
 MAX_BODY = 2 * 1024 * 1024
 CLOSE_GRACE_MS = 2_000
@@ -584,6 +585,7 @@ def export_forward(
     *,
     expected_head=None,
     expected_prefix=None,
+    partitioned=False,
     max_age_ms=180_000,
     clock=now_ms,
 ):
@@ -625,7 +627,9 @@ def export_forward(
             "invalid_forward_start",
         )
         count = (last[0] - start_open_ms) // step + 1
-        require(2 <= count <= MAX_FORWARD_BARS, "forward_bar_capacity")
+        require(type(partitioned) is bool, "invalid_forward_storage")
+        limit = MAX_PARTITION_FORWARD_BARS if partitioned else MAX_FORWARD_BARS
+        require(2 <= count <= limit, "forward_bar_capacity")
         bars = [
             dict(row)
             for row in db.execute(
@@ -728,6 +732,7 @@ def main(argv=None):
     forward.add_argument("--template", type=Path, required=True)
     forward.add_argument("--expected-head")
     forward.add_argument("--max-age-ms", type=int, default=180_000)
+    forward.add_argument("--partitioned", action="store_true")
     research = sub.add_parser("research-export")
     research.add_argument("archive", type=Path)
     research.add_argument("--start-open-ms", type=int, required=True)
@@ -771,6 +776,7 @@ def main(argv=None):
                 args.start_open_ms,
                 read_template(args.template),
                 expected_head=args.expected_head,
+                partitioned=args.partitioned,
                 max_age_ms=args.max_age_ms,
             )
         elif args.command == "research-export":

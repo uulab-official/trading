@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from tools import binance_paper_forward_supervisor as supervisor
 from tools import binance_public_archive as archive
+from tools import paper_partition_files as partition_files
 
 MAX_ID = re.compile(r"[A-Za-z0-9_-]{1,32}\Z")
 CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -80,11 +81,13 @@ def report_rows(session, report, identity):
     )
     session_id = checked_digest(report["session_sha256"])
     checked_digest(report["archive_head_sha256"])
-    count = integer(report["input_bar_count"], minimum=2, maximum=archive.MAX_FORWARD_BARS)
-    bar_limit = integer(report["max_bar_count"], minimum=count, maximum=archive.MAX_FORWARD_BARS)
-    require(bar_limit in (240, 2048, archive.MAX_FORWARD_BARS), "invalid_bar_capacity")
-    event_limit = integer(report.get("max_event_count", 2048), minimum=1)
-    require(event_limit in supervisor.SUPPORTED_EVENT_LIMITS, "invalid_event_capacity")
+    count = integer(
+        report["input_bar_count"], minimum=2, maximum=supervisor.bar_capacity(session)
+    )
+    bar_limit = integer(
+        report["max_bar_count"], minimum=count, maximum=supervisor.bar_capacity(session)
+    )
+    event_limit = supervisor.validate_storage_report(report, supervisor.is_partitioned(session))
     replay = report["replay"]
     checked_digest(replay["scenario_sha256"])
     require(replay["mode"] == "offline_paper_forward_reconstruction", "invalid_replay_mode")
@@ -130,7 +133,12 @@ def report_rows(session, report, identity):
         unrealized = integer(result["unrealized_pnl_atoms"])
         require(equity == initial + realized + unrealized, "inconsistent_equity")
         drawdown = integer(result["max_sampled_drawdown_bps"], minimum=0, maximum=10_000)
-        check_head(session.directory / f"forward-{item['strategy_id']}.sqlite", checkpoint)
+        if supervisor.is_partitioned(session):
+            partition_files.check_head(
+                session.directory / f"forward-{item['strategy_id']}.partition", checkpoint
+            )
+        else:
+            check_head(session.directory / f"forward-{item['strategy_id']}.sqlite", checkpoint)
         rows.append(
             {
                 "id": item["strategy_id"],
@@ -242,10 +250,13 @@ def collect(session, *, clock=archive.now_ms, max_age_ms=180_000, deep_audit=Fal
                 expected_head=capture["head_sha256"],
                 max_age_ms=max_age_ms,
                 clock=clock,
+                **({"partitioned": True} if supervisor.is_partitioned(session) else {}),
             )
             envelope["trusted_checkpoints"] = [item["checkpoint"] for item in report["accounts"]]
             audited = supervisor.invoke_paper_binary(session, envelope, False, audit_only=True)
-            supervisor.verify_report(envelope, audited, report)
+            supervisor.verify_report(
+                envelope, audited, report, partitioned=supervisor.is_partitioned(session)
+            )
             require(audited["replay"] == report["replay"], "deep_replay_mismatch")
             require(
                 [item["checkpoint"] for item in audited["accounts"]]
@@ -405,6 +416,7 @@ def main(argv=None):
     parser.add_argument("--serve", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--deep-audit", action="store_true")
+    parser.add_argument("--partitioned", action="store_true")
     args = parser.parse_args(argv)
     try:
         require(1_000 <= args.max_age_ms <= 86_400_000, "invalid_age")
@@ -417,6 +429,7 @@ def main(argv=None):
             args.template,
             args.start_open_ms,
             args.max_failures,
+            partitioned=args.partitioned,
         )
         if args.serve:
             serve(session, args.port, args.max_age_ms)
