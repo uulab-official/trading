@@ -24,6 +24,8 @@ INTERVAL = "1h"
 START = date(2024, 12, 19)
 DEVELOPMENT_DAYS = 13
 HOLDOUT_DAY = START + timedelta(days=DEVELOPMENT_DAYS)
+# Chronological nonoverlapping windows selected without optimizing their results.
+STUDY_STARTS = tuple(START + timedelta(days=14 * i) for i in range(3))
 TRAIN_BARS = 120
 TEST_BARS = 24
 MAX_OUTPUT = 4 * 1024 * 1024
@@ -134,7 +136,7 @@ def collect_day(day, raw_dir, receipt_dir, *, downloader, cross_check=False):
     return {"date": day.isoformat(), "sha256": receipt["sha256"]}
 
 
-def export_envelope(output, raw_dir, days, label):
+def export_envelope(output, raw_dir, days, label, *, start=START):
     manifest = output / f"{label}-manifest.json"
     head = publish(
         manifest,
@@ -146,14 +148,16 @@ def export_envelope(output, raw_dir, days, label):
             head,
             raw_dir,
             TEMPLATE,
-            start_open_ms=history.midnight(START),
+            start_open_ms=history.midnight(start),
             count=len(days) * 24,
         ),
         head,
     )
 
 
-def trial(binary, output, *, downloader=history.download_day, runner=run_research):
+def trial(binary, output, *, downloader=history.download_day, runner=run_research, start=START):
+    require(start in STUDY_STARTS, "unsupported_study_window")
+    holdout_day = start + timedelta(days=DEVELOPMENT_DAYS)
     binary = Path(binary).resolve(strict=True)
     require(binary.is_file() and os.access(binary, os.X_OK), "invalid_research_binary")
     output = Path(output)
@@ -168,10 +172,12 @@ def trial(binary, output, *, downloader=history.download_day, runner=run_researc
         raw_dir = root / "raw"
         raw_dir.mkdir(mode=0o700)
         days = [
-            collect_day(START + timedelta(days=index), raw_dir, receipts, downloader=downloader)
+            collect_day(start + timedelta(days=index), raw_dir, receipts, downloader=downloader)
             for index in range(DEVELOPMENT_DAYS)
         ]
-        development, development_head = export_envelope(output, raw_dir, days, "development")
+        development, development_head = export_envelope(
+            output, raw_dir, days, "development", start=start
+        )
         dev_path = root / "development.json"
         publish(dev_path, development)
         selection_args = [
@@ -192,8 +198,8 @@ def trial(binary, output, *, downloader=history.download_day, runner=run_researc
             plan["mode"] == "offline_paper_holdout_plan"
             and plan["source"] == history.SOURCE
             and plan["development_bar_count"] == DEVELOPMENT_DAYS * 24
-            and plan["holdout_start_ms"] == history.midnight(HOLDOUT_DAY)
-            and plan["holdout_end_ms"] == history.midnight(HOLDOUT_DAY) + history.DAY_MS - 1,
+            and plan["holdout_start_ms"] == history.midnight(holdout_day)
+            and plan["holdout_end_ms"] == history.midnight(holdout_day) + history.DAY_MS - 1,
             "unexpected_holdout_plan",
         )
         plan_path = output / "holdout-plan.json"
@@ -223,9 +229,9 @@ def trial(binary, output, *, downloader=history.download_day, runner=run_researc
         )
         # The selected holdout candidate and its boundaries are fixed.
         days.append(
-            collect_day(HOLDOUT_DAY, raw_dir, receipts, downloader=downloader, cross_check=True)
+            collect_day(holdout_day, raw_dir, receipts, downloader=downloader, cross_check=True)
         )
-        full, full_head = export_envelope(output, raw_dir, days, "full")
+        full, full_head = export_envelope(output, raw_dir, days, "full", start=start)
         full_path = root / "full.json"
         publish(full_path, full)
         holdout, _ = runner(
@@ -264,7 +270,7 @@ def trial(binary, output, *, downloader=history.download_day, runner=run_researc
             "interval": INTERVAL,
             "development_days": DEVELOPMENT_DAYS,
             "development_bars": DEVELOPMENT_DAYS * 24,
-            "holdout_date": HOLDOUT_DAY.isoformat(),
+            "holdout_date": holdout_day.isoformat(),
             "holdout_bars": TEST_BARS,
             "total_bars": len(days) * 24,
             "template_sha256": template_sha256,
