@@ -1,0 +1,254 @@
+"""Fail-closed research review gate for pinned historical paper study summaries.
+
+This never selects live orders, changes a strategy or approves operation.
+Even a passing research screen is only a candidate for independent review.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import stat
+import sys
+from datetime import date, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tools import binance_public_archive as archive
+
+DIGEST = re.compile(r"[a-f0-9]{64}\Z")
+STRATEGY = re.compile(r"[A-Za-z0-9_-]{1,32}\Z")
+MAX_FILE = 128 * 1024
+MAX_STUDIES = 32
+POLICY_FIELDS = {
+    "version",
+    "symbol",
+    "interval",
+    "min_studies",
+    "min_evaluated_folds_per_study",
+    "min_positive_fold_ratio_bps",
+    "min_mean_test_return_bps",
+    "max_test_drawdown_bps",
+    "min_holdout_fills",
+    "min_holdout_return_bps",
+    "max_holdout_drawdown_bps",
+}
+STUDY_DIGESTS = (
+    "template_sha256",
+    "development_manifest_sha256",
+    "full_manifest_sha256",
+    "plan_file_sha256",
+    "development_research_sha256",
+    "holdout_evaluation_sha256",
+)
+
+
+def require(condition, reason):
+    if not condition:
+        raise archive.ArchiveError(reason)
+
+
+def integer(value, minimum, maximum):
+    require(type(value) is int and minimum <= value <= maximum, "invalid_review_integer")
+    return value
+
+
+def digest(value):
+    require(isinstance(value, str) and DIGEST.fullmatch(value), "invalid_review_digest")
+    return value
+
+
+def read_pinned(path, expected):
+    path = Path(path)
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe_review_file")
+    with path.open("rb") as handle:
+        raw = handle.read(MAX_FILE + 1)
+    require(0 < len(raw) <= MAX_FILE, "review_file_size")
+    require(hashlib.sha256(raw).hexdigest() == digest(expected), "review_digest_mismatch")
+    data = json.loads(raw, object_pairs_hook=archive.unique_object)
+    require(isinstance(data, dict), "invalid_review_object")
+    return data
+
+
+def validate_policy(policy):
+    require(isinstance(policy, dict) and set(policy) == POLICY_FIELDS, "invalid_review_policy")
+    require(type(policy["version"]) is int and policy["version"] == 1, "invalid_policy_version")
+    require(archive.SYMBOL.fullmatch(policy["symbol"]), "invalid_policy_symbol")
+    require(policy["interval"] in archive.INTERVALS, "invalid_policy_interval")
+    integer(policy["min_studies"], 1, MAX_STUDIES)
+    integer(policy["min_evaluated_folds_per_study"], 1, 256)
+    integer(policy["min_positive_fold_ratio_bps"], 1, 10_000)
+    integer(policy["min_mean_test_return_bps"], 1, 10_000)
+    integer(policy["max_test_drawdown_bps"], 0, 10_000)
+    integer(policy["min_holdout_fills"], 1, 240)
+    integer(policy["min_holdout_return_bps"], 1, 10_000)
+    integer(policy["max_holdout_drawdown_bps"], 0, 10_000)
+    return policy
+
+
+def study_range(study, policy):
+    require(study.get("mode") == "fixed_public_history_paper_study", "wrong_study_mode")
+    require(type(study.get("version")) is int and study["version"] == 1, "wrong_study_version")
+    for field in (
+        "live_orders_enabled",
+        "safe_to_submit",
+        "actual_account_verified",
+        "real_operation_uptime_proven",
+    ):
+        require(study[field] is False, "invalid_study_safety_flag")
+    for field in ("historical_data_only", "modeled_costs_not_broker_fills"):
+        require(study[field] is True, "invalid_study_method")
+    require(type(study["market_rules_historically_verified"]) is bool, "invalid_study_method")
+    require(
+        study["symbol"] == policy["symbol"] and study["interval"] == policy["interval"],
+        "study_market_mismatch",
+    )
+    for field in STUDY_DIGESTS:
+        digest(study[field])
+    duration = integer(study["development_days"], 1, 366)
+    bars = integer(study["development_bars"], 2, archive.MAX_RESEARCH_BARS)
+    holdout = integer(study["holdout_bars"], 2, 240)
+    step = archive.INTERVALS[policy["interval"]]
+    require(
+        bars * step == duration * 86_400_000
+        and holdout * step == 86_400_000
+        and study["total_bars"] == bars + holdout
+        and bars + holdout <= archive.MAX_RESEARCH_BARS,
+        "study_window_mismatch",
+    )
+    end = date.fromisoformat(study["holdout_date"])
+    require(end.isoformat() == study["holdout_date"], "noncanonical_study_date")
+    return end - timedelta(days=duration), end
+
+
+def evaluate_study(study, policy):
+    development = study["development"]
+    evaluated = integer(development["evaluated_folds"], 0, 256)
+    skipped = integer(development["skipped_folds"], 0, 256)
+    positive = integer(development["positive_test_folds"], 0, evaluated)
+    require(1 <= evaluated + skipped <= 256, "invalid_study_fold_count")
+    mean = development["mean_test_return_bps"]
+    drawdown = development["worst_test_drawdown_bps"]
+    if evaluated == 0:
+        require(mean is None and drawdown is None, "fabricated_unscored_return")
+    else:
+        integer(mean, -10_000, 10**24)
+        integer(drawdown, 0, 10_000)
+    reasons = []
+    if evaluated < policy["min_evaluated_folds_per_study"]:
+        reasons.append("insufficient_evaluated_folds")
+    if skipped:
+        reasons.append("unscored_folds_present")
+    if evaluated == 0 or positive * 10_000 < evaluated * policy["min_positive_fold_ratio_bps"]:
+        reasons.append("insufficient_positive_fold_ratio")
+    if mean is None or mean < policy["min_mean_test_return_bps"]:
+        reasons.append("mean_return_below_threshold")
+    if drawdown is None or drawdown > policy["max_test_drawdown_bps"]:
+        reasons.append("test_drawdown_unverified_or_excessive")
+    result = study["holdout"]
+    selected = None
+    if result is None:
+        reasons.append("no_eligible_holdout_strategy")
+    else:
+        require(isinstance(result, dict), "invalid_holdout_result")
+        selected = result["strategy"]
+        require(isinstance(selected, str) and STRATEGY.fullmatch(selected), "invalid_strategy")
+        fills = integer(result["fills"], 0, study["holdout_bars"])
+        ret = integer(result["return_bps"], -10_000, 10**24)
+        dd = integer(result["max_sampled_drawdown_bps"], 0, 10_000)
+        integer(result["fees_atoms"], 0, (1 << 64) - 1)
+        integer(result["quote_scale"], 0, 18)
+        require(type(result["buys_halted"]) is bool, "invalid_holdout_risk_flag")
+        if fills < policy["min_holdout_fills"]:
+            reasons.append("insufficient_holdout_fills")
+        if ret < policy["min_holdout_return_bps"]:
+            reasons.append("holdout_return_below_threshold")
+        if dd > policy["max_holdout_drawdown_bps"]:
+            reasons.append("holdout_drawdown_excessive")
+        if result["buys_halted"]:
+            reasons.append("holdout_risk_halt")
+    return {"holdout_date": study["holdout_date"], "strategy": selected, "reasons": reasons}
+
+
+def review(policy, studies):
+    """Studies are already digest-checked; reject duplicated or overlapping ranges."""
+    validate_policy(policy)
+    require(isinstance(studies, list) and 1 <= len(studies) <= MAX_STUDIES, "invalid_study_count")
+    ordered = sorted(
+        ((study_range(study, policy), study) for study in studies),
+        key=lambda item: item[0],
+    )
+    previous = None
+    templates = set()
+    plans = set()
+    findings = []
+    for (start, end), study in ordered:
+        require(previous is None or start > previous, "overlapping_study_ranges")
+        previous = end
+        require(study["plan_file_sha256"] not in plans, "duplicate_study_plan")
+        plans.add(study["plan_file_sha256"])
+        templates.add(study["template_sha256"])
+        findings.append(evaluate_study(study, policy))
+    reasons = []
+    if len(studies) < policy["min_studies"]:
+        reasons.append("insufficient_independent_study_windows")
+    if len(templates) != 1:
+        reasons.append("different_research_assumptions")
+    candidates = {item["strategy"] for item in findings}
+    if len(candidates) != 1 or None in candidates:
+        reasons.append("no_consistent_frozen_candidate")
+    if any(item["reasons"] for item in findings):
+        reasons.append("study_thresholds_not_met")
+    # Never authorize operation. Summary files cannot establish authenticity,
+    # historical filters, actual fills, true uptime or independent review.
+    return {
+        "version": 1,
+        "mode": "historical_paper_research_review",
+        "decision": "blocked" if reasons else "candidate_for_further_review",
+        "live_orders_enabled": False,
+        "safe_to_submit": False,
+        "operational_approval": False,
+        "automatic_strategy_promotion": False,
+        "source_authentication_verified": False,
+        "studies": len(studies),
+        "policy": policy,
+        "reasons": reasons,
+        "findings": findings,
+        "production_blockers": [
+            "independent_research_and_historical_rule_review_required",
+            "actual_market_operation_and_profitability_unproven",
+            "broker_authentication_and_reconciliation_unverified",
+            "explicit_operator_approval_required",
+        ],
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--policy", required=True, type=Path)
+    parser.add_argument("--expected-policy-sha256", required=True)
+    parser.add_argument("--study", required=True, type=Path, action="append")
+    parser.add_argument("--expected-study-sha256", required=True, action="append")
+    args = parser.parse_args(argv)
+    try:
+        require(len(args.study) == len(args.expected_study_sha256), "study_digest_count_mismatch")
+        policy = read_pinned(args.policy, args.expected_policy_sha256)
+        studies = [
+            read_pinned(path, expected)
+            for path, expected in zip(args.study, args.expected_study_sha256)
+        ]
+        result = review(policy, studies)
+        result["policy_file_sha256"] = args.expected_policy_sha256
+        result["study_file_sha256"] = args.expected_study_sha256
+        print(archive.canonical(result))
+        return 2 if result["decision"] == "blocked" else 0
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError):
+        print("Research evidence refused; no strategy approved.", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "symbol": "BTCUSDT",
+  "interval": "1h",
+  "min_studies": 3,
+  "min_evaluated_folds_per_study": 6,
+  "min_positive_fold_ratio_bps": 5000,
+  "min_mean_test_return_bps": 1,
+  "max_test_drawdown_bps": 1000,
+  "min_holdout_fills": 1,
+  "min_holdout_return_bps": 1,
+  "max_holdout_drawdown_bps": 1000
+}
