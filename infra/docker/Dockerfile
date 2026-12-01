@@ -26,6 +26,7 @@ RUN cargo test --locked && cargo build --release --locked
 WORKDIR /app
 COPY tools tools
 RUN --network=none PYTHONPATH=/app python3 tools/binance_paper_recovery_lab.py --binary /app/apps/server/target/release/trading-server
+RUN --network=none PYTHONPATH=/app python3 tools/binance_paper_recovery_lab.py --partitioned --binary /app/apps/server/target/release/trading-server
 
 # Match the builder's Debian release for glibc/OpenSSL runtime compatibility.
 FROM debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a

@@ -20,12 +20,19 @@ sys.path.insert(0, str(ROOT))
 
 from tools import binance_paper_forward_supervisor as supervisor
 from tools import binance_public_archive as archive
+from tools import paper_partition_files as partition_files
 
 MAX_FILE = 256 * 1024 * 1024
 MAX_BUNDLE = 3 * 1024 * 1024 * 1024
 BLOCK = 1024 * 1024
-MAX_MEMBERS = 12  # archive, template, report, manifest, up to 8 strategy databases
+MAX_V1_MEMBERS = 12
+MAX_MEMBERS = 4 + 8 * (1 + partition_files.MAX_SEGMENTS)
+MAX_MANIFEST = 4 * 1024 * 1024
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,32}\Z")
+PARTITION_MEMBER = re.compile(
+    r"accounts/forward-[A-Za-z0-9_-]{1,32}\.partition/"
+    r"(?:catalog\.sqlite|segments/segment-[0-9]{12}-[0-9a-f]{64}\.json)\Z"
+)
 
 
 def require(condition, reason):
@@ -99,12 +106,13 @@ def strategy_files(template):
     return [f"accounts/forward-{item}.sqlite" for item in ids]
 
 
-def snapshot_account(path, destination):
+def snapshot_account(path, destination, *, partitioned=False):
     """Native SQLite backup, including committed WAL content."""
     with archive.connection(path, readonly=True) as source:
         source.execute("BEGIN")
         # Establish a read snapshot before copying.
-        source.execute("SELECT COUNT(*) FROM paper_meta").fetchone()
+        table = "partition_meta" if partitioned else "paper_meta"
+        source.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
         archive.reserve_file(destination)
         with archive.connection(destination) as target:
             source.backup(target)
@@ -118,6 +126,66 @@ def snapshot_account(path, destination):
             )
     with destination.open("rb") as handle:
         os.fsync(handle.fileno())
+
+
+def partition_roots(template):
+    return [name.removesuffix(".sqlite") + ".partition" for name in strategy_files(template)]
+
+
+def partition_checkpoints(template, report):
+    roots = partition_roots(template)
+    accounts = report["accounts"]
+    require(
+        [item["strategy_id"] for item in accounts] == [item["id"] for item in template["strategies"]],
+        "partition_strategy_set_mismatch",
+    )
+    return list(zip(roots, (item["checkpoint"] for item in accounts)))
+
+
+def snapshot_partition(source, destination, checkpoint):
+    """Only referenced immutable segment files are copied, not orphan files."""
+    partition_files.check_head(source, checkpoint)
+    destination.mkdir(mode=0o700)
+    (destination / "segments").mkdir(mode=0o700)
+    snapshot_account(source / "catalog.sqlite", destination / "catalog.sqlite", partitioned=True)
+    members = partition_files.committed_members(destination, checkpoint)
+    for name, evidence in members.items():
+        checked_copy(
+            source / "segments" / name,
+            destination / "segments" / name,
+            partition_files.MAX_SEGMENT_BYTES,
+            evidence,
+        )
+    partition_files.check_head(destination, checkpoint)
+    fsync_directory(destination / "segments")
+    fsync_directory(destination)
+    return ["catalog.sqlite", *(f"segments/{name}" for name in members)]
+
+
+def expected_members(data, template, report, partitioned):
+    members = {"archive.sqlite", "template.json", "report.json"}
+    if not partitioned:
+        return members | set(strategy_files(template))
+    for root, checkpoint in partition_checkpoints(template, report):
+        members.add(f"{root}/catalog.sqlite")
+        members.update(
+            f"{root}/segments/{name}"
+            for name in partition_files.check_head(data / root, checkpoint)
+        )
+    return members
+
+
+def prepare_account_directories(data, template, partitioned):
+    if partitioned:
+        for root in partition_roots(template):
+            (data / root / "segments").mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def fsync_tree_directories(data):
+    directories = [path for path in data.rglob("*") if path.is_dir()]
+    for path in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+        fsync_directory(path)
+    fsync_directory(data)
 
 
 def historical_envelope(session, report, archive_head=None):
@@ -135,7 +203,7 @@ def historical_envelope(session, report, archive_head=None):
             require(meta["head"] == archive_head, "backup_archive_head_mismatch")
         count = report["input_bar_count"]
         require(
-            type(count) is int and 2 <= count <= archive.MAX_FORWARD_BARS,
+            type(count) is int and 2 <= count <= supervisor.bar_capacity(session),
             "invalid_backup_bar_count",
         )
         step = archive.INTERVALS[cfg["interval"]]
@@ -167,15 +235,19 @@ def historical_envelope(session, report, archive_head=None):
             "scenario": archive.scenario_from_template(cfg, bars, session.template),
             "trusted_checkpoints": [item["checkpoint"] for item in report["accounts"]],
         }
-        supervisor.verify_report(envelope, report, None)
+        supervisor.verify_report(envelope, report, None, partitioned=supervisor.is_partitioned(session))
         return envelope, meta["head"]
 
 
-def audit_report(session, report, *, archive_head=None, runner=None):
+def audit_report(session, report, *, archive_head=None, runner=None, trusted_floors=None):
     runner = runner or supervisor.invoke_paper_binary
     envelope, actual_head = historical_envelope(session, report, archive_head)
+    if trusted_floors is not None:
+        envelope["trusted_checkpoints"] = trusted_floors
     verified = runner(session, envelope, False, audit_only=True)
-    supervisor.verify_report(envelope, verified, report)
+    supervisor.verify_report(
+        envelope, verified, report, partitioned=supervisor.is_partitioned(session)
+    )
     require(
         verified["replay"] == report["replay"]
         and [item["checkpoint"] for item in verified["accounts"]]
@@ -185,7 +257,7 @@ def audit_report(session, report, *, archive_head=None, runner=None):
     return actual_head
 
 
-def session_at(directory, binary, start_ms, max_failures):
+def session_at(directory, binary, start_ms, max_failures, *, partitioned=False):
     return supervisor.make_session(
         directory / "archive.sqlite",
         directory / "accounts",
@@ -193,6 +265,7 @@ def session_at(directory, binary, start_ms, max_failures):
         directory / "template.json",
         start_ms,
         max_failures,
+        partitioned=partitioned,
     )
 
 
@@ -231,16 +304,29 @@ def capture_locked(session, destination, *, runner=None):
     state = supervisor.read_state(session)
     report = state["last_report"]
     require(report is not None, "no_successful_paper_report")
-    files = strategy_files(session.template)
+    partitioned = supervisor.is_partitioned(session)
+    files = []
     with tempfile.TemporaryDirectory(prefix="paper-bundle-staging-") as temp:
         staging = Path(temp)
         (staging / "accounts").mkdir(mode=0o700)
         archive.backup(session.archive_path, staging / "archive.sqlite")
         write_json(staging / "template.json", session.template)
         write_json(staging / "report.json", report)
-        for name in files:
-            snapshot_account(session.directory / Path(name).name, staging / name)
-        copy = session_at(staging, session.binary, session.start_ms, session.max_failures)
+        if partitioned:
+            for root, checkpoint in partition_checkpoints(session.template, report):
+                files.extend(
+                    f"{root}/{name}"
+                    for name in snapshot_partition(
+                        session.directory / Path(root).name, staging / root, checkpoint
+                    )
+                )
+        else:
+            files = strategy_files(session.template)
+            for name in files:
+                snapshot_account(session.directory / Path(name).name, staging / name)
+        copy = session_at(
+            staging, session.binary, session.start_ms, session.max_failures, partitioned=partitioned
+        )
         head = audit_report(copy, report, runner=runner)
         # SQLite read-only audit may need sidecars. Bundle only named, standalone
         # snapshots and refuse any unexpected staging files.
@@ -251,7 +337,7 @@ def capture_locked(session, destination, *, runner=None):
             "unexpected_backup_staging_file",
         )
         manifest = {
-            "version": 1,
+            "version": 2 if partitioned else 1,
             "mode": "paper_recovery_bundle",
             "live_orders_enabled": False,
             "start_ms": session.start_ms,
@@ -264,6 +350,10 @@ def capture_locked(session, destination, *, runner=None):
             "last_success_ms": state["last_success_ms"],
             "files": {name: sha_file(staging / name, MAX_FILE) for name in members},
         }
+        if partitioned:
+            manifest["storage"] = "partitioned"
+        require(sum(item["size"] for item in manifest["files"].values()) <= MAX_BUNDLE,
+                "backup_size_limit")
         write_json(staging / "manifest.json", manifest)
         evidence = pack(staging, destination)
         return {
@@ -334,7 +424,8 @@ def daily_backup_locked(session, backup_dir, checkpoint_dir, *, runner=None):
         "invalid_session_digest",
     )
     day = state["last_success_ms"] // 86_400_000
-    name = f"paper-{session_id}-{day}"
+    kind = "partitioned-" if supervisor.is_partitioned(session) else ""
+    name = f"paper-{kind}{session_id}-{day}"
     bundle = backup_dir / f"{name}.zip"
     checkpoint = checkpoint_dir / f"{name}.json"
     bundle_exists = os.path.lexists(bundle)
@@ -353,7 +444,11 @@ def daily_backup_locked(session, backup_dir, checkpoint_dir, *, runner=None):
         )
         with tempfile.TemporaryDirectory(prefix="paper-daily-verify-") as temp:
             data, manifest = unpack(bundle, receipt["bundle_sha256"], Path(temp))
-            _, saved = verify_staged(data, manifest, session.binary, runner=runner)
+            saved_session, saved = verify_staged(data, manifest, session.binary, runner=runner)
+            require(
+                supervisor.is_partitioned(saved_session) == supervisor.is_partitioned(session),
+                "daily_backup_storage_mismatch",
+            )
             require(
                 manifest["session_sha256"] == session_id
                 and manifest["files"]["report.json"]["sha256"] == receipt["report_sha256"]
@@ -378,7 +473,7 @@ def daily_backup_locked(session, backup_dir, checkpoint_dir, *, runner=None):
                     ),
                     "daily_backup_divergent_head",
                 )
-                if old_head["sequence"] < new_head["sequence"]:
+                if old_head["sequence"] < new_head["sequence"] and not supervisor.is_partitioned(session):
                     path = session.directory / f"forward-{item['strategy_id']}.sqlite"
                     with archive.connection(path, readonly=True) as db:
                         row = db.execute(
@@ -389,6 +484,11 @@ def daily_backup_locked(session, backup_dir, checkpoint_dir, *, runner=None):
                             row is not None and row[0] == old_head["hash"],
                             "daily_backup_divergent_head",
                         )
+            if supervisor.is_partitioned(session):
+                audit_report(
+                    session, report, runner=runner,
+                    trusted_floors=[item["checkpoint"] for item in saved["accounts"]],
+                )
         return receipt
     result = capture_locked(session, bundle, runner=runner)
     receipt = {
@@ -410,7 +510,8 @@ def daily_backup_locked(session, backup_dir, checkpoint_dir, *, runner=None):
 def validate_manifest(manifest):
     require(
         isinstance(manifest, dict)
-        and manifest.get("version") == 1
+        and type(manifest.get("version")) is int
+        and manifest["version"] in (1, 2)
         and manifest.get("mode") == "paper_recovery_bundle"
         and manifest.get("live_orders_enabled") is False
         and type(manifest.get("start_ms")) is int
@@ -429,10 +530,16 @@ def validate_manifest(manifest):
             isinstance(manifest.get(key), str) and supervisor.DIGEST.fullmatch(manifest[key]),
             "invalid_manifest_digest",
         )
+    partitioned = manifest["version"] == 2
+    require(
+        manifest.get("storage") == "partitioned" if partitioned else "storage" not in manifest,
+        "invalid_bundle_storage",
+    )
+    limit = MAX_MEMBERS if partitioned else MAX_V1_MEMBERS
     members = manifest["files"]
     require(
         isinstance(members, dict)
-        and 4 <= len(members) < MAX_MEMBERS
+        and 4 <= len(members) < limit
         and {"archive.sqlite", "template.json", "report.json"}.issubset(members),
         "invalid_bundle_members",
     )
@@ -440,9 +547,12 @@ def validate_manifest(manifest):
         require(
             name in ("archive.sqlite", "template.json", "report.json")
             or (
-                name.startswith("accounts/forward-")
-                and name.endswith(".sqlite")
-                and IDENTIFIER.fullmatch(name[len("accounts/forward-") : -len(".sqlite")])
+                PARTITION_MEMBER.fullmatch(name)
+                if partitioned else (
+                    name.startswith("accounts/forward-")
+                    and name.endswith(".sqlite")
+                    and IDENTIFIER.fullmatch(name[len("accounts/forward-") : -len(".sqlite")])
+                )
             ),
             "unsafe_bundle_member",
         )
@@ -494,25 +604,31 @@ def unpack(bundle, expected_sha256, staging):
             )
         require(sum(item.file_size for item in entries) <= MAX_BUNDLE, "backup_size_limit")
         with source.open("manifest.json") as handle:
-            copy_stream(handle, data / "manifest.json", 1024 * 1024)
+            copy_stream(handle, data / "manifest.json", MAX_MANIFEST)
         manifest = supervisor.load_json(data / "manifest.json")
         members = validate_manifest(manifest)
         require(set(names) == set(members) | {"manifest.json"}, "unexpected_zip_members")
         for name, member in members.items():
             require(source.getinfo(name).file_size == member["size"], "backup_member_size_mismatch")
+            (data / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with source.open(name) as handle:
                 copy_stream(handle, data / name, MAX_FILE, member)
     template = supervisor.load_json(data / "template.json")
+    report = supervisor.load_json(data / "report.json")
+    partitioned = manifest["version"] == 2
+    prepare_account_directories(data, template, partitioned)
     require(
-        set(members)
-        == {"archive.sqlite", "template.json", "report.json", *strategy_files(template)},
+        set(members) == expected_members(data, template, report, partitioned),
         "bundle_strategy_set_mismatch",
     )
     return data, manifest
 
 
 def verify_staged(data, manifest, binary, *, runner=None):
-    session = session_at(data, binary, manifest["start_ms"], manifest["max_failures"])
+    session = session_at(
+        data, binary, manifest["start_ms"], manifest["max_failures"],
+        partitioned=manifest["version"] == 2,
+    )
     report = supervisor.load_json(data / "report.json")
     require(
         report["session_sha256"] == manifest["session_sha256"]
@@ -551,9 +667,16 @@ def restore(bundle, expected_sha256, binary, destination, *, runner=None, clock=
         # never look ready to run. REVIEW.json is written only after full audit.
         for marker in ("archive.sqlite.STOP", "accounts.forward.STOP"):
             archive.reserve_file(destination / marker)
+        partitioned = manifest["version"] == 2
         for name, evidence in manifest["files"].items():
+            (destination / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             checked_copy(data / name, destination / name, MAX_FILE, evidence)
-        restored = session_at(destination, binary, manifest["start_ms"], manifest["max_failures"])
+        template = supervisor.load_json(destination / "template.json")
+        prepare_account_directories(destination, template, partitioned)
+        restored = session_at(
+            destination, binary, manifest["start_ms"], manifest["max_failures"],
+            partitioned=partitioned,
+        )
         audit_report(restored, report, archive_head=manifest["archive_head_sha256"], runner=runner)
         state = supervisor.new_state(restored)
         supervisor.publish(
@@ -576,8 +699,7 @@ def restore(bundle, expected_sha256, binary, destination, *, runner=None, clock=
             "operator_review_required": True,
         }
         write_json(destination / "REVIEW.json", review)
-        fsync_directory(destination / "accounts")
-        fsync_directory(destination)
+        fsync_tree_directories(destination)
         fsync_directory(destination.parent)
         return review
 
@@ -618,6 +740,7 @@ def add_session_arguments(parser):
     parser.add_argument("--session-dir", type=Path, required=True)
     parser.add_argument("--start-open-ms", type=int, required=True)
     parser.add_argument("--max-failures", type=int, default=3)
+    parser.add_argument("--partitioned", action="store_true")
 
 
 def cli_session(args):
@@ -628,6 +751,7 @@ def cli_session(args):
         args.template,
         args.start_open_ms,
         args.max_failures,
+        partitioned=args.partitioned,
     )
 
 

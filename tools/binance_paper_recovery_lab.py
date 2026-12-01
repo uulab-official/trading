@@ -58,7 +58,7 @@ class SyntheticFeed:
         return result
 
 
-def run(binary):
+def run(binary, *, partitioned=False):
     started = time.monotonic()
     fixture = ROOT / "apps/server/config/paper_forward_example.json"
     scenario = json.loads(fixture.read_text(encoding="utf-8"))["scenario"]
@@ -78,7 +78,9 @@ def run(binary):
         accounts.mkdir()
         recovery.write_json(template, {**scenario, "bars": []})
         archive.create(path, "DEMOUSDT", "1h", START)
-        session = supervisor.make_session(path, accounts, binary, template, START, 3)
+        session = supervisor.make_session(
+            path, accounts, binary, template, START, 3, partitioned=partitioned
+        )
         previous = None
         with (
             supervisor.owner(session) as lock_fd,
@@ -117,7 +119,7 @@ def run(binary):
         restored_dir = root / "restored"
         result = recovery.restore(bundle, digest, binary, restored_dir, clock=feed.clock)
         assert result["operator_review_required"]
-        restored = recovery.session_at(restored_dir, binary, START, 3)
+        restored = recovery.session_at(restored_dir, binary, START, 3, partitioned=partitioned)
         state = supervisor.read_state(restored)
         assert state["status"] == "halted" and state["last_report"] == previous
         assert restored.stop_path.is_file() and archive.stop_requested(restored.archive_path)
@@ -145,6 +147,7 @@ def run(binary):
             "mode": "synthetic_paper_recovery_lab",
             "live_orders_enabled": False,
             "bars": BARS,
+            "storage": "partitioned" if partitioned else "sqlite",
             "simulated_interval": "1h",
             "session_sha256": previous["session_sha256"],
             "accounts": previous["accounts"],
@@ -166,8 +169,9 @@ def run(binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--partitioned", action="store_true")
     args = parser.parse_args()
-    print(archive.canonical(run(args.binary.resolve(strict=True))))
+    print(archive.canonical(run(args.binary.resolve(strict=True), partitioned=args.partitioned)))
 
 
 if __name__ == "__main__":
