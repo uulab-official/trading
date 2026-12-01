@@ -58,3 +58,5 @@ Run network-free regression tests with:
 Real Testnet authentication, key permissions, completeness and
 independent broker ledger review remain required. No real or Testnet
 order has been sent by this tool.
+
+For exact before/after balance arithmetic, see [BINANCE_TESTNET_BALANCE_REVIEW.md](BINANCE_TESTNET_BALANCE_REVIEW.md).
