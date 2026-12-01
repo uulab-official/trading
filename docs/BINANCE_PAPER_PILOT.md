@@ -25,6 +25,16 @@ python tools/binance_public_archive.py init /private/paper/archive.sqlite \
   --symbol YOUR_SYMBOL --interval YOUR_INTERVAL --start-ms START_UTC_MS
 ```
 
+Before collecting any market data, run the following foreground command
+with `--preflight` instead of `--allow-public-collection`. It checks the
+explicit startup mode, paths (including orphaned SQLite sidecars), STOP
+markers, archive integrity, logical capacity and retained evidence chain
+on a resumed session. It creates no new session, worker, evidence or
+backup and performs no public request. Exit zero only means configuration
+checks passed; it does not reserve owner locks, establish network access,
+measure free disk space or authorize trading. The real run repeats the
+shared startup checks under both owner locks.
+
 Then use a single foreground command with the same explicit settings:
 
 ```sh

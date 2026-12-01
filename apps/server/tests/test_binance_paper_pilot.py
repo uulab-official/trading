@@ -92,6 +92,60 @@ class PilotTests(unittest.TestCase):
             )
         sync.assert_not_called()
 
+    def test_preflight_is_read_only_and_does_not_start_collection(self):
+        with (
+            patch.object(archive, "sync_once") as sync,
+            patch.object(supervisor, "IncrementalRunner") as runner,
+            patch.object(recovery, "daily_backup_locked") as backup,
+        ):
+            result = pilot.preflight(
+                self.session,
+                self.evidence,
+                self.backups,
+                self.checkpoints,
+                initialize=True,
+                clock=self.clock,
+            )
+        sync.assert_not_called()
+        runner.assert_not_called()
+        backup.assert_not_called()
+        self.assertTrue(result["configuration_checks_pass"])
+        self.assertFalse(result["startup_authorized"])
+        self.assertFalse(result["owner_locks_verified"])
+        self.assertFalse(result["safe_to_submit"])
+        self.assertEqual(result["start_mode"], "initialize")
+        self.assertFalse(self.evidence.exists())
+        self.assertFalse(self.session.state_path.exists())
+        self.assertFalse(self.session.lock_path.exists())
+        self.assertEqual(list(self.accounts.iterdir()), [])
+        self.assertEqual(list(self.checkpoints.iterdir()), [])
+
+    def test_preflight_refuses_reserved_paths_and_conflicting_start_flags(self):
+        for evidence, flags in (
+            (Path(f"{self.path}.STOP"), {"initialize": True}),
+            (self.evidence, {"initialize": True, "begin_evidence": True}),
+        ):
+            with self.assertRaises(ValueError):
+                pilot.preflight(
+                    self.session,
+                    evidence,
+                    self.backups,
+                    self.checkpoints,
+                    clock=self.clock,
+                    **flags,
+                )
+        Path(f"{self.evidence}-wal").touch()
+        with self.assertRaises(ValueError):
+            pilot.preflight(
+                self.session,
+                self.evidence,
+                self.backups,
+                self.checkpoints,
+                initialize=True,
+                clock=self.clock,
+            )
+        self.assertFalse(self.evidence.exists())
+
     def test_anchor_requires_contiguous_receipts_and_exact_evidence_head(self):
         directory = pilot.anchor_directory(self.session, self.checkpoints)
         directory.mkdir()

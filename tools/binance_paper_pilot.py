@@ -172,6 +172,83 @@ def outcome(session, capture_status, state, evidence=None):
     }
 
 
+def inspect_start(session, evidence, anchors, *, initialize, begin_evidence, clock):
+    """Shared read-only start checks; the real run repeats these under both locks."""
+    require(not (initialize and begin_evidence), "conflicting_pilot_start_flags")
+    state = supervisor.read_state(session)
+    require(state["status"] != "halted", "paper_session_halted")
+    require(not os.path.lexists(session.stop_path), "operator_stop")
+    require(not archive.stop_requested(session.archive_path), "archive_stopped")
+    if initialize:
+        require(
+            state["last_report"] is None and not any(session.directory.iterdir()),
+            "initialization_requires_empty_session",
+        )
+    else:
+        require(state["last_report"] is not None, "explicit_initialization_required")
+    exists = os.path.lexists(evidence)
+    require(exists == os.path.lexists(anchors), "incomplete_pilot_evidence_pair")
+    require(not (exists and (begin_evidence or initialize)), "pilot_evidence_already_exists")
+    capacity = None
+    if exists:
+        archive.existing_archive(evidence)
+        prior = latest_anchor(session, evidence, anchors, clock=clock)
+    else:
+        require(begin_evidence or initialize, "explicit_begin_evidence_required")
+        archive.new_archive_path(evidence)
+        capacity = initial_capacity(session, clock=clock)
+        prior = None
+    return state, prior, capacity
+
+
+def preflight(
+    session,
+    evidence,
+    backup_dir,
+    checkpoint_dir,
+    *,
+    initialize=False,
+    begin_evidence=False,
+    poll_seconds=300,
+    clock=archive.now_ms,
+):
+    """Inspect a proposed local PAPER startup without collecting or starting a worker."""
+    require(type(poll_seconds) is int and 60 <= poll_seconds <= 300, "invalid_pilot_poll_seconds")
+    evidence, _backups, anchors, _checkpoints = validate_paths(
+        session, evidence, backup_dir, checkpoint_dir
+    )
+    state, prior, capacity = inspect_start(
+        session, evidence, anchors, initialize=initialize, begin_evidence=begin_evidence, clock=clock
+    )
+    capture = archive.status(session.archive_path, clock=clock)
+    return {
+        "version": 1,
+        "mode": "local_paper_pilot_preflight",
+        "configuration_checks_pass": True,
+        "startup_authorized": False,
+        "live_orders_enabled": False,
+        "safe_to_submit": False,
+        "actual_broker_authentication_verified": False,
+        "owner_locks_verified": False,
+        "market_request_performed": False,
+        "storage": "partitioned" if supervisor.is_partitioned(session) else "sqlite",
+        "configuration_sha256": archive.digest(
+            "paper-pilot-operator-v1", soak.configuration(session)
+        ),
+        "symbol": capture["identity"]["symbol"],
+        "interval": capture["identity"]["interval"],
+        "archive_status": capture["status"],
+        "capture_current": capture["capture_current"],
+        "paper_status": state["status"],
+        "start_mode": (
+            "initialize" if initialize else "begin_evidence" if begin_evidence else "resume"
+        ),
+        "poll_seconds": poll_seconds,
+        "capacity_plan": capacity,
+        "retained_evidence": prior,
+    }
+
+
 def run_locked(
     session,
     evidence,
@@ -190,26 +267,9 @@ def run_locked(
     sleep=time.sleep,
 ):
     """Both existing owner locks must be held for this entire foreground run."""
-    state = supervisor.read_state(session)
-    require(state["status"] != "halted", "paper_session_halted")
-    require(not os.path.lexists(session.stop_path), "operator_stop")
-    require(not archive.stop_requested(session.archive_path), "archive_stopped")
-    if initialize:
-        require(
-            state["last_report"] is None and not any(session.directory.iterdir()),
-            "initialization_requires_empty_session",
-        )
-    else:
-        require(state["last_report"] is not None, "explicit_initialization_required")
-    exists = os.path.lexists(evidence)
-    require(exists == os.path.lexists(anchors), "incomplete_pilot_evidence_pair")
-    require(not (exists and (begin_evidence or initialize)), "pilot_evidence_already_exists")
-    if exists:
-        prior = latest_anchor(session, evidence, anchors, clock=clock)
-    else:
-        require(begin_evidence or initialize, "explicit_begin_evidence_required")
-        initial_capacity(session, clock=clock)
-        prior = None
+    state, prior, _capacity = inspect_start(
+        session, evidence, anchors, initialize=initialize, begin_evidence=begin_evidence, clock=clock
+    )
     last_backup_day = None
     while True:
         began = time.monotonic()
@@ -295,7 +355,7 @@ def run(
     fetch=archive.public_get,
     emit=None,
 ):
-    require(60 <= poll_seconds <= 300, "invalid_pilot_poll_seconds")
+    require(type(poll_seconds) is int and 60 <= poll_seconds <= 300, "invalid_pilot_poll_seconds")
     evidence, backups, anchors, checkpoints = validate_paths(
         session, evidence, backup_dir, checkpoint_dir
     )
@@ -329,7 +389,9 @@ def run(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--allow-public-collection", action="store_true", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--allow-public-collection", action="store_true")
+    mode.add_argument("--preflight", action="store_true")
     recovery.add_session_arguments(parser)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--backup-dir", type=Path, required=True)
@@ -340,8 +402,21 @@ def main(argv=None):
     parser.add_argument("--poll-seconds", type=int, default=300)
     args = parser.parse_args(argv)
     try:
+        session = recovery.cli_session(args)
+        if args.preflight:
+            result = preflight(
+                session,
+                args.evidence,
+                args.backup_dir,
+                args.checkpoint_dir,
+                initialize=args.initialize,
+                begin_evidence=args.begin_evidence,
+                poll_seconds=args.poll_seconds,
+            )
+            print(archive.canonical(result))
+            return 0
         result = run(
-            recovery.cli_session(args),
+            session,
             args.evidence,
             args.backup_dir,
             args.checkpoint_dir,
