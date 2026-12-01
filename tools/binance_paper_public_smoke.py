@@ -82,9 +82,7 @@ def run(binary, output):
     output = output.parent.resolve(strict=True) / output.name
     require(not os.path.lexists(output), "smoke_output_exists")
     cfg = research.TEMPLATE
-    require(
-        cfg["bars"] == [] and cfg["warmup_bars"] < WARMUP_SAMPLE_BARS, "invalid_smoke_template"
-    )
+    require(cfg["bars"] == [] and cfg["warmup_bars"] < WARMUP_SAMPLE_BARS, "invalid_smoke_template")
     with tempfile.TemporaryDirectory(prefix="actual-public-paper-smoke-") as temporary:
         root = Path(temporary)
         template = root / "template.json"
