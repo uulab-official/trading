@@ -152,7 +152,16 @@ class OperatorDashboardTests(unittest.TestCase):
 
     def test_capacity_exhaustion_takes_priority_over_risk_latch(self):
         self.report["replay"]["results"][0]["buys_halted"] = True
-        self.report["max_bar_count"] = self.report["input_bar_count"]
+        self.report["max_bar_count"] = 240
+        self.report["input_bar_count"] = 240
+        self.report["replay"]["evaluation_end_ms"] = self.session.start_ms + 240 * 60_000 - 1
+        self.now = self.session.start_ms + 240 * 60_000 + archive.CLOSE_GRACE_MS
+        self.capture.update(
+            count=240,
+            last_open_ms=self.now - archive.CLOSE_GRACE_MS - 60_000,
+            last_success_ms=self.now,
+        )
+        self.state.update(last_success_ms=self.now, updated_at_ms=self.now)
         data = self.snapshot()
         self.assertEqual(data["status"], "capacity_reached")
         self.assertTrue(data["strategies"][0]["buys_halted"])
