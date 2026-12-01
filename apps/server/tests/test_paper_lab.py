@@ -46,7 +46,12 @@ class PaperLabTests(unittest.TestCase):
         output = self.root / "run"
         with patch.dict(
             os.environ,
-            {"TOSS_ACCESS_TOKEN": "DO-NOT-PRINT-SECRET", "KIS_VTS_CANO": "DO-NOT-PRINT-ACCOUNT"},
+            {
+                "TOSS_ACCESS_TOKEN": "DO-NOT-PRINT-SECRET",
+                "KIS_VTS_CANO": "DO-NOT-PRINT-ACCOUNT",
+                "BINANCE_TESTNET_API_KEY": "DO-NOT-PRINT-TESTNET-KEY",
+                "BINANCE_TESTNET_API_SECRET": "DO-NOT-PRINT-TESTNET-SECRET",
+            },
         ):
             result = self.lab().run_lab(output, now=CLOCK)
         self.assertEqual("synthetic_paper_lab_verified", result["status"])
@@ -61,6 +66,11 @@ class PaperLabTests(unittest.TestCase):
         self.assertTrue(result["checks"])
         self.assertTrue(all(value is True for value in result["checks"].values()))
         self.assertEqual(result, json.loads((output / "summary.json").read_text()))
+        testnet = result["broker_readiness"]["capabilities"][-1]
+        self.assertEqual(testnet["id"], "binance_testnet_readonly")
+        self.assertIs(testnet["configuration_present"], True)
+        self.assertIs(testnet["authenticated"], False)
+        self.assertIn("Binance Spot Testnet 읽기 전용 조회", (output / "index.html").read_text())
 
         portfolios = json.loads((output / "portfolios.json").read_text())
         self.assertIsNone(portfolios["cross_portfolio_total"])
