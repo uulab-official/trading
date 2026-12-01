@@ -46,3 +46,7 @@ trust anchors. Actual profitability, historical trading filters, broker
 permissions, real fill costs, and continuous operation remain unproven.
 Even if all thresholds pass, operational_approval and safe_to_submit
 remain false. No new strategy is selected for actual trading.
+
+The research workflow uses a locked release build, reports the binary byte size,
+and emits identifier-shaped refusal codes for bounded diagnostics. The binary
+size ceiling stays at 128 MiB; no relaxed validation or strategy change.

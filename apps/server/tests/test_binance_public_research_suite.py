@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
@@ -89,6 +90,14 @@ class SuiteTests(unittest.TestCase):
             self.run_suite(changed)
         self.assertEqual(len(self.seen), 1)
         self.assertFalse((self.output / "suite-summary.json").exists())
+
+    def test_binary_size_refusal_happens_before_any_data_request(self):
+        with patch.object(suite, "MAX_BINARY_BYTES", 1):
+            with self.assertRaises(archive.ArchiveError) as caught:
+                self.run_suite()
+        self.assertEqual(caught.exception.reason, "research_binary_size")
+        self.assertEqual(self.seen, [])
+        self.assertFalse(self.output.exists())
 
     def test_wrong_policy_digest_and_existing_output_refuse_before_research(self):
         self.policy_sha = "0" * 64

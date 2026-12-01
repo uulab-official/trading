@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import os
+import re
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -152,6 +153,12 @@ def main(argv=None):
         return 0
     except KeyboardInterrupt:
         return 130
+    except archive.ArchiveError as error:
+        # Only expose fixed, identifier-shaped refusal codes, not URLs or payloads.
+        reason = str(error.reason)
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", reason):
+            reason = "unspecified_archive_refusal"
+        parser.exit(2, f"Public research suite refused ({reason}); preserve partial evidence.\n")
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         parser.exit(2, "Public research suite refused; preserve partial evidence.\n")
 
