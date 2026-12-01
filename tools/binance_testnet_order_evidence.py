@@ -46,8 +46,7 @@ def scope(lookups):
 def normalize_order(raw, lookup, observed_ms):
     require(isinstance(raw, dict), "invalid_terminal_order")
     require(
-        raw["symbol"] == lookup["symbol"]
-        and broker.integer(raw["orderId"]) == lookup["order_id"],
+        raw["symbol"] == lookup["symbol"] and broker.integer(raw["orderId"]) == lookup["order_id"],
         "order_identity_mismatch",
     )
     status = broker.enum(raw["status"], TERMINAL)
