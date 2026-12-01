@@ -42,6 +42,9 @@ later account changes caused the earlier balance delta. A validated blocked repo
 malformed inputs refuse publication. Output is private and exclusive,
 with only a digest and scoped result printed. Keep each input and output
 digest independently; do not put account evidence or keys in Git.
+The same bounded descriptor reader as the windowed collector rejects
+linked, nonregular or detected changing files before the offline review.
+Use a trusted local Unix directory.
 
 A zero residual does **not** establish complete history, atomic snapshots,
 authenticated evidence origin, correct account permissions, absence of

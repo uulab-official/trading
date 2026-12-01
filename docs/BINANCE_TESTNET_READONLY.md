@@ -49,12 +49,19 @@ fsynced and exclusively published. Keep its digest separately.
 ```sh
 python tools/binance_testnet_readonly.py compare \
   --expected /private/independently-reviewed-expected.json \
-  --expected-sha256 EXTERNALLY_RETAINED_SHA256 \
-  --observed /private/testnet-observed.json
+  --expected-sha256 EXTERNALLY_RETAINED_EXPECTED_SHA256 \
+  --observed /private/testnet-observed.json \
+  --observed-sha256 EXTERNALLY_RETAINED_OBSERVED_SHA256
 ```
 
-Compare a pinned canonical evidence baseline against a later observation
-from the same account and symbol/limit. Refuse invalid schema, changed
+Compare two independently digest-pinned canonical files from the same
+account and symbol/limit. Both external digests are now required by the
+CLI, a deliberate change from the previous single-digest interface.
+The shared bounded reader refuses hard links, final symlinks, special
+files and detected file identity/size/metadata changes around a descriptor
+read. It requires Unix no-follow/nonblocking open support. The result
+binds both verified digests; this is consistency, not broker authentication.
+The local directory must remain trusted. Refuse invalid schema, changed
 identity, overlapping/reversed times, clock regression and stale/future
 evidence. Compare all nonzero asset balances, the selected symbol's
 open orders, recent trades including fee denomination and account flags.

@@ -490,17 +490,56 @@ def compare(expected, observed, *, clock=now_ms, max_age_ms=120_000):
     }
 
 
-def read_snapshot(path, expected_hash=None):
+def evidence_file_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def read_evidence_bytes(path, expected_hash=None):
+    """Bounded descriptor read: refuse links, special files and changed identities."""
     path = Path(path)
+    if expected_hash is not None:
+        digest(expected_hash)
     info = path.lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe_snapshot_file")
-    with path.open("rb") as handle:
-        raw = handle.read(MAX_FILE + 1)
-    require(len(raw) <= MAX_FILE, "oversized_snapshot")
-    if expected_hash is not None:
+    require(0 < info.st_size <= MAX_FILE, "oversized_or_empty_snapshot")
+    require(
+        hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_NONBLOCK"),
+        "safe_evidence_open_unavailable",
+    )
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = os.fstat(descriptor)
+        identity = evidence_file_identity(info)
+        require(evidence_file_identity(opened) == identity, "snapshot_identity_changed")
+        raw = bytearray()
+        while len(raw) <= MAX_FILE:
+            block = os.read(descriptor, min(65536, MAX_FILE + 1 - len(raw)))
+            if not block:
+                break
+            raw.extend(block)
+        require(len(raw) == info.st_size, "snapshot_size_changed")
         require(
-            hashlib.sha256(raw).hexdigest() == digest(expected_hash), "snapshot_digest_mismatch"
+            evidence_file_identity(os.fstat(descriptor)) == identity
+            and evidence_file_identity(path.lstat()) == identity,
+            "snapshot_identity_changed",
         )
+    finally:
+        os.close(descriptor)
+    if expected_hash is not None:
+        require(hashlib.sha256(raw).hexdigest() == expected_hash, "snapshot_digest_mismatch")
+    return bytes(raw)
+
+
+def read_snapshot(path, expected_hash=None):
+    raw = read_evidence_bytes(path, expected_hash)
     result = validate_snapshot(decode(raw))
     require(canonical(result) == raw, "noncanonical_snapshot")
     return result
@@ -553,6 +592,7 @@ def main(argv=None):
     review.add_argument("--expected", required=True, type=Path)
     review.add_argument("--expected-sha256", required=True)
     review.add_argument("--observed", required=True, type=Path)
+    review.add_argument("--observed-sha256", required=True)
     review.add_argument("--max-age-ms", type=int, default=120_000)
     args = parser.parse_args(argv)
     try:
@@ -575,8 +615,13 @@ def main(argv=None):
             print(canonical(receipt).decode("ascii"))
             return 0
         expected = read_snapshot(args.expected, args.expected_sha256)
-        observed = read_snapshot(args.observed)
+        observed = read_snapshot(args.observed, args.observed_sha256)
         report = compare(expected, observed, max_age_ms=args.max_age_ms)
+        report.update(
+            expected_sha256=args.expected_sha256,
+            observed_sha256=args.observed_sha256,
+            input_digests_verified=True,
+        )
         print(canonical(report).decode("ascii"))
         return 0 if report["scope_matches"] else 2
     except Exception:
