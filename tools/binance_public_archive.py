@@ -399,6 +399,27 @@ def sync_once(path, *, fetch=public_get, clock=now_ms, pages=3, page_size=1000):
         return status
 
 
+def capture_is_current(path, cfg, meta, last, now, max_age_ms):
+    """A provider-closed bar must also be closed on the local UTC clock.
+
+    A tolerated clock offset may otherwise make a still-forming local bar
+    appear current. Both status and forward export use this same predicate.
+    """
+    require(type(now) is int and now > 0, "invalid_clock")
+    step = INTERVALS[cfg["interval"]]
+    current_target = (now - CLOSE_GRACE_MS) // step * step - step
+    return (
+        meta["status"] == "caught_up"
+        and not stop_requested(path)
+        and meta["last_success_ms"] is not None
+        and 0 <= now - meta["last_success_ms"] <= max_age_ms
+        and meta["server_ms"] is not None
+        and meta["server_ms"] <= now + MAX_CLOCK_SKEW_MS
+        and last is not None
+        and last[0] == current_target
+    )
+
+
 def status(path, *, clock=now_ms, max_age_ms=180_000, expected_head=None):
     require(type(max_age_ms) is int and 1_000 <= max_age_ms <= 86_400_000, "invalid_age")
     path = existing_archive(path)
@@ -408,17 +429,8 @@ def status(path, *, clock=now_ms, max_age_ms=180_000, expected_head=None):
         if expected_head is not None:
             require(meta["head"] == expected_head, "external_checkpoint_mismatch")
         now = clock()
+        ready = capture_is_current(path, cfg, meta, last, now, max_age_ms)
         age = None if meta["last_success_ms"] is None else now - meta["last_success_ms"]
-        step = INTERVALS[cfg["interval"]]
-        current_target = (now - CLOSE_GRACE_MS) // step * step - step
-        ready = (
-            meta["status"] == "caught_up"
-            and not stop_requested(path)
-            and age is not None
-            and 0 <= age <= max_age_ms
-            and last is not None
-            and last[0] >= current_target
-        )
         return {
             "mode": "public_history_only",
             "live_orders_enabled": False,
@@ -607,17 +619,9 @@ def export_forward(
             saved = db.execute("SELECT hash FROM bars WHERE open_ms=?", (stamp,)).fetchone()
             require(saved is not None and saved[0] == head, "archive_prefix_mismatch")
         now = clock()
-        require(type(now) is int and now > 0, "invalid_clock")
         step = INTERVALS[cfg["interval"]]
-        current_target = (now - CLOSE_GRACE_MS) // step * step - step
         require(
-            meta["status"] == "caught_up"
-            and not stop_requested(path)
-            and meta["last_success_ms"] is not None
-            and 0 <= now - meta["last_success_ms"] <= max_age_ms
-            and last is not None
-            and last[0] >= current_target
-            and last[1] <= now + MAX_CLOCK_SKEW_MS,
+            capture_is_current(path, cfg, meta, last, now, max_age_ms),
             "capture_not_current",
         )
         require(

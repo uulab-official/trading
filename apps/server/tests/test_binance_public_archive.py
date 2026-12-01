@@ -132,6 +132,35 @@ class BinanceArchiveTests(unittest.TestCase):
         self.assertEqual(self.run_sync(), "halted")
         self.assertEqual(self.state()["count"], 0)
 
+    def test_provider_ahead_within_skew_cannot_advance_local_paper(self):
+        # Provider time is accepted for collection, but local UTC has
+        # not yet reached the final bar close plus the required grace.
+        local = self.feed.clock() - 3000
+        self.assertEqual(
+            archive.sync_once(self.path, fetch=self.feed.fetch, clock=lambda: local),
+            "caught_up",
+        )
+        state = archive.status(self.path, clock=lambda: local)
+        self.assertEqual(state["count"], 5)
+        self.assertFalse(state["capture_current"])
+        template = self.forward_template()
+        with self.assertRaises(archive.ArchiveError):
+            archive.export_forward(self.path, START, template, clock=lambda: local)
+        self.assertTrue(self.state()["capture_current"])
+        result = archive.export_forward(self.path, START, template, clock=self.feed.clock)
+        self.assertEqual(len(result["scenario"]["bars"]), 5)
+        self.assertEqual(result["archive_head_sha256"], state["head_sha256"])
+
+    def test_invalid_observation_clocks_are_refused_consistently(self):
+        self.run_sync()
+        template = self.forward_template()
+        for bad in (None, True, -1, 0, float(self.feed.clock())):
+            with self.subTest(clock=bad):
+                with self.assertRaises(archive.ArchiveError):
+                    archive.status(self.path, clock=lambda: bad)
+                with self.assertRaises(archive.ArchiveError):
+                    archive.export_forward(self.path, START, template, clock=lambda: bad)
+
     def test_saved_row_tampering_and_external_head_mismatch_refused(self):
         self.run_sync()
         with self.assertRaises(archive.ArchiveError):

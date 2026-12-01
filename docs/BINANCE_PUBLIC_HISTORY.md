@@ -110,5 +110,10 @@ Official protocol: https://developers.binance.com/en/docs/catalog/core-trading-s
 Use `forward-export --start-open-ms ... --template ...` to generate a Rust
 paper-forward envelope rather than a sliding backtest window. Current,
 caught-up capture is required; stale/STOP/halted/oversized sessions fail closed.
+Status and forward export use the same local UTC freshness predicate.
+Even within the permitted provider clock skew, a provider-closed bar that
+has not reached its local close plus grace cannot be used in the current
+paper input. The archived bar remains unchanged while current status is
+refused; the next observation can become current once local time catches up.
 The exported source ID pins the archive configuration; no market unit rules
 are inferred. See [RUST_PAPER_FORWARD.md](RUST_PAPER_FORWARD.md).
