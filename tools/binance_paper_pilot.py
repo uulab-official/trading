@@ -10,6 +10,7 @@ import re
 import sqlite3
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -151,6 +152,7 @@ def outcome(session, capture_status, state, evidence=None):
         "paper_status": state["status"],
         "paper_reason": state["reason"],
         "evidence": evidence,
+        "sample_receipt_published": evidence is not None,
         "sampled_window_complete": bool(
             state["status"] == "paper_current" and evidence and evidence["sampled_window_complete"]
         ),
@@ -198,7 +200,9 @@ def run_locked(
     last_backup_day = None
     while True:
         began = time.monotonic()
-        # Check the retained anchor before collecting any additional market data.
+        # Check the retained anchor and pinned executable before collecting
+        # any additional market data.
+        require(anchors == anchor_directory(session, checkpoint_dir), "pilot_configuration_changed")
         if prior is not None:
             checked = soak.report(
                 session, evidence, expected_head=prior["head_sha256"], clock=clock
@@ -211,11 +215,16 @@ def run_locked(
                 == anchor_record(session, checked),
                 "pilot_anchor_mismatch",
             )
-        capture_status = archive.sync_once(session.archive_path, fetch=fetch, clock=clock)
-        if capture_status == "halted":
-            state = supervisor.publish(session, state, "halted", "public_archive_halted", clock)
-        elif capture_status == "caught_up" or not initialize:
-            state = supervisor.cycle(session, initialize=initialize, runner=runner, clock=clock)
+        try:
+            capture_status = archive.sync_once(session.archive_path, fetch=fetch, clock=clock)
+            if capture_status == "halted":
+                state = supervisor.publish(session, state, "halted", "public_archive_halted", clock)
+            elif capture_status == "caught_up" or not initialize:
+                state = supervisor.cycle(session, initialize=initialize, runner=runner, clock=clock)
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+            state = supervisor.read_state(session)
+            supervisor.publish(session, state, "halted", "pilot_cycle_refused", clock)
+            raise
         # A new account may only initialize on a complete current archive.
         if initialize and state["last_report"] is None:
             result = outcome(session, capture_status, state)
@@ -233,7 +242,17 @@ def run_locked(
                     prior = new_evidence(session, evidence, anchors, clock=clock)
             if prior is not None:
                 prior = sample_and_anchor(session, evidence, anchors, prior, clock=clock)
-        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):
+        except (
+            OSError,
+            ValueError,
+            sqlite3.Error,
+            KeyError,
+            TypeError,
+            RuntimeError,
+            IndexError,
+            AttributeError,
+            zipfile.BadZipFile,
+        ):
             # Keep both journals, the last successful report and all risk
             # latches. No automatic retry after ambiguous evidence publication.
             supervisor.publish(
