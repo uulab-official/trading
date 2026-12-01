@@ -64,11 +64,19 @@ def committed_members(directory, expected):
             require(
                 isinstance(descriptor, dict)
                 and set(descriptor)
-                == {"first_sequence", "last_sequence", "previous_hash", "last_hash", "bytes", "sha256"}
+                == {
+                    "first_sequence",
+                    "last_sequence",
+                    "previous_hash",
+                    "last_hash",
+                    "bytes",
+                    "sha256",
+                }
                 and record["first_seq"] == descriptor["first_sequence"] == first
                 and descriptor["last_sequence"] == first + SEGMENT_EVENTS - 1
                 and all(
-                    isinstance(descriptor[key], str) and supervisor.DIGEST.fullmatch(descriptor[key])
+                    isinstance(descriptor[key], str)
+                    and supervisor.DIGEST.fullmatch(descriptor[key])
                     for key in ("previous_hash", "last_hash", "sha256")
                 )
                 and (previous is None or previous == descriptor["previous_hash"])
@@ -93,7 +101,9 @@ def committed_members(directory, expected):
                 "partition_tail_head_mismatch",
             )
             previous = row["event_hash"]
-        require(sequence == 0 or previous == expected["head"]["hash"], "partition_tail_head_mismatch")
+        require(
+            sequence == 0 or previous == expected["head"]["hash"], "partition_tail_head_mismatch"
+        )
     return members
 
 

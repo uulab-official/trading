@@ -81,9 +81,7 @@ def report_rows(session, report, identity):
     )
     session_id = checked_digest(report["session_sha256"])
     checked_digest(report["archive_head_sha256"])
-    count = integer(
-        report["input_bar_count"], minimum=2, maximum=supervisor.bar_capacity(session)
-    )
+    count = integer(report["input_bar_count"], minimum=2, maximum=supervisor.bar_capacity(session))
     bar_limit = integer(
         report["max_bar_count"], minimum=count, maximum=supervisor.bar_capacity(session)
     )

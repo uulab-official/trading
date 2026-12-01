@@ -136,7 +136,8 @@ def partition_checkpoints(template, report):
     roots = partition_roots(template)
     accounts = report["accounts"]
     require(
-        [item["strategy_id"] for item in accounts] == [item["id"] for item in template["strategies"]],
+        [item["strategy_id"] for item in accounts]
+        == [item["id"] for item in template["strategies"]],
         "partition_strategy_set_mismatch",
     )
     return list(zip(roots, (item["checkpoint"] for item in accounts)))
@@ -235,7 +236,9 @@ def historical_envelope(session, report, archive_head=None):
             "scenario": archive.scenario_from_template(cfg, bars, session.template),
             "trusted_checkpoints": [item["checkpoint"] for item in report["accounts"]],
         }
-        supervisor.verify_report(envelope, report, None, partitioned=supervisor.is_partitioned(session))
+        supervisor.verify_report(
+            envelope, report, None, partitioned=supervisor.is_partitioned(session)
+        )
         return envelope, meta["head"]
 
 
@@ -352,8 +355,10 @@ def capture_locked(session, destination, *, runner=None):
         }
         if partitioned:
             manifest["storage"] = "partitioned"
-        require(sum(item["size"] for item in manifest["files"].values()) <= MAX_BUNDLE,
-                "backup_size_limit")
+        require(
+            sum(item["size"] for item in manifest["files"].values()) <= MAX_BUNDLE,
+            "backup_size_limit",
+        )
         write_json(staging / "manifest.json", manifest)
         evidence = pack(staging, destination)
         return {
@@ -473,7 +478,9 @@ def daily_backup_locked(session, backup_dir, checkpoint_dir, *, runner=None):
                     ),
                     "daily_backup_divergent_head",
                 )
-                if old_head["sequence"] < new_head["sequence"] and not supervisor.is_partitioned(session):
+                if old_head["sequence"] < new_head["sequence"] and not supervisor.is_partitioned(
+                    session
+                ):
                     path = session.directory / f"forward-{item['strategy_id']}.sqlite"
                     with archive.connection(path, readonly=True) as db:
                         row = db.execute(
@@ -486,7 +493,9 @@ def daily_backup_locked(session, backup_dir, checkpoint_dir, *, runner=None):
                         )
             if supervisor.is_partitioned(session):
                 audit_report(
-                    session, report, runner=runner,
+                    session,
+                    report,
+                    runner=runner,
                     trusted_floors=[item["checkpoint"] for item in saved["accounts"]],
                 )
         return receipt
@@ -548,7 +557,8 @@ def validate_manifest(manifest):
             name in ("archive.sqlite", "template.json", "report.json")
             or (
                 PARTITION_MEMBER.fullmatch(name)
-                if partitioned else (
+                if partitioned
+                else (
                     name.startswith("accounts/forward-")
                     and name.endswith(".sqlite")
                     and IDENTIFIER.fullmatch(name[len("accounts/forward-") : -len(".sqlite")])
@@ -626,7 +636,10 @@ def unpack(bundle, expected_sha256, staging):
 
 def verify_staged(data, manifest, binary, *, runner=None):
     session = session_at(
-        data, binary, manifest["start_ms"], manifest["max_failures"],
+        data,
+        binary,
+        manifest["start_ms"],
+        manifest["max_failures"],
         partitioned=manifest["version"] == 2,
     )
     report = supervisor.load_json(data / "report.json")
@@ -674,7 +687,10 @@ def restore(bundle, expected_sha256, binary, destination, *, runner=None, clock=
         template = supervisor.load_json(destination / "template.json")
         prepare_account_directories(destination, template, partitioned)
         restored = session_at(
-            destination, binary, manifest["start_ms"], manifest["max_failures"],
+            destination,
+            binary,
+            manifest["start_ms"],
+            manifest["max_failures"],
             partitioned=partitioned,
         )
         audit_report(restored, report, archive_head=manifest["archive_head_sha256"], runner=runner)

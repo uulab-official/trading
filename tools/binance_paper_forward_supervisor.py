@@ -123,7 +123,9 @@ def make_session(
     template = archive.read_template(template_path)
     require(isinstance(template, dict), "invalid_template")
     require(type(partitioned) is bool, "invalid_forward_storage")
-    session = Session(archive_path, directory, binary, template, start_ms, max_failures, partitioned)
+    session = Session(
+        archive_path, directory, binary, template, start_ms, max_failures, partitioned
+    )
     inputs = [archive_path, binary, template_path]
     reserved = [session.state_path, session.lock_path, session.stop_path]
     for item in inputs:

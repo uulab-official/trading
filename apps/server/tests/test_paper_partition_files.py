@@ -38,9 +38,7 @@ class PartitionFilesTests(unittest.TestCase):
         self.catalog = self.directory / "catalog.sqlite"
         with sqlite3.connect(self.catalog) as db:
             db.execute("CREATE TABLE partition_meta (id, version, ledger_id, head_seq, head_hash)")
-            db.execute(
-                "INSERT INTO partition_meta VALUES (1, 1, 'account', 1025, ?)", ("c" * 64,)
-            )
+            db.execute("INSERT INTO partition_meta VALUES (1, 1, 'account', 1025, ?)", ("c" * 64,))
             db.execute("CREATE TABLE partition_segments (first_seq, descriptor)")
             db.execute(
                 "INSERT INTO partition_segments VALUES (1, ?)", (json.dumps(self.descriptor),)
