@@ -21,6 +21,7 @@ START = date(2025, 4, 24)
 DEVELOPMENT_DAYS = 21
 HOLDOUT_DAYS = 7
 HOLDOUT_BARS = HOLDOUT_DAYS * 24
+FOLLOWUP_STARTS = tuple(START + timedelta(days=28 * i) for i in range(1, 4))
 
 
 def template():
@@ -34,7 +35,16 @@ def template():
     return candidate
 
 
-def run(binary, output, policy_path, policy_sha256, *, downloader=history.download_day):
+def run(
+    binary,
+    output,
+    policy_path,
+    policy_sha256,
+    *,
+    downloader=history.download_day,
+    start=START,
+):
+    study.require(start in (START, *FOLLOWUP_STARTS), "unsupported_channel_window")
     binary = Path(binary).resolve(strict=True)
     study.require(binary.is_file() and os.access(binary, os.X_OK), "invalid_research_binary")
     output = Path(output)
@@ -47,7 +57,7 @@ def run(binary, output, policy_path, policy_sha256, *, downloader=history.downlo
     )
     binary_sha = suite.executable_digest(binary)
     candidate = template()
-    holdout_day = START + timedelta(days=DEVELOPMENT_DAYS)
+    holdout_day = start + timedelta(days=DEVELOPMENT_DAYS)
     output.mkdir(mode=0o700)
     receipts = output / "receipts"
     receipts.mkdir(mode=0o700)
@@ -61,7 +71,7 @@ def run(binary, output, policy_path, policy_sha256, *, downloader=history.downlo
             "template_sha256": template_sha,
             "binary_sha256": binary_sha,
             "policy_file_sha256": policy_sha256,
-            "development_start": START.isoformat(),
+            "development_start": start.isoformat(),
             "development_days": DEVELOPMENT_DAYS,
             "holdout_date": holdout_day.isoformat(),
             "holdout_days": HOLDOUT_DAYS,
@@ -88,7 +98,7 @@ def run(binary, output, policy_path, policy_sha256, *, downloader=history.downlo
             sha,
             raw,
             candidate,
-            start_open_ms=history.midnight(START),
+            start_open_ms=history.midnight(start),
             count=len(days) * 24,
         )
         return data, sha
@@ -98,7 +108,7 @@ def run(binary, output, policy_path, policy_sha256, *, downloader=history.downlo
         raw = root / "raw"
         raw.mkdir(mode=0o700)
         days = [
-            study.collect_day(START + timedelta(days=i), raw, receipts, downloader=downloader)
+            study.collect_day(start + timedelta(days=i), raw, receipts, downloader=downloader)
             for i in range(DEVELOPMENT_DAYS)
         ]
         development, development_sha = envelope(raw, days, "development")
@@ -255,6 +265,115 @@ def run(binary, output, policy_path, policy_sha256, *, downloader=history.downlo
         return result
 
 
+def run_followup(binary, output, policy_path, policy_sha256, *, study_runner=None):
+    """All fixed later windows must complete; never promote a historical candidate."""
+    binary = Path(binary).resolve(strict=True)
+    study.require(binary.is_file() and os.access(binary, os.X_OK), "invalid_research_binary")
+    output = Path(output)
+    output = output.parent.resolve(strict=True) / output.name
+    study.require(not os.path.lexists(output), "research_output_exists")
+    policy = gate.validate_policy(gate.read_pinned(policy_path, policy_sha256))
+    study.require(
+        policy["symbol"] == study.SYMBOL and policy["interval"] == study.INTERVAL,
+        "study_policy_market_mismatch",
+    )
+    binary_sha = suite.executable_digest(binary)
+    candidate = template()
+    template_sha = history.sha256(archive.canonical(candidate).encode("ascii"))
+    dates = [
+        {
+            "development_start": start.isoformat(),
+            "holdout_date": (start + timedelta(days=DEVELOPMENT_DAYS)).isoformat(),
+            "development_days": DEVELOPMENT_DAYS,
+            "holdout_days": HOLDOUT_DAYS,
+        }
+        for start in FOLLOWUP_STARTS
+    ]
+    output.mkdir(mode=0o700)
+    plan_sha = study.publish(
+        output / "suite-plan.json",
+        {
+            "version": 1,
+            "mode": "fixed_channel_followup_plan",
+            "live_orders_enabled": False,
+            "safe_to_submit": False,
+            "template_sha256": template_sha,
+            "binary_sha256": binary_sha,
+            "policy_file_sha256": policy_sha256,
+            "policy": policy,
+            "windows": dates,
+            "train_bars": study.TRAIN_BARS,
+            "walk_forward_test_bars": study.TEST_BARS,
+            "min_train_fills": 1,
+            "max_train_drawdown_bps": 1000,
+        },
+    )
+    history.sync_directory(output)
+    print(f"Frozen followup suite SHA-256: {plan_sha}", flush=True)
+    runner = study_runner or run
+    windows = []
+    summaries = []
+    for index, start in enumerate(FOLLOWUP_STARTS):
+        study.require(suite.executable_digest(binary) == binary_sha, "research_binary_changed")
+        directory = output / f"window-{index + 1}"
+        result = runner(binary, directory, policy_path, policy_sha256, start=start)
+        result_path = directory / "result.json"
+        result_sha = history.sha256(history.read_regular(result_path, gate.MAX_FILE))
+        retained = gate.read_pinned(result_path, result_sha)
+        summary_path = directory / "summary.json"
+        summary_sha = history.sha256(history.read_regular(summary_path, gate.MAX_FILE))
+        summary = gate.read_pinned(summary_path, summary_sha)
+        study.require(
+            retained == result
+            and retained["mode"] == "exploratory_channel_paper_result"
+            and retained["live_orders_enabled"] is False
+            and retained["safe_to_submit"] is False
+            and retained["operational_approval"] is False
+            and retained["summary"] == summary
+            and summary["template_sha256"] == template_sha
+            and summary["holdout_date"] == dates[index]["holdout_date"]
+            and summary["development_days"] == DEVELOPMENT_DAYS
+            and summary["holdout_days"] == HOLDOUT_DAYS
+            and summary["total_bars"] == (DEVELOPMENT_DAYS + HOLDOUT_DAYS) * 24
+            and [row["id"] for row in retained["training_candidates"]]
+            == [row["id"] for row in candidate["strategies"]]
+            and retained["review"] == gate.review(policy, [summary]),
+            "channel_followup_evidence_mismatch",
+        )
+        summaries.append(summary)
+        windows.append(
+            {
+                **dates[index],
+                "result_sha256": result_sha,
+                "summary_sha256": summary_sha,
+                "training_candidates": retained["training_candidates"],
+                "summary": summary,
+            }
+        )
+    study.require(suite.executable_digest(binary) == binary_sha, "research_binary_changed")
+    study.require(gate.read_pinned(policy_path, policy_sha256) == policy, "research_policy_changed")
+    result = {
+        "version": 1,
+        "mode": "fixed_channel_followup_result",
+        "live_orders_enabled": False,
+        "safe_to_submit": False,
+        "operational_approval": False,
+        "automatic_strategy_promotion": False,
+        "statistical_independence_proven": False,
+        "suite_plan_sha256": plan_sha,
+        "template_sha256": template_sha,
+        "binary_sha256": binary_sha,
+        "policy_file_sha256": policy_sha256,
+        "total_bars": sum(summary["total_bars"] for summary in summaries),
+        "windows": windows,
+        "review": gate.review(policy, summaries),
+    }
+    study.publish(output / "suite-summary.json", result)
+    history.sync_directory(output)
+    history.sync_directory(output.parent)
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allow-public-download", action="store_true", required=True)
@@ -262,9 +381,11 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--expected-policy-sha256", required=True)
+    parser.add_argument("--three-window-followup", action="store_true")
     args = parser.parse_args(argv)
     try:
-        result = run(args.binary, args.output, args.policy, args.expected_policy_sha256)
+        runner = run_followup if args.three_window_followup else run
+        result = runner(args.binary, args.output, args.policy, args.expected_policy_sha256)
         print(archive.canonical(result))
         return 0
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):

@@ -16,7 +16,7 @@ permissions:
 jobs:
   public-channel-study:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@v5.1.0
       with:
@@ -28,12 +28,12 @@ jobs:
       run: |
         rustup toolchain install 1.99.0 --profile minimal
         cargo +1.99.0 build --release --locked --manifest-path apps/server/Cargo.toml
-    - name: Screen fixed candidate set on a later historical window
+    - name: Screen the fixed candidate set across three later historical windows
       run: |
         policy=apps/server/config/paper_research_review_example.json
         policy_sha=$(sha256sum "$policy" | cut -d' ' -f1)
-        python tools/binance_breakout_research.py --allow-public-download --binary apps/server/target/release/trading-server --output breakout-study-evidence --policy "$policy" --expected-policy-sha256 "$policy_sha"
-        python -c 'import json; r=json.load(open("breakout-study-evidence/result.json")); assert r["summary"]["total_bars"] == 672 and len(r["training_candidates"]) == 3 and r["review"]["decision"] == "blocked" and r["safe_to_submit"] is False'
+        python tools/binance_breakout_research.py --allow-public-download --binary apps/server/target/release/trading-server --output breakout-study-evidence --three-window-followup --policy "$policy" --expected-policy-sha256 "$policy_sha"
+        python -c 'import json; r=json.load(open("breakout-study-evidence/suite-summary.json")); assert r["total_bars"] == 2016 and len(r["windows"]) == 3 and r["review"]["studies"] == 3 and r["safe_to_submit"] is False and r["operational_approval"] is False'
     - name: Preserve derived evidence
       if: always()
       uses: actions/upload-artifact@v7.0.2

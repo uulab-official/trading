@@ -49,3 +49,29 @@ remains BLOCKED. No reserved-period performance is claimed for the
 unselected channel or MA candidate. These are historical simulated
 results, not actual broker fills, and this one exploratory study is
 not independent confirmation or permission to deploy.
+
+## Three-window chronological follow-up
+
+The original 28-day trial remains available unchanged. The optional
+`--three-window-followup` profile fixes three later, nonoverlapping
+28-day intervals, using the same three strategy definitions, cost and
+risk assumptions, training and rolling evaluation rules, and review policy.
+
+| Development (UTC) | Reserved holdout (UTC) |
+|---|---|
+| 2025-05-22 to 2025-06-11 | 2025-06-12 to 2025-06-18 |
+| 2025-06-19 to 2025-07-09 | 2025-07-10 to 2025-07-16 |
+| 2025-07-17 to 2025-08-06 | 2025-08-07 to 2025-08-13 |
+
+This is 2,016 additional hourly bars. Pin the full date schedule, binary,
+template and review policy before downloading the first day. Every window
+freezes its development-selected candidate before accessing reserved data.
+All windows must complete, including negative findings; each retained
+result and summary is checked against the requested identity and policy.
+An incomplete or inconsistent study must not publish a full suite result.
+The common review gate checks consistency of the frozen candidate,
+minimum study count, return, drawdown and fill thresholds. It does not
+relax those thresholds if a strategy fails. This fixed follow-up uses
+historical public data, not a prospectively unseen live sample, and
+nonoverlap does not establish statistical independence. The new profile
+does not change the strategy or approve trading.
