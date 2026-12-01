@@ -383,7 +383,7 @@ def audit(db, cfg, *, expected_heads=None):
         (MAX_PAYLOAD, MAX_SAMPLES + 1),
     ):
         seq = coverage.count + 1
-        require(seq <= MAX_SAMPLES and row["seq"] == seq, "soak_sequence_gap")
+        require(seq <= meta["count"] and row["seq"] == seq, "soak_sequence_gap")
         require(isinstance(row["payload"], str), "oversized_soak_sample")
         sample = valid_sample(
             cfg, json.loads(row["payload"], object_pairs_hook=archive.unique_object)
