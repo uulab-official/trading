@@ -1,0 +1,44 @@
+name: Exploratory public channel paper study
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - apps/server/src/strategy/donchian.rs
+      - apps/server/src/core/paper_sim.rs
+      - tools/binance_breakout_research.py
+      - .github/workflows/public_breakout_study.yml
+
+permissions:
+  contents: read
+
+jobs:
+  public-channel-study:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v5.1.0
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6.3.0
+      with:
+        python-version: '3.11'
+    - name: Build locked paper executable
+      run: |
+        rustup toolchain install 1.99.0 --profile minimal
+        cargo +1.99.0 build --release --locked --manifest-path apps/server/Cargo.toml
+    - name: Screen fixed candidate set on a later historical window
+      run: |
+        policy=apps/server/config/paper_research_review_example.json
+        policy_sha=$(sha256sum "$policy" | cut -d' ' -f1)
+        python tools/binance_breakout_research.py --allow-public-download --binary apps/server/target/release/trading-server --output breakout-study-evidence --policy "$policy" --expected-policy-sha256 "$policy_sha"
+        python -c 'import json; r=json.load(open("breakout-study-evidence/result.json")); assert r["summary"]["total_bars"] == 672 and len(r["training_candidates"]) == 3 and r["review"]["decision"] == "blocked" and r["safe_to_submit"] is False'
+    - name: Preserve derived evidence
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: channel-paper-evidence-${{ github.run_attempt }}
+        path: breakout-study-evidence/
+        if-no-files-found: warn
+        retention-days: 14
