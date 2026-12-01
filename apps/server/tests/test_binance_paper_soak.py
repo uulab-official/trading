@@ -154,7 +154,11 @@ class SoakTests(unittest.TestCase):
         calls = len(self.deep_requests)
         with self.assertRaisesRegex(supervisor.SupervisorError, "external_soak_head_mismatch"):
             soak.sample(
-                self.session, self.path, collector=self.collect, clock=self.clock, expected_head=genesis
+                self.session,
+                self.path,
+                collector=self.collect,
+                clock=self.clock,
+                expected_head=genesis,
             )
         self.assertEqual(len(self.deep_requests), calls)
         report = soak.report(self.session, self.path, expected_head=first, clock=self.clock)
