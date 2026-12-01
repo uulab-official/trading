@@ -172,6 +172,13 @@ def outcome(session, capture_status, state, evidence=None):
     }
 
 
+def require_unfinished_evidence(report, *, clock=archive.now_ms):
+    """Do not collect into a completed or future-dated pilot journal."""
+    last = report["last_sample_ms"]
+    require(last is None or last <= clock(), "pilot_evidence_clock_regressed")
+    require(report["historical_sampled_window_complete"] is False, "pilot_window_already_complete")
+
+
 def inspect_start(session, evidence, anchors, *, initialize, begin_evidence, clock):
     """Shared read-only start checks; the real run repeats these under both locks."""
     require(not (initialize and begin_evidence), "conflicting_pilot_start_flags")
@@ -196,6 +203,7 @@ def inspect_start(session, evidence, anchors, *, initialize, begin_evidence, clo
     if exists:
         archive.existing_archive(evidence)
         prior = latest_anchor(session, evidence, anchors, clock=clock)
+        require_unfinished_evidence(prior, clock=clock)
     else:
         require(begin_evidence or initialize, "explicit_begin_evidence_required")
         archive.new_archive_path(evidence)
@@ -286,19 +294,36 @@ def run_locked(
     last_backup_day = None
     while True:
         began = time.monotonic()
-        # Check the retained anchor and pinned executable before collecting
-        # any additional market data.
-        require(anchors == anchor_directory(session, checkpoint_dir), "pilot_configuration_changed")
-        if prior is not None:
-            checked = soak.report(
-                session, evidence, expected_head=prior["head_sha256"], clock=clock
-            )
+        # Stop before a public request, even if a STOP appeared during sleep.
+        if os.path.lexists(session.stop_path) or archive.stop_requested(session.archive_path):
+            state = supervisor.publish(session, state, "halted", "operator_stop", clock)
+            result = outcome(session, "not_collected", state, prior)
+            if emit is not None:
+                emit(result)
+            return result
+        # A failed pre-cycle verification must not leave a healthy heartbeat.
+        try:
             require(
-                checked["samples"] == prior["samples"]
-                and supervisor.load_json(supervisor.regular(anchor_path(anchors, prior["samples"])))
-                == anchor_record(session, checked),
-                "pilot_anchor_mismatch",
+                anchors == anchor_directory(session, checkpoint_dir), "pilot_configuration_changed"
             )
+            if prior is not None:
+                checked = soak.report(
+                    session, evidence, expected_head=prior["head_sha256"], clock=clock
+                )
+                require(
+                    checked["samples"] == prior["samples"]
+                    and supervisor.load_json(
+                        supervisor.regular(anchor_path(anchors, prior["samples"]))
+                    )
+                    == anchor_record(session, checked),
+                    "pilot_anchor_mismatch",
+                )
+                require_unfinished_evidence(checked, clock=clock)
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+            state = supervisor.read_state(session)
+            if state["status"] != "halted":
+                supervisor.publish(session, state, "halted", "pilot_precycle_refused", clock)
+            raise
         try:
             capture_status = archive.sync_once(session.archive_path, fetch=fetch, clock=clock)
             if capture_status == "halted":
