@@ -70,6 +70,17 @@ enum Cli {
         #[arg(long)]
         database: Option<std::path::PathBuf>,
     },
+    /// Migrate or verify an experimental partitioned local PAPER journal.
+    PaperPartition {
+        #[arg(long, value_enum)]
+        mode: PartitionMode,
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        directory: std::path::PathBuf,
+        #[arg(long)]
+        database: Option<std::path::PathBuf>,
+    },
     /// Verify persisted historical accounts without changing them.
     PaperAudit {
         #[arg(long)]
@@ -121,6 +132,9 @@ enum Cli {
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum JournalTransferMode { Export, Verify, Restore }
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum PartitionMode { Migrate, Verify }
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -201,6 +215,21 @@ async fn main() -> Result<()> {
                 }
             };
             println!("{}", serde_json::to_string_pretty(&receipt)?);
+        }
+        Cli::PaperPartition { mode, input, directory, database } => {
+            use core::paper_store::partitioned::{read_partition_input, migrate_v1, PartitionedPaperStore};
+            let input = read_partition_input(&input)?;
+            let state = match mode {
+                PartitionMode::Migrate => {
+                    let source = database.as_ref().ok_or_else(|| anyhow::anyhow!("Migration requires --database"))?;
+                    migrate_v1(source,&directory,&input.config,&input.checkpoint).await?
+                }
+                PartitionMode::Verify => {
+                    anyhow::ensure!(database.is_none(),"Verify refuses --database");
+                    PartitionedPaperStore::verify(&directory,&input.config,&input.checkpoint).await?
+                }
+            };
+            println!("{}",serde_json::to_string_pretty(&state.receipt)?);
         }
         Cli::PaperAudit { input, output_dir, html } => {
             let input = core::paper_sim::read_input(&input)?;
@@ -393,6 +422,7 @@ mod tests {
             Some("paper-forward"),
             Some("paper-forward-stream"),
             Some("paper-journal"),
+            Some("paper-partition"),
             Some("paper-holdout-plan"),
             Some("paper-holdout-evaluate"),
             Some("paper-walk-forward"),

@@ -13,6 +13,8 @@ use std::{collections::BTreeSet, fs::{self, File, OpenOptions}, io::{Read, Write
 
 use super::paper_ledger::{AccountSnapshot, ApplyOutcome, JournalEvent, PaperConfig, PaperLedger};
 
+pub mod partitioned;
+
 const SCHEMA_VERSION: i64 = 1;
 const PAPER_META_DDL: &str = r#"CREATE TABLE paper_meta (
                 id INTEGER PRIMARY KEY CHECK(id = 1),
