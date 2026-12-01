@@ -83,6 +83,21 @@ class ResearchReviewTests(unittest.TestCase):
         with self.assertRaises(archive.ArchiveError):
             gate.review(self.policy, [self.study])
 
+    def test_extended_holdout_overlap_checks_include_the_entire_reserved_period(self):
+        first = self.passing_fixture()
+        first.update(holdout_days=7, holdout_bars=168, total_bars=480)
+        other = copy.deepcopy(first)
+        other["holdout_date"] = "2025-01-20"
+        other["plan_file_sha256"] = "2" * 64
+        with self.assertRaises(archive.ArchiveError):
+            gate.review(self.policy, [first, other])
+        other["holdout_date"] = "2025-01-21"
+        report = gate.review(self.policy, [first, other])
+        self.assertEqual(report["studies"], 2)
+        other["holdout_days"] = 6
+        with self.assertRaises(archive.ArchiveError):
+            gate.review(self.policy, [first, other])
+
     def test_external_exact_digest_required_and_tampering_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "study.json"

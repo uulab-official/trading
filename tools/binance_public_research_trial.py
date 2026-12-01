@@ -26,6 +26,10 @@ DEVELOPMENT_DAYS = 13
 HOLDOUT_DAY = START + timedelta(days=DEVELOPMENT_DAYS)
 # Chronological nonoverlapping windows selected without optimizing their results.
 STUDY_STARTS = tuple(START + timedelta(days=14 * i) for i in range(3))
+# Three later, disjoint 28-day windows. Chosen chronologically, not by P&L.
+EXTENDED_STARTS = tuple(date(2025, 1, 30) + timedelta(days=28 * i) for i in range(3))
+EXTENDED_DEVELOPMENT_DAYS = 21
+EXTENDED_HOLDOUT_DAYS = 7
 TRAIN_BARS = 120
 TEST_BARS = 24
 MAX_OUTPUT = 4 * 1024 * 1024
@@ -155,9 +159,23 @@ def export_envelope(output, raw_dir, days, label, *, start=START):
     )
 
 
-def trial(binary, output, *, downloader=history.download_day, runner=run_research, start=START):
-    require(start in STUDY_STARTS, "unsupported_study_window")
-    holdout_day = start + timedelta(days=DEVELOPMENT_DAYS)
+def trial(
+    binary,
+    output,
+    *,
+    downloader=history.download_day,
+    runner=run_research,
+    start=START,
+    extended=False,
+):
+    require(type(extended) is bool, "invalid_study_profile")
+    starts = EXTENDED_STARTS if extended else STUDY_STARTS
+    require(start in starts, "unsupported_study_window")
+    development_days = EXTENDED_DEVELOPMENT_DAYS if extended else DEVELOPMENT_DAYS
+    holdout_days = EXTENDED_HOLDOUT_DAYS if extended else 1
+    holdout_bars = holdout_days * 24
+    holdout_day = start + timedelta(days=development_days)
+    holdout_end = history.midnight(holdout_day + timedelta(days=holdout_days)) - 1
     binary = Path(binary).resolve(strict=True)
     require(binary.is_file() and os.access(binary, os.X_OK), "invalid_research_binary")
     output = Path(output)
@@ -173,7 +191,7 @@ def trial(binary, output, *, downloader=history.download_day, runner=run_researc
         raw_dir.mkdir(mode=0o700)
         days = [
             collect_day(start + timedelta(days=index), raw_dir, receipts, downloader=downloader)
-            for index in range(DEVELOPMENT_DAYS)
+            for index in range(development_days)
         ]
         development, development_head = export_envelope(
             output, raw_dir, days, "development", start=start
@@ -191,15 +209,15 @@ def trial(binary, output, *, downloader=history.download_day, runner=run_researc
         plan, plan_bytes = runner(
             binary,
             "paper-holdout-plan",
-            ["--input", str(dev_path), "--holdout-bars", str(TEST_BARS), *selection_args],
+            ["--input", str(dev_path), "--holdout-bars", str(holdout_bars), *selection_args],
             root,
         )
         require(
             plan["mode"] == "offline_paper_holdout_plan"
             and plan["source"] == history.SOURCE
-            and plan["development_bar_count"] == DEVELOPMENT_DAYS * 24
+            and plan["development_bar_count"] == development_days * 24
             and plan["holdout_start_ms"] == history.midnight(holdout_day)
-            and plan["holdout_end_ms"] == history.midnight(holdout_day) + history.DAY_MS - 1,
+            and plan["holdout_end_ms"] == holdout_end,
             "unexpected_holdout_plan",
         )
         plan_path = output / "holdout-plan.json"
@@ -224,13 +242,21 @@ def trial(binary, output, *, downloader=history.download_day, runner=run_researc
         require(
             walk["mode"] == "offline_paper_archive_research"
             and walk["source"] == history.SOURCE
-            and walk["input_bar_count"] == DEVELOPMENT_DAYS * 24,
+            and walk["input_bar_count"] == development_days * 24,
             "unexpected_development_report",
         )
         # The selected holdout candidate and its boundaries are fixed.
-        days.append(
-            collect_day(holdout_day, raw_dir, receipts, downloader=downloader, cross_check=True)
-        )
+        # Every reserved day is requested only after the plan is frozen.
+        for index in range(holdout_days):
+            days.append(
+                collect_day(
+                    holdout_day + timedelta(days=index),
+                    raw_dir,
+                    receipts,
+                    downloader=downloader,
+                    cross_check=True,
+                )
+            )
         full, full_head = export_envelope(output, raw_dir, days, "full", start=start)
         full_path = root / "full.json"
         publish(full_path, full)
@@ -268,10 +294,10 @@ def trial(binary, output, *, downloader=history.download_day, runner=run_researc
             "historical_data_only": True,
             "symbol": SYMBOL,
             "interval": INTERVAL,
-            "development_days": DEVELOPMENT_DAYS,
-            "development_bars": DEVELOPMENT_DAYS * 24,
+            "development_days": development_days,
+            "development_bars": development_days * 24,
             "holdout_date": holdout_day.isoformat(),
-            "holdout_bars": TEST_BARS,
+            "holdout_bars": holdout_bars,
             "total_bars": len(days) * 24,
             "template_sha256": template_sha256,
             "development_manifest_sha256": development_head,
@@ -300,6 +326,8 @@ def trial(binary, output, *, downloader=history.download_day, runner=run_researc
                 }
             ),
         }
+        if extended:
+            summary["holdout_days"] = holdout_days
         publish(output / "summary.json", summary)
         history.sync_directory(receipts)
         history.sync_directory(output)

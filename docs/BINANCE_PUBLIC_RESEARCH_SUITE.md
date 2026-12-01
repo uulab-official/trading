@@ -50,3 +50,5 @@ remain false. No new strategy is selected for actual trading.
 The research workflow uses a locked release build, reports the binary byte size,
 and emits identifier-shaped refusal codes for bounded diagnostics. The binary
 size ceiling stays at 128 MiB; no relaxed validation or strategy change.
+
+The extended profile and current public study workflow are documented in [BINANCE_EXTENDED_HOLDOUT.md](BINANCE_EXTENDED_HOLDOUT.md).

@@ -111,17 +111,21 @@ def study_range(study, policy):
     duration = integer(study["development_days"], 1, 366)
     bars = integer(study["development_bars"], 2, archive.MAX_RESEARCH_BARS)
     holdout = integer(study["holdout_bars"], 2, 240)
+    holdout_days = integer(study.get("holdout_days", 1), 1, 7)
     step = archive.INTERVALS[policy["interval"]]
     require(
         bars * step == duration * 86_400_000
-        and holdout * step == 86_400_000
+        and holdout * step == holdout_days * 86_400_000
         and study["total_bars"] == bars + holdout
         and bars + holdout <= archive.MAX_RESEARCH_BARS,
         "study_window_mismatch",
     )
-    end = date.fromisoformat(study["holdout_date"])
-    require(end.isoformat() == study["holdout_date"], "noncanonical_study_date")
-    return end - timedelta(days=duration), end
+    first_holdout = date.fromisoformat(study["holdout_date"])
+    require(first_holdout.isoformat() == study["holdout_date"], "noncanonical_study_date")
+    return (
+        first_holdout - timedelta(days=duration),
+        first_holdout + timedelta(days=holdout_days - 1),
+    )
 
 
 def evaluate_study(study, policy):
@@ -183,6 +187,7 @@ def review(policy, studies):
     )
     previous = None
     templates = set()
+    durations = set()
     plans = set()
     findings = []
     for (start, end), study in ordered:
@@ -191,11 +196,12 @@ def review(policy, studies):
         require(study["plan_file_sha256"] not in plans, "duplicate_study_plan")
         plans.add(study["plan_file_sha256"])
         templates.add(study["template_sha256"])
+        durations.add((study["development_days"], study.get("holdout_days", 1)))
         findings.append(evaluate_study(study, policy))
     reasons = []
     if len(studies) < policy["min_studies"]:
         reasons.append("insufficient_independent_study_windows")
-    if len(templates) != 1:
+    if len(templates) != 1 or len(durations) != 1:
         reasons.append("different_research_assumptions")
     candidates = {item["strategy"] for item in findings}
     if len(candidates) != 1 or None in candidates:
