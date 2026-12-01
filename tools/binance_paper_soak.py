@@ -366,13 +366,16 @@ class Coverage:
         }
 
 
-def audit(db, cfg):
+def audit(db, cfg, *, expected_heads=None):
     rows = db.execute("SELECT * FROM soak_meta LIMIT 2").fetchall()
     require(len(rows) == 1 and rows[0]["id"] == 1, "invalid_soak_metadata")
     meta = rows[0]
     require(meta["config"] == archive.canonical(cfg), "soak_configuration_changed")
     integer(meta["count"], 0, MAX_SAMPLES)
     head = archive.digest("paper-soak-genesis-v1", cfg)
+    if expected_heads is not None:
+        require(len(expected_heads) == meta["count"] + 1, "external_soak_count_mismatch")
+        require(digest_text(expected_heads[0]) == head, "external_soak_receipt_mismatch")
     coverage = Coverage()
     for row in db.execute(
         "SELECT seq, CASE WHEN length(CAST(payload AS BLOB)) <= ? THEN payload END AS payload, "
@@ -380,7 +383,7 @@ def audit(db, cfg):
         (MAX_PAYLOAD, MAX_SAMPLES + 1),
     ):
         seq = coverage.count + 1
-        require(seq <= MAX_SAMPLES and row["seq"] == seq, "soak_sequence_gap")
+        require(seq <= meta["count"] and row["seq"] == seq, "soak_sequence_gap")
         require(isinstance(row["payload"], str), "oversized_soak_sample")
         sample = valid_sample(
             cfg, json.loads(row["payload"], object_pairs_hook=archive.unique_object)
@@ -388,6 +391,8 @@ def audit(db, cfg):
         require(archive.canonical(sample) == row["payload"], "noncanonical_soak_sample")
         head = archive.digest("paper-soak-sample-v1", seq, head, sample)
         require(head == row["hash"], "soak_sample_hash_mismatch")
+        if expected_heads is not None:
+            require(digest_text(expected_heads[seq]) == head, "external_soak_receipt_mismatch")
         coverage.add(sample)
     require(coverage.count == meta["count"] and head == meta["head"], "soak_head_mismatch")
     return coverage, head
@@ -440,12 +445,14 @@ def normalize(cfg, data, start, end, deep):
     return valid_sample(cfg, sample)
 
 
-def sample(session, path, *, collector=ops.collect, clock=archive.now_ms):
+def sample(session, path, *, collector=ops.collect, clock=archive.now_ms, expected_head=None):
     cfg = configuration(session)
     path = evidence_path(session, path)
     with archive.connection(path) as db, db:
         db.execute("BEGIN IMMEDIATE")
         coverage, head = audit(db, cfg)
+        if expected_head is not None:
+            require(digest_text(expected_head) == head, "external_soak_head_mismatch")
         require(coverage.count < MAX_SAMPLES, "soak_sample_capacity")
         start = integer(clock(), 1)
         if coverage.last is not None:
@@ -482,17 +489,17 @@ def sample(session, path, *, collector=ops.collect, clock=archive.now_ms):
         }
 
 
-def report(session, path, *, expected_head=None, clock=archive.now_ms):
+def report(session, path, *, expected_head=None, expected_heads=None, clock=archive.now_ms):
     cfg = configuration(session)
     with archive.connection(evidence_path(session, path), readonly=True) as db:
         db.execute("BEGIN")
-        coverage, head = audit(db, cfg)
+        coverage, head = audit(db, cfg, expected_heads=expected_heads)
         if expected_head is not None:
             require(digest_text(expected_head) == head, "external_soak_head_mismatch")
         return {
             **coverage.report(clock()),
             "head_sha256": head,
-            "independent_head_verified": expected_head is not None,
+            "independent_head_verified": expected_head is not None or expected_heads is not None,
         }
 
 

@@ -105,11 +105,29 @@ class PilotTests(unittest.TestCase):
                 report,
             )
         self.assertEqual(read.call_args.kwargs["expected_head"], "a" * 64)
+        self.assertEqual(read.call_args.kwargs["expected_heads"], ["a" * 64])
         recovery.publish_json_exclusive(
             pilot.anchor_path(directory, 2), pilot.anchor_record(self.session, report)
         )
         with self.assertRaises(supervisor.SupervisorError):
             pilot.latest_anchor(self.session, self.evidence, directory, clock=self.clock)
+
+    def test_restart_reads_all_receipts_not_only_latest(self):
+        directory = pilot.anchor_directory(self.session, self.checkpoints)
+        directory.mkdir()
+        first = {"samples": 0, "head_sha256": "a" * 64}
+        second = {"samples": 1, "head_sha256": "b" * 64}
+        for report in (first, second):
+            recovery.publish_json_exclusive(
+                pilot.anchor_path(directory, report["samples"]),
+                pilot.anchor_record(self.session, report),
+            )
+        with patch.object(soak, "report", return_value=second) as read:
+            self.assertEqual(pilot.latest_anchor(self.session, self.evidence, directory), second)
+        self.assertEqual(read.call_args.kwargs["expected_heads"], ["a" * 64, "b" * 64])
+        pilot.anchor_path(directory, 0).write_text("{}")
+        with self.assertRaises(supervisor.SupervisorError):
+            pilot.latest_anchor(self.session, self.evidence, directory)
 
     def test_new_sample_receipt_is_exclusive_and_pins_prior_head(self):
         directory = pilot.anchor_directory(self.session, self.checkpoints)
@@ -118,7 +136,7 @@ class PilotTests(unittest.TestCase):
         current = {"samples": 1, "head_sha256": "b" * 64}
         with (
             patch.object(soak, "report", return_value=prior) as read,
-            patch.object(soak, "sample", return_value=current),
+            patch.object(soak, "sample", return_value=current) as sample,
         ):
             self.assertEqual(
                 pilot.sample_and_anchor(self.session, self.evidence, directory, prior),
@@ -127,6 +145,7 @@ class PilotTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 pilot.sample_and_anchor(self.session, self.evidence, directory, prior)
         self.assertEqual(read.call_args.kwargs["expected_head"], "a" * 64)
+        self.assertEqual(sample.call_args.kwargs["expected_head"], "a" * 64)
         self.assertEqual(
             json.loads(pilot.anchor_path(directory, 1).read_text()),
             pilot.anchor_record(self.session, current),

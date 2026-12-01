@@ -133,6 +133,37 @@ class SoakTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.init()
 
+    def test_all_external_receipts_and_genesis_must_match(self):
+        self.init()
+        genesis = soak.report(self.session, self.path, clock=self.clock)["head_sha256"]
+        first = self.sample()["head_sha256"]
+        self.now += 300_000
+        second = self.sample()["head_sha256"]
+        heads = [genesis, first, second]
+        result = soak.report(self.session, self.path, expected_heads=heads, clock=self.clock)
+        self.assertTrue(result["independent_head_verified"])
+        for invalid in ([genesis, second], ["f" * 64, first, second], [genesis, "f" * 64, second]):
+            with self.assertRaises(supervisor.SupervisorError):
+                soak.report(self.session, self.path, expected_heads=invalid, clock=self.clock)
+
+    def test_sample_checks_retained_head_inside_write_transaction(self):
+        self.init()
+        genesis = soak.report(self.session, self.path, clock=self.clock)["head_sha256"]
+        first = self.sample()["head_sha256"]
+        self.now += 300_000
+        calls = len(self.deep_requests)
+        with self.assertRaisesRegex(supervisor.SupervisorError, "external_soak_head_mismatch"):
+            soak.sample(
+                self.session,
+                self.path,
+                collector=self.collect,
+                clock=self.clock,
+                expected_head=genesis,
+            )
+        self.assertEqual(len(self.deep_requests), calls)
+        report = soak.report(self.session, self.path, expected_head=first, clock=self.clock)
+        self.assertEqual(report["samples"], 1)
+
     def test_failure_and_gap_reset_coverage_and_force_next_deep_audit(self):
         self.init()
         self.sample()

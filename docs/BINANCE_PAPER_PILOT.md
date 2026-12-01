@@ -54,9 +54,14 @@ bars, advances only the paper ledger, publishes an immutable daily
 verified recovery bundle and records sampled evidence. The observer
 performs periodic independent economic audits. Every committed sample
 gets a separately retained immutable checkpoint receipt. On restart the
-receipt sequence and exact retained evidence head must match before new
-data collection; a crash between the two publications requires operator
-review rather than automatic reset. Directory separation alone does not
+receipt sequence, genesis and every retained sample digest must match
+the replayed SQLite chain before new data collection. Malformed,
+oversized, linked or inconsistent historical receipts are refused even
+if the latest receipt still matches. The sampler also checks the pinned
+prior head inside its SQLite write transaction before collecting a new
+sample, preventing an intervening writer from silently extending the
+chain. A crash between the two publications requires operator review
+rather than automatic reset. Directory separation alone does not
 prove off-host or independent failure-domain storage.
 
 A halted archive, STOP, failed backup or ambiguous evidence publication
