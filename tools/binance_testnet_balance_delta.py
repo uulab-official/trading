@@ -46,9 +46,7 @@ def review(before, after, coverage):
         "capture_order_invalid",
     )
     broker.require(
-        before["account_update_ms"]
-        <= after["account_update_ms"]
-        <= coverage["account_update_ms"],
+        before["account_update_ms"] <= after["account_update_ms"] <= coverage["account_update_ms"],
         "account_time_regressed",
     )
     # Account reads are not atomic. Exclude both capture intervals plus the
