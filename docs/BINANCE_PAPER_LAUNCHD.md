@@ -1,0 +1,67 @@
+# macOS supervised paper pilot
+
+This is an optional local LaunchAgent export for an existing initialized
+paper-only pilot. It uses no brokerage credentials, paid server, or cloud
+worker. The exporter does not install, start, restart or stop a job.
+
+First complete the foreground initialization in
+[BINANCE_PAPER_PILOT.md](BINANCE_PAPER_PILOT.md), verify the retained
+sample and backup, and stop any other writer. Use the exact verified
+repository revision, executable and session settings. On the Mac, create
+a dedicated owner-only log directory outside the accounts, backups,
+checkpoints and other input locations.
+
+```sh
+mkdir -m 700 /private/paper-logs
+
+python tools/binance_paper_launchd.py \
+  --archive /private/paper/archive.sqlite --template /private/template.json \
+  --binary apps/server/target/release/trading-server \
+  --session-dir /private/paper/accounts --start-open-ms START_UTC_MS \
+  --partitioned --evidence /private/paper/pilot.sqlite \
+  --backup-dir /separate-backups/paper \
+  --checkpoint-dir /separate-anchors/paper \
+  --log-dir /private/paper-logs --output /private/paper-pilot.plist
+```
+
+Replace every example path and timestamp with actual operator-approved
+values. The generated plist is private, exclusive and contains an
+absolute argument vector, not a shell command. It only resumes an
+existing pilot with retained evidence; it never includes initialization
+or evidence-reset flags. Existing log paths, a STOP marker, a halted
+state or invalid evidence are refused. Validation is sampled and does
+not acquire owner locks; the running pilot repeats its own locked checks.
+
+Review the exported file and exact revision before manually registering
+it. The following commands are for the local logged-in macOS user,
+not for CI or a remote server:
+
+```sh
+plutil -lint /private/paper-pilot.plist
+LABEL=$(/usr/libexec/PlistBuddy -c 'Print :Label' /private/paper-pilot.plist)
+launchctl bootstrap "gui/$(id -u)" /private/paper-pilot.plist
+launchctl kickstart "gui/$(id -u)/$LABEL"
+launchctl print "gui/$(id -u)/$LABEL"
+```
+
+RunAtLoad and KeepAlive are deliberately false. Do not use kickstart -k
+to interrupt an existing process. There is no auto-restart after a
+failure, a halt, completion, or reboot. The same owner locks and
+evidence checks apply when manually restarted. Retain and inspect the
+private stdout/stderr logs, dashboard and daily verified backups;
+monitor disk capacity and keep independent off-device copies. The
+host must remain awake, with network and clock synchronization, for
+a qualifying sampled window. Do not bypass a halt to force uptime.
+
+For an intentional emergency stop, create the existing session STOP
+marker (`/private/paper/accounts.forward.STOP` in this example) and
+observe that the process has stopped at a safe cycle boundary. After
+it exits, unload it with `launchctl bootout "gui/$(id -u)/$LABEL"`.
+If it cannot exit normally, preserve the files, stop the process
+and perform the existing recovery review before any restart. Never
+delete evidence, remove STOP automatically or reset paper balances.
+
+A successful export or launch is not proof of 14 real days, actual
+profitability, verified broker execution or permission to trade.
+The exporter is portable Python; launchctl behavior requires an actual
+macOS operator-host validation and is not exercised in Linux CI.
