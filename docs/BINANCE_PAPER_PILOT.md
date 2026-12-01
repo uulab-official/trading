@@ -1,0 +1,76 @@
+# One-command foreground paper pilot
+
+This is the local **paper-only** operating entry point for the Binance
+public archive, incremental strategy engine, daily verified backups and
+14-day sampled health evidence. It does not install a daemon or enable
+any broker or live order path. It uses the existing strategies and
+operator-supplied immutable template, never chooses real-money settings.
+
+## Prepare on the operator host
+
+Use a validated repository revision and locked release executable.
+Python 3.10–3.12 and a trusted Unix local filesystem are required.
+Use a private directory outside Git, an empty account directory for
+new accounts, a reviewed template with empty bars, and two existing
+disjoint backup/checkpoint directories (ideally different devices).
+Choose an explicit UTC start aligned to the configured timeframe, with
+enough prior closed bars for warmup. Do not silently reset an existing
+session or copy a live SQLite file. The start, symbol and interval below
+are placeholders, not investment advice.
+
+```sh
+cargo build --release --locked --manifest-path apps/server/Cargo.toml
+
+python tools/binance_public_archive.py init /private/paper/archive.sqlite \
+  --symbol YOUR_SYMBOL --interval YOUR_INTERVAL --start-ms START_UTC_MS
+```
+
+Then use a single foreground command with the same explicit settings:
+
+```sh
+python tools/binance_paper_pilot.py --allow-public-collection \
+  --archive /private/paper/archive.sqlite --template /private/template.json \
+  --binary apps/server/target/release/trading-server \
+  --session-dir /private/paper/accounts --start-open-ms START_UTC_MS \
+  --partitioned --initialize \
+  --evidence /private/paper/pilot.sqlite \
+  --backup-dir /separate-backups/paper \
+  --checkpoint-dir /separate-anchors/paper
+```
+
+This runs one bounded cycle by default. The collector and supervisor owner
+locks are held together; do not run their separate writer commands at
+the same time. Before a new pilot the tool checks 14-day conservative
+bar/event capacity, existing archive identity and minimum warmup.
+If initial capture needs more pages, rerun the explicit initialization
+only while the account directory is still empty. An existing verified
+session uses --begin-evidence (not --initialize) to create a new
+observation journal. Never use either flag to overwrite old evidence.
+
+After successful initialization, remove --initialize and add --loop
+for a deliberately started foreground pilot (poll default 300 seconds).
+Both writer locks remain held across cycles. Each cycle collects public
+bars, advances only the paper ledger, publishes an immutable daily
+verified recovery bundle and records sampled evidence. The observer
+performs periodic independent economic audits. Every committed sample
+gets a separately retained immutable checkpoint receipt. On restart the
+receipt sequence and exact retained evidence head must match before new
+data collection; a crash between the two publications requires operator
+review rather than automatic reset. Directory separation alone does not
+prove off-host or independent failure-domain storage.
+
+A halted archive, STOP, failed backup or ambiguous evidence publication
+does not silently restart. Ctrl+C stops the foreground command; it does
+not clear financial risk latches or STOP markers. If the 14-day sampled
+window qualifies, the loop returns without launching a new process.
+A gap resets the qualifying streak. Preserve the final receipt and
+independently verify it using the existing soak report command.
+The local dashboard can run read-only in another terminal; use the
+same session settings and --partitioned.
+
+A passing sampled window does not prove uninterrupted uptime, real
+profitability or broker authentication. The pilot never submits orders,
+changes the research candidate, chooses real-money capital, or claims
+that a successful test authorizes production. The Docker lab exercises
+this entry point using synthetic data and the actual Rust executable;
+no real 14-day duration is simulated as an operational success.

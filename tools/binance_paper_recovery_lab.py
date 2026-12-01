@@ -11,6 +11,7 @@ from pathlib import Path
 
 from tools import binance_paper_forward_supervisor as supervisor
 from tools import binance_paper_ops as ops
+from tools import binance_paper_pilot as pilot
 from tools import binance_paper_recovery as recovery
 from tools import binance_public_archive as archive
 
@@ -65,7 +66,7 @@ def run(binary, *, partitioned=False):
     scenario["timeframe"] = "1h"
     originals = scenario["bars"]
     bars = []
-    for index in range(BARS):
+    for index in range(BARS + 1):
         item = originals[index % len(originals)]
         bars.append({**item, "open_ms": START + index * STEP})
     scenario["bars"] = bars
@@ -143,11 +144,53 @@ def run(binary, *, partitioned=False):
             assert not (root / "bad-restore").exists()
         else:
             raise AssertionError("Tampered bundle accepted")
+        # Exercise one-command operator lifecycle on a separate synthetic
+        # session, including the real backup and independent sample receipts.
+        pilot_root = root / "pilot"
+        pilot_root.mkdir()
+        pilot_accounts = pilot_root / "accounts"
+        pilot_accounts.mkdir()
+        pilot_archive = pilot_root / "archive.sqlite"
+        archive.create(pilot_archive, "DEMOUSDT", "1h", START)
+        pilot_session = supervisor.make_session(
+            pilot_archive, pilot_accounts, binary, template, START, 3, partitioned=partitioned
+        )
+        backups = pilot_root / "backups"
+        checkpoints = pilot_root / "checkpoints"
+        backups.mkdir()
+        checkpoints.mkdir()
+        evidence = pilot_root / "pilot.sqlite"
+        feed.count = 3
+        first_pilot = pilot.run(
+            pilot_session,
+            evidence,
+            backups,
+            checkpoints,
+            initialize=True,
+            clock=feed.clock,
+            fetch=feed.fetch,
+        )
+        assert first_pilot["paper_status"] == "paper_current"
+        assert first_pilot["evidence"]["samples"] == 1
+        assert not first_pilot["sampled_window_complete"]
+        feed.count = 4
+        second_pilot = pilot.run(
+            pilot_session, evidence, backups, checkpoints, clock=feed.clock, fetch=feed.fetch
+        )
+        assert second_pilot["paper_status"] == "paper_current"
+        assert second_pilot["evidence"]["samples"] == 2
+        assert second_pilot["evidence"]["sampling_gaps"] == 1
+        anchor_dir = pilot.anchor_directory(pilot_session, checkpoints)
+        assert pilot.anchor_path(anchor_dir, 2).is_file()
+        assert pilot.latest_anchor(
+            pilot_session, evidence, anchor_dir, clock=feed.clock
+        )["head_sha256"] == second_pilot["evidence"]["head_sha256"]
         return {
             "mode": "synthetic_paper_recovery_lab",
             "live_orders_enabled": False,
             "bars": BARS,
             "storage": "partitioned" if partitioned else "sqlite",
+            "foreground_pilot_checked": True,
             "simulated_interval": "1h",
             "session_sha256": previous["session_sha256"],
             "accounts": previous["accounts"],

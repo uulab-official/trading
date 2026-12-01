@@ -1,0 +1,334 @@
+"""Explicit foreground orchestration of a local, credential-free PAPER pilot.
+
+Collect public closed bars, advance existing simulated accounts, back up and
+record sampled health evidence. No broker, daemon installation or live orders.
+"""
+
+import argparse
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tools import binance_paper_forward_supervisor as supervisor
+from tools import binance_paper_recovery as recovery
+from tools import binance_paper_soak as soak
+from tools import binance_public_archive as archive
+
+ANCHOR_NAME = re.compile(r"sample-([0-9]{6})\.json\Z")
+
+
+def require(condition, reason):
+    supervisor.require(condition, reason)
+
+
+def anchor_directory(session, checkpoint_dir):
+    cfg = soak.configuration(session)
+    identity = archive.digest("paper-pilot-operator-v1", cfg)
+    return Path(checkpoint_dir) / f"pilot-{identity}"
+
+
+def validate_paths(session, evidence, backup_dir, checkpoint_dir):
+    backup_dir, checkpoint_dir = recovery.backup_directories(session, backup_dir, checkpoint_dir)
+    evidence = soak.evidence_path(session, evidence)
+    require(
+        not evidence.is_relative_to(backup_dir)
+        and not evidence.is_relative_to(checkpoint_dir),
+        "evidence_must_be_separate_from_backups",
+    )
+    return evidence, backup_dir, anchor_directory(session, checkpoint_dir), checkpoint_dir
+
+
+def initial_capacity(session, *, clock=archive.now_ms):
+    """Conservative 14-day capacity check before making a public request."""
+    status = archive.status(session.archive_path, clock=clock)
+    cfg = status["identity"]
+    archive.scenario_from_template(cfg, [], session.template)
+    step = archive.INTERVALS[cfg["interval"]]
+    target = (clock() - archive.CLOSE_GRACE_MS) // step * step - step
+    require(
+        cfg["start_ms"] <= session.start_ms <= target and session.start_ms % step == 0,
+        "pilot_start_outside_completed_history",
+    )
+    count = (target - session.start_ms) // step + 1
+    warmup = soak.integer(session.template["warmup_bars"])
+    require(count >= max(2, warmup + 1), "insufficient_initial_closed_bars")
+    extra = (soak.DURATION_MS + step - 1) // step + 1
+    archive_count = (target - cfg["start_ms"]) // step + 1
+    require(
+        count + extra <= supervisor.bar_capacity(session)
+        and 1 + (count + extra) * soak.MAX_EVENTS_PER_BAR <= supervisor.event_capacity(session)
+        and archive_count + extra <= archive.MAX_ROWS,
+        "insufficient_pilot_capacity",
+    )
+    require(
+        status["status"] != "halted" and not archive.stop_requested(session.archive_path),
+        "archive_stopped",
+    )
+    return {"initial_bars": count, "additional_bars_budget": extra}
+
+
+def anchor_record(session, evidence_report):
+    return {
+        "version": 1,
+        "mode": "paper_pilot_checkpoint",
+        "live_orders_enabled": False,
+        "configuration_sha256": archive.digest(
+            "paper-pilot-operator-v1", soak.configuration(session)
+        ),
+        "samples": evidence_report["samples"],
+        "head_sha256": evidence_report["head_sha256"],
+    }
+
+
+def anchor_path(directory, samples):
+    return directory / f"sample-{samples:06d}.json"
+
+
+def latest_anchor(session, evidence, directory, *, clock=archive.now_ms):
+    """Require a complete immutable receipt sequence and exact local current head.
+
+    A crash between evidence commit and receipt publication is intentionally
+    refused on restart. Never reconstruct or replace the independent receipt.
+    """
+    require(directory.is_dir() and not directory.is_symlink(), "missing_pilot_anchor_directory")
+    entries = []
+    for entry in directory.iterdir():
+        match = ANCHOR_NAME.fullmatch(entry.name)
+        require(
+            match is not None and len(entries) <= soak.MAX_SAMPLES, "invalid_pilot_anchor_member"
+        )
+        entries.append(int(match.group(1)))
+    require(entries and sorted(entries) == list(range(len(entries))), "pilot_anchor_sequence_gap")
+    last = len(entries) - 1
+    anchor = supervisor.load_json(supervisor.regular(anchor_path(directory, last)))
+    report = soak.report(session, evidence, expected_head=anchor["head_sha256"], clock=clock)
+    require(
+        report["samples"] == last and anchor_record(session, report) == anchor,
+        "pilot_anchor_mismatch",
+    )
+    return report
+
+
+def new_evidence(session, evidence, directory, *, clock=archive.now_ms):
+    require(
+        not os.path.lexists(evidence) and not os.path.lexists(directory),
+        "pilot_evidence_or_anchor_exists",
+    )
+    soak.create(session, evidence, clock=clock)
+    directory.mkdir(mode=0o700)
+    recovery.fsync_directory(directory.parent)
+    report = soak.report(session, evidence, clock=clock)
+    recovery.publish_json_exclusive(anchor_path(directory, 0), anchor_record(session, report))
+    return report
+
+
+def sample_and_anchor(session, evidence, directory, prior, *, clock=archive.now_ms):
+    checked = soak.report(session, evidence, expected_head=prior["head_sha256"], clock=clock)
+    require(checked["samples"] == prior["samples"], "pilot_sample_count_changed")
+    current = soak.sample(session, evidence, clock=clock)
+    require(current["samples"] == prior["samples"] + 1, "pilot_sample_sequence_mismatch")
+    recovery.publish_json_exclusive(
+        anchor_path(directory, current["samples"]), anchor_record(session, current)
+    )
+    return current
+
+
+def outcome(session, capture_status, state, evidence=None):
+    return {
+        "mode": "local_paper_pilot_operator",
+        "live_orders_enabled": False,
+        "safe_to_submit": False,
+        "actual_broker_authentication_verified": False,
+        "continuous_uptime_proven": False,
+        "storage": "partitioned" if supervisor.is_partitioned(session) else "sqlite",
+        "archive_status": capture_status,
+        "paper_status": state["status"],
+        "paper_reason": state["reason"],
+        "evidence": evidence,
+        "sampled_window_complete": bool(
+            state["status"] == "paper_current" and evidence and evidence["sampled_window_complete"]
+        ),
+    }
+
+
+def run_locked(
+    session,
+    evidence,
+    backup_dir,
+    anchors,
+    checkpoint_dir,
+    runner,
+    *,
+    initialize,
+    begin_evidence,
+    loop,
+    poll_seconds,
+    clock=archive.now_ms,
+    fetch=archive.public_get,
+    emit=None,
+    sleep=time.sleep,
+):
+    """Both existing owner locks must be held for this entire foreground run."""
+    state = supervisor.read_state(session)
+    require(state["status"] != "halted", "paper_session_halted")
+    require(not os.path.lexists(session.stop_path), "operator_stop")
+    require(not archive.stop_requested(session.archive_path), "archive_stopped")
+    if initialize:
+        require(
+            state["last_report"] is None and not any(session.directory.iterdir()),
+            "initialization_requires_empty_session",
+        )
+    else:
+        require(state["last_report"] is not None, "explicit_initialization_required")
+    exists = os.path.lexists(evidence)
+    require(exists == os.path.lexists(anchors), "incomplete_pilot_evidence_pair")
+    require(not (exists and (begin_evidence or initialize)), "pilot_evidence_already_exists")
+    if exists:
+        prior = latest_anchor(session, evidence, anchors, clock=clock)
+    else:
+        require(begin_evidence or initialize, "explicit_begin_evidence_required")
+        initial_capacity(session, clock=clock)
+        prior = None
+    last_backup_day = None
+    while True:
+        began = time.monotonic()
+        # Check the retained anchor before collecting any additional market data.
+        if prior is not None:
+            checked = soak.report(
+                session, evidence, expected_head=prior["head_sha256"], clock=clock
+            )
+            require(
+                checked["samples"] == prior["samples"]
+                and supervisor.load_json(
+                    supervisor.regular(anchor_path(anchors, prior["samples"]))
+                )
+                == anchor_record(session, checked),
+                "pilot_anchor_mismatch",
+            )
+        capture_status = archive.sync_once(session.archive_path, fetch=fetch, clock=clock)
+        if capture_status == "halted":
+            state = supervisor.publish(session, state, "halted", "public_archive_halted", clock)
+        elif capture_status == "caught_up" or not initialize:
+            state = supervisor.cycle(session, initialize=initialize, runner=runner, clock=clock)
+        # A new account may only initialize on a complete current archive.
+        if initialize and state["last_report"] is None:
+            result = outcome(session, capture_status, state)
+            if emit is not None:
+                emit(result)
+            return result
+        initialize = False
+        try:
+            if state["status"] == "paper_current":
+                day = state["last_success_ms"] // 86_400_000
+                if day != last_backup_day:
+                    recovery.daily_backup_locked(session, backup_dir, checkpoint_dir)
+                    last_backup_day = day
+                if prior is None:
+                    prior = new_evidence(session, evidence, anchors, clock=clock)
+            if prior is not None:
+                prior = sample_and_anchor(session, evidence, anchors, prior, clock=clock)
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):
+            # Keep both journals, the last successful report and all risk
+            # latches. No automatic retry after ambiguous evidence publication.
+            supervisor.publish(
+                session, state, "halted", "pilot_evidence_or_backup_refused", clock
+            )
+            raise
+        result = outcome(session, capture_status, state, prior)
+        if emit is not None:
+            emit(result)
+        if (
+            not loop
+            or state["status"] == "halted"
+            or prior is None
+            or result["sampled_window_complete"]
+        ):
+            return result
+        sleep(max(0, poll_seconds - (time.monotonic() - began)))
+
+
+def run(
+    session,
+    evidence,
+    backup_dir,
+    checkpoint_dir,
+    *,
+    initialize=False,
+    begin_evidence=False,
+    loop=False,
+    poll_seconds=300,
+    clock=archive.now_ms,
+    fetch=archive.public_get,
+    emit=None,
+):
+    require(60 <= poll_seconds <= 300, "invalid_pilot_poll_seconds")
+    evidence, backups, anchors, checkpoints = validate_paths(
+        session, evidence, backup_dir, checkpoint_dir
+    )
+    with (
+        archive.owner(session.archive_path),
+        supervisor.owner(session) as lock_fd,
+        supervisor.IncrementalRunner(session, lock_fd) as runner,
+    ):
+        try:
+            return run_locked(
+                session,
+                evidence,
+                backups,
+                anchors,
+                checkpoints,
+                runner,
+                initialize=initialize,
+                begin_evidence=begin_evidence,
+                loop=loop,
+                poll_seconds=poll_seconds,
+                clock=clock,
+                fetch=fetch,
+                emit=emit,
+            )
+        except KeyboardInterrupt:
+            state = supervisor.read_state(session)
+            if state["status"] != "halted":
+                supervisor.publish(session, state, "stopped", "operator_interrupt", clock)
+            raise
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--allow-public-collection", action="store_true", required=True)
+    recovery.add_session_arguments(parser)
+    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--backup-dir", type=Path, required=True)
+    parser.add_argument("--checkpoint-dir", type=Path, required=True)
+    parser.add_argument("--initialize", action="store_true")
+    parser.add_argument("--begin-evidence", action="store_true")
+    parser.add_argument("--loop", action="store_true")
+    parser.add_argument("--poll-seconds", type=int, default=300)
+    args = parser.parse_args(argv)
+    try:
+        result = run(
+            recovery.cli_session(args),
+            args.evidence,
+            args.backup_dir,
+            args.checkpoint_dir,
+            initialize=args.initialize,
+            begin_evidence=args.begin_evidence,
+            loop=args.loop,
+            poll_seconds=args.poll_seconds,
+            emit=lambda data: print(archive.canonical(data), flush=True),
+        )
+        return 0 if result["paper_status"] == "paper_current" and result["evidence"] else 2
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):
+        parser.exit(2, "Paper pilot refused; preserve evidence and review local state.\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

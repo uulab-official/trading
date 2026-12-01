@@ -1,0 +1,137 @@
+"""Local coordinator regressions with real SQLite archive and mocked observation."""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+
+from tools import binance_paper_forward_supervisor as supervisor
+from tools import binance_paper_pilot as pilot
+from tools import binance_paper_recovery as recovery
+from tools import binance_paper_soak as soak
+from tools import binance_public_archive as archive
+
+
+class PilotTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.accounts = self.root / "accounts"
+        self.accounts.mkdir()
+        self.backups = self.root / "backups"
+        self.backups.mkdir()
+        self.checkpoints = self.root / "checkpoints"
+        self.checkpoints.mkdir()
+        self.evidence = self.root / "pilot.sqlite"
+        self.binary = self.root / "binary"
+        self.binary.write_bytes(b"fixture")
+        self.binary.chmod(0o700)
+        self.start = 1_800_000_000_000
+        self.now = self.start + 10 * 60_000 + archive.CLOSE_GRACE_MS
+        self.path = self.root / "archive.sqlite"
+        archive.create(self.path, "BTCUSDT", "1m", self.start)
+        template = self.root / "template.json"
+        template.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "timeframe": "1m",
+                    "warmup_bars": 2,
+                    "market": {"base_asset": "BTC"},
+                    "account": {"quote_asset": "USDT"},
+                    "strategies": [{"id": "ma"}],
+                    "bars": [],
+                }
+            )
+        )
+        self.session = supervisor.make_session(
+            self.path, self.accounts, self.binary, template, self.start, 3, partitioned=True
+        )
+
+    def clock(self):
+        return self.now
+
+    def test_capacity_and_stop_checked_before_collection(self):
+        self.assertEqual(
+            pilot.initial_capacity(self.session, clock=self.clock)["additional_bars_budget"],
+            20_161,
+        )
+        self.now += 65_536 * 60_000
+        with self.assertRaises(supervisor.SupervisorError):
+            pilot.initial_capacity(self.session, clock=self.clock)
+        self.now = self.start + 10 * 60_000 + archive.CLOSE_GRACE_MS
+        archive.reserve_file(Path(f"{self.path}.STOP"))
+        with self.assertRaises(supervisor.SupervisorError):
+            pilot.initial_capacity(self.session, clock=self.clock)
+
+    def test_requires_explicit_initialization_and_never_overlaps_storage(self):
+        with self.assertRaises(supervisor.SupervisorError):
+            pilot.validate_paths(
+                self.session, self.checkpoints / "evidence.sqlite", self.backups, self.checkpoints
+            )
+        paths = pilot.validate_paths(self.session, self.evidence, self.backups, self.checkpoints)
+        with (
+            patch.object(archive, "sync_once") as sync,
+            self.assertRaises(supervisor.SupervisorError),
+        ):
+            pilot.run_locked(
+                self.session,
+                *paths,
+                None,
+                initialize=False,
+                begin_evidence=False,
+                loop=False,
+                poll_seconds=300,
+                clock=self.clock,
+            )
+        sync.assert_not_called()
+
+    def test_anchor_requires_contiguous_receipts_and_exact_evidence_head(self):
+        directory = pilot.anchor_directory(self.session, self.checkpoints)
+        directory.mkdir()
+        report = {"samples": 0, "head_sha256": "a" * 64}
+        recovery.publish_json_exclusive(
+            pilot.anchor_path(directory, 0), pilot.anchor_record(self.session, report)
+        )
+        with patch.object(soak, "report", return_value=report) as read:
+            self.assertEqual(
+                pilot.latest_anchor(self.session, self.evidence, directory, clock=self.clock),
+                report,
+            )
+        self.assertEqual(read.call_args.kwargs["expected_head"], "a" * 64)
+        recovery.publish_json_exclusive(
+            pilot.anchor_path(directory, 2), pilot.anchor_record(self.session, report)
+        )
+        with self.assertRaises(supervisor.SupervisorError):
+            pilot.latest_anchor(self.session, self.evidence, directory, clock=self.clock)
+
+    def test_new_sample_receipt_is_exclusive_and_pins_prior_head(self):
+        directory = pilot.anchor_directory(self.session, self.checkpoints)
+        directory.mkdir()
+        prior = {"samples": 0, "head_sha256": "a" * 64}
+        current = {"samples": 1, "head_sha256": "b" * 64}
+        with (
+            patch.object(soak, "report", return_value=prior) as read,
+            patch.object(soak, "sample", return_value=current),
+        ):
+            self.assertEqual(
+                pilot.sample_and_anchor(self.session, self.evidence, directory, prior),
+                current,
+            )
+            with self.assertRaises(FileExistsError):
+                pilot.sample_and_anchor(self.session, self.evidence, directory, prior)
+        self.assertEqual(read.call_args.kwargs["expected_head"], "a" * 64)
+        self.assertEqual(
+            json.loads(pilot.anchor_path(directory, 1).read_text()),
+            pilot.anchor_record(self.session, current),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
