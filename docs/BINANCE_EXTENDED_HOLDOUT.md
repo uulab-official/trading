@@ -57,3 +57,20 @@ observations. Fresh-cash zero-fill holdouts with nonzero fees, return or
 drawdown are refused as inconsistent. These diagnostics do not modify the
 strategy, execution settings, thresholds or decision criteria, and cannot
 establish statistical independence, real execution costs or profitability.
+
+## Reserved-window market context
+
+The study now records the raw price change from the first reserved bar's
+open to the final reserved bar's close, and sampled price drawdown from
+that opening price and subsequent closes. Calculations use exact rational
+arithmetic; displayed basis points are truncated toward zero. A fixed
+descriptive label is rising at +1% or more, falling at -1% or less,
+and range otherwise. Cash is shown as a zero-return reference.
+
+The market context is computed only after the reserved plan has been
+evaluated, using the same validated historical bars. It does not select
+a candidate, alter the thresholds or establish an executable buy-and-hold
+benchmark. It omits fees, slippage, lot constraints and comparable capital
+exposure. Do not subtract it from the simulated strategy return and call
+the difference risk-adjusted alpha. Older summaries without market context
+remain usable but the suite does not invent missing reference prices.

@@ -92,6 +92,63 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(plan["walk_forward_test_bars"], 24)
         self.assertFalse(result["operational_approval"])
 
+    def test_market_context_uses_only_reserved_bars_and_exact_price_arithmetic(self):
+        start = 3_600_000 * 10
+        bars = [
+            {
+                "open_ms": start + i * 3_600_000,
+                "open": opening,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": "1",
+            }
+            for i, (opening, high, low, close) in enumerate(
+                (
+                    ("10", "100", "10", "100"),
+                    ("100", "120", "90", "120"),
+                    ("120", "120", "102", "102"),
+                )
+            )
+        ]
+        envelope = {"scenario": {"bars": bars}}
+        result = study.holdout_price_context(envelope, start + 3_600_000, 2)
+        self.assertEqual(result["opening_price"], "100")
+        self.assertEqual(result["closing_price"], "102")
+        self.assertEqual(result["gross_price_return_bps"], 200)
+        self.assertEqual(result["sampled_price_drawdown_bps"], 1500)
+        self.assertEqual(result["regime"], "rising")
+        self.assertFalse(result["costs_included"])
+        self.assertFalse(result["executable_benchmark"])
+        self.assertEqual(result["cash_reference_return_bps"], 0)
+        bars[-1]["close"] = "99"
+        bars[-1]["low"] = "99"
+        result = study.holdout_price_context(envelope, start + 3_600_000, 2)
+        self.assertEqual(result["regime"], "falling")
+        self.assertEqual(result["gross_price_return_bps"], -100)
+        bars[-1]["open_ms"] += 3_600_000
+        with self.assertRaises(archive.ArchiveError):
+            study.holdout_price_context(envelope, start + 3_600_000, 2)
+
+    def test_suite_retains_context_without_using_it_to_select_a_strategy(self):
+        def contextual(binary, directory, *, start):
+            value = self.run_window(binary, directory, start=start)
+            value["market_context"] = {"method": study.PRICE_CONTEXT_METHOD}
+            (directory / "summary.json").write_text(archive.canonical(value))
+            return value
+
+        result = self.run_suite(contextual)
+        self.assertFalse(result["market_context_used_for_selection"])
+        self.assertEqual(result["review"]["decision"], "blocked")
+        self.assertTrue(
+            all(
+                item["market_context"]["method"] == study.PRICE_CONTEXT_METHOD
+                for item in result["windows"]
+            )
+        )
+        plan = json.loads((self.output / "suite-plan.json").read_text())
+        self.assertEqual(plan["market_context_method"], study.PRICE_CONTEXT_METHOD)
+
     def test_wrong_date_or_template_never_produces_complete_summary(self):
         def bad(binary, directory, *, start):
             value = self.run_window(binary, directory, start=start)

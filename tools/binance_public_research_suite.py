@@ -91,6 +91,8 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None, exte
         "walk_forward_test_bars": study.TEST_BARS,
         "selection_min_train_fills": 1,
         "selection_max_train_drawdown_bps": 1000,
+        "market_context_method": study.PRICE_CONTEXT_METHOD,
+        "market_context_used_for_selection": False,
     }
     output.mkdir(mode=0o700)
     plan_sha = study.publish(output / "suite-plan.json", plan)
@@ -123,6 +125,7 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None, exte
                 "holdout_evaluation_sha256": retained["holdout_evaluation_sha256"],
                 "development": retained["development"],
                 "holdout": retained["holdout"],
+                "market_context": retained.get("market_context"),
             }
         )
     require(executable_digest(binary) == binary_sha, "research_binary_changed")
@@ -140,6 +143,7 @@ def suite(binary, output, policy_path, policy_sha256, *, study_runner=None, exte
         "operational_approval": False,
         "automatic_strategy_promotion": False,
         "statistical_independence_proven": False,
+        "market_context_used_for_selection": False,
         "historical_market_rules_verified": False,
         "suite_plan_sha256": plan_sha,
         "template_sha256": template_sha,
