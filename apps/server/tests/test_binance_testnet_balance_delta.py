@@ -62,6 +62,24 @@ def trade(stamp=20_000, trade_id=1):
     }
 
 
+def partial_order(*, created=15_000, updated=20_000, filled="1", quote="10"):
+    return {
+        "symbol": "BTCUSDT",
+        "order_id": 2,
+        "side": "BUY",
+        "type": "LIMIT",
+        "status": "PARTIALLY_FILLED" if filled != "0" else "NEW",
+        "price": "10",
+        "original_qty": "3",
+        "filled_qty": filled,
+        "cumulative_quote_qty": quote,
+        "stop_price": "0",
+        "iceberg_qty": "0",
+        "created_ms": T + created,
+        "updated_ms": T + updated,
+    }
+
+
 def fixtures():
     opening = [balance("USDT", "100"), balance("BNB", "1")]
     closing = [
@@ -72,6 +90,8 @@ def fixtures():
     before = observation(0, 100, -20_000, -10_000, opening)
     after = observation(40_000, 40_100, 5_000, 30_000, closing, [trade()])
     coverage = observation(60_000, 60_100, -2_000, 45_000, closing, [trade()])
+    after["open_orders"] = [partial_order()]
+    coverage["open_orders"] = [partial_order()]
     return before, after, coverage
 
 
@@ -79,6 +99,10 @@ class TestBalanceDelta(unittest.TestCase):
     def test_exact_delta_includes_locked_funds_and_third_asset_fee(self):
         report = delta.review(*fixtures())
         self.assertTrue(report["scoped_review_pass"])
+        self.assertTrue(report["visible_order_review_pass"])
+        self.assertTrue(report["combined_review_pass"])
+        self.assertEqual(report["visible_order_checks"]["matched"], 1)
+        self.assertFalse(report["terminal_order_history_verified"])
         self.assertFalse(report["full_ledger_reconciled"])
         self.assertFalse(report["safe_to_submit"])
         fees = next(row for row in report["asset_deltas"] if row["asset"] == "BNB")
@@ -157,6 +181,49 @@ class TestBalanceDelta(unittest.TestCase):
         self.assertEqual(report["unscoped_open_order_observations"], 1)
         self.assertFalse(report["scoped_review_pass"])
 
+    def test_visible_partial_fill_delta_matches_existing_order(self):
+        before, after, coverage = fixtures()
+        before["open_orders"] = [
+            partial_order(created=-20_000, updated=-15_000, filled="1", quote="10")
+        ]
+        after["open_orders"] = [partial_order(created=-20_000, filled="2", quote="20")]
+        coverage["open_orders"] = copy.deepcopy(after["open_orders"])
+        result = delta.review(before, after, coverage)
+        self.assertTrue(result["combined_review_pass"])
+        self.assertEqual(result["visible_order_checks"]["matched"], 1)
+
+    def test_balance_matches_but_visible_order_fill_delta_is_wrong(self):
+        before, after, coverage = fixtures()
+        after["open_orders"][0]["filled_qty"] = "2"
+        result = delta.review(before, after, coverage)
+        self.assertTrue(result["scoped_review_pass"])
+        self.assertFalse(result["combined_review_pass"])
+        self.assertEqual(result["visible_order_checks"]["mismatched"], 1)
+
+    def test_terminal_or_preexisting_order_without_baseline_is_not_verified(self):
+        before, after, coverage = fixtures()
+        after["open_orders"] = []
+        result = delta.review(before, after, coverage)
+        self.assertTrue(result["scoped_review_pass"])
+        self.assertFalse(result["combined_review_pass"])
+        self.assertEqual(result["visible_order_checks"]["terminal_order_unverified"], 1)
+        before, after, coverage = fixtures()
+        after["open_orders"][0]["created_ms"] = T - 10_000
+        result = delta.review(before, after, coverage)
+        self.assertFalse(result["combined_review_pass"])
+        self.assertEqual(result["visible_order_checks"]["opening_order_unverified"], 1)
+
+    def test_no_activity_is_not_order_lifecycle_evidence(self):
+        before, after, coverage = fixtures()
+        for data in (after, coverage):
+            data["balances"] = copy.deepcopy(before["balances"])
+            data["open_orders"] = []
+            data["trades"] = []
+        result = delta.review(before, after, coverage)
+        self.assertTrue(result["scoped_review_pass"])
+        self.assertFalse(result["combined_review_pass"])
+        self.assertIn("no_observed_trade_activity", result["combined_review_reasons"])
+
     def test_cli_digest_mismatch_and_exclusive_publication(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -175,6 +242,7 @@ class TestBalanceDelta(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertEqual(delta.main(args), 0)
             saved = output.read_bytes()
+            self.assertTrue(broker.decode(saved)["combined_review_pass"])
             self.assertEqual(delta.main(args), 2)
             self.assertEqual(output.read_bytes(), saved)
 

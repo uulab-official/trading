@@ -38,7 +38,25 @@ trades, changed account flags across any of the three captures, unscoped
 open orders observed in any of the three captures, or a nonzero residual
 return exit 2. These additional scope checks intentionally block review
 even when the endpoint balance delta matches; they do not imply that
-later account changes caused the earlier balance delta. A validated blocked report is still retained for review;
+later account changes caused the earlier balance delta.
+
+In addition to the balance-only `scoped_review_pass`, the report now checks
+visible order cumulative fill deltas between the two account observations.
+Base quantity and quote amount must match the guarded interior trades,
+including side, immutable order terms and update time. A newly visible
+order must have been created strictly inside the guarded interval.
+Changed terms, mismatched deltas, orders absent from the closing snapshot,
+and preexisting orders without an opening observation are explicitly
+unverified or mismatched. A trade for a completely filled or canceled
+order absent from openOrders is not terminal lifecycle evidence. An empty
+trade interval cannot pass the order review.
+
+The CLI now returns zero only for `combined_review_pass`, which requires
+both the existing balance-scope checks and the new visible-order checks.
+A balance-only match may therefore return 2. This is a deliberate stricter
+exit contract; update automation to distinguish the two flags. Actual
+terminal-order records and complete lifecycle evidence are still required.
+A validated blocked report is still retained for review;
 malformed inputs refuse publication. Output is private and exclusive,
 with only a digest and scoped result printed. Keep each input and output
 digest independently; do not put account evidence or keys in Git.
@@ -46,7 +64,7 @@ The same bounded descriptor reader as the windowed collector rejects
 linked, nonregular or detected changing files before the offline review.
 Use a trusted local Unix directory.
 
-A zero residual does **not** establish complete history, atomic snapshots,
+A zero residual or matching visible order delta does **not** establish complete history, atomic snapshots,
 authenticated evidence origin, correct account permissions, absence of
 offsetting unexplained movements, deposits, withdrawals, other-symbol
 trades, resets or adjustments. No freshness or live readiness is inferred

@@ -247,3 +247,8 @@ The remaining gates cannot be established by more synthetic data or code complet
 Actual account authentication, continuous operator-host running and
 prospective profitability are not established by these tests. A verified
 file digest is not proof of authenticated broker origin.
+
+- PR #41 digest-pinned Testnet evidence read passed
+  [CI](https://github.com/uulab-official/trading/actions/runs/46662025023).
+  The combined balance/visible-order review is a stricter offline screen;
+  actual authenticated order lifecycle evidence is still outstanding.
