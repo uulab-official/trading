@@ -405,7 +405,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "capture":
-            require(not os.path.lexists(args.output), "evidence_destination_exists")
+            destination = broker.preflight_destination(args.output)
             pairs = scope_pairs([parse_pair(pair) for pair in args.pair])
             reader = broker.TestnetReader(
                 os.environ.get("BINANCE_TESTNET_API_KEY"),
@@ -416,7 +416,7 @@ def main(argv=None):
                 "mode": MODE,
                 "live_orders_enabled": False,
                 "safe_to_submit": False,
-                "evidence_sha256": broker.publish(args.output, evidence),
+                "evidence_sha256": broker.publish(destination, evidence),
                 "open_order_count": len(evidence["open_orders"]),
                 "trade_count": len(evidence["trades"]),
                 "order_trade_checks": order_trade_checks(evidence),

@@ -7,6 +7,8 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -261,6 +263,29 @@ class WindowTests(unittest.TestCase):
                 "USDT": "99999999999999999999999999999999.123456789012345677",
             },
         )
+
+    def test_capture_destination_is_checked_before_account_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "missing" / "out.json"
+            with patch.object(broker, "TestnetReader") as reader, redirect_stderr(StringIO()):
+                result = window.main(
+                    [
+                        "capture",
+                        "--allow-testnet-readonly",
+                        "--pair",
+                        "BTC/USDT",
+                        "--start-ms",
+                        str(START),
+                        "--end-ms",
+                        str(END),
+                        "--output",
+                        str(path),
+                    ]
+                )
+            self.assertEqual(result, 2)
+            reader.assert_not_called()
+            self.assertFalse(path.parent.exists())
 
     def test_pair_mapping_and_window_bounds_fail_before_private_reads(self):
         for pairs, start, end in (

@@ -7,7 +7,10 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
@@ -232,6 +235,35 @@ class ReadonlyTests(unittest.TestCase):
             path.write_bytes(path.read_bytes() + b" ")
             with self.assertRaises(probe.Refused):
                 probe.read_snapshot(path)
+
+    def test_invalid_capture_destination_refuses_before_reader_construction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            occupied = root / "occupied"
+            occupied.write_text("keep")
+            dangling = root / "dangling"
+            dangling.symlink_to(root / "absent")
+            for path in (occupied, dangling, root / "missing" / "out", occupied / "out"):
+                with (
+                    self.subTest(path=path),
+                    patch.object(probe, "TestnetReader") as reader,
+                    redirect_stderr(StringIO()),
+                ):
+                    result = probe.main(
+                        [
+                            "capture",
+                            "--allow-testnet-readonly",
+                            "--symbol",
+                            "BTCUSDT",
+                            "--output",
+                            str(path),
+                        ]
+                    )
+                    self.assertEqual(result, 2)
+                    reader.assert_not_called()
+            self.assertEqual(occupied.read_text(), "keep")
+            self.assertTrue(dangling.is_symlink())
+            self.assertFalse((root / "missing").exists())
 
     def test_cli_requires_opt_in_and_rejects_bad_snapshot(self):
         with self.assertRaises(SystemExit):

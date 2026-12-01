@@ -32,6 +32,10 @@ REQUIREMENTS = {
         "KIS_VTS_CANO",
         "KIS_VTS_ACNT_PRDT_CD",
     ],
+    "binance_testnet_readonly": [
+        "BINANCE_TESTNET_API_KEY",
+        "BINANCE_TESTNET_API_SECRET",
+    ],
 }
 VARIABLES = (
     "TOSS_ACCESS_TOKEN",
@@ -42,6 +46,8 @@ VARIABLES = (
     "KIS_VTS_APPSECRET",
     "KIS_VTS_CANO",
     "KIS_VTS_ACNT_PRDT_CD",
+    "BINANCE_TESTNET_API_KEY",
+    "BINANCE_TESTNET_API_SECRET",
 )
 SECRET = "SYNTHETIC-SECRET-MUST-NEVER-APPEAR"
 UNRELATED = "UNRELATED_PRIVATE_ENVIRONMENT_NAME"
@@ -133,13 +139,14 @@ class BrokerReadinessTests(unittest.TestCase):
 
     def test_existing_toss_token_does_not_require_client_credentials(self):
         report = self.readiness.inspect_environment({"TOSS_ACCESS_TOKEN": SECRET})
-        market, issuance, quote, inquiry = report["capabilities"]
+        market, issuance, quote, inquiry, testnet = report["capabilities"]
         self.assertTrue(market["configuration_present"])
         self.assertEqual(market["missing_variables"], [])
         self.assertFalse(issuance["configuration_present"])
         self.assertTrue(issuance["requires_explicit_opt_in"])
         self.assertFalse(quote["configuration_present"])
         self.assertFalse(inquiry["configuration_present"])
+        self.assertFalse(testnet["configuration_present"])
 
     def test_client_credentials_only_prepare_explicit_token_issuance(self):
         report = self.readiness.inspect_environment(
@@ -163,10 +170,29 @@ class BrokerReadinessTests(unittest.TestCase):
                 "KIS_VTS_APPSECRET": SECRET,
             }
         )
-        quote, inquiry = report["capabilities"][2:]
+        quote, inquiry = report["capabilities"][2:4]
         self.assertTrue(quote["configuration_present"])
         self.assertFalse(inquiry["configuration_present"])
         self.assertEqual(inquiry["missing_variables"], ["KIS_VTS_CANO", "KIS_VTS_ACNT_PRDT_CD"])
+
+    def test_binance_testnet_presence_requires_both_dedicated_values(self):
+        report = self.readiness.inspect_environment({"BINANCE_TESTNET_API_KEY": SECRET})
+        item = report["capabilities"][-1]
+        self.assertEqual(item["id"], "binance_testnet_readonly")
+        self.assertEqual(item["missing_variables"], ["BINANCE_TESTNET_API_SECRET"])
+        self.assertFalse(item["configuration_present"])
+        report = self.readiness.inspect_environment(
+            {
+                "BINANCE_TESTNET_API_KEY": SECRET,
+                "BINANCE_TESTNET_API_SECRET": SECRET,
+            }
+        )
+        self.assert_safe_report(report)
+        self.assertTrue(report["capabilities"][-1]["configuration_present"])
+        self.assertFalse(report["capabilities"][-1]["authenticated"])
+        self.assertFalse(report["safe_to_submit"])
+        self.assertFalse(any(item["configuration_present"] for item in report["capabilities"][:-1]))
+        self.assertNotIn(SECRET, json.dumps(report))
 
     def test_present_values_never_mean_authenticated_or_safe_to_submit(self):
         values = {name: SECRET + "-" + str(index) for index, name in enumerate(VARIABLES)}
@@ -265,6 +291,7 @@ class BrokerReadinessTests(unittest.TestCase):
         self.assertIn("docs/STOCK_PAPER_TOSS_KIS.md", output)
         self.assertIn("docs/KIS_VTS_READONLY_QUOTE.md", output)
         self.assertIn("docs/KIS_VTS_ORDER_SNAPSHOT.md", output)
+        self.assertIn("docs/BINANCE_TESTNET_READONLY.md", output)
         for name in VARIABLES:
             self.assertIn(name, output)
 

@@ -17,6 +17,8 @@ _VARIABLES = (
     "KIS_VTS_APPSECRET",
     "KIS_VTS_CANO",
     "KIS_VTS_ACNT_PRDT_CD",
+    "BINANCE_TESTNET_API_KEY",
+    "BINANCE_TESTNET_API_SECRET",
 )
 _CAPABILITIES = (
     (
@@ -48,6 +50,12 @@ _CAPABILITIES = (
         ),
         "KIS VTS 일별 주문내역 조회",
         "docs/KIS_VTS_ORDER_SNAPSHOT.md",
+    ),
+    (
+        "binance_testnet_readonly",
+        ("BINANCE_TESTNET_API_KEY", "BINANCE_TESTNET_API_SECRET"),
+        "Binance Spot Testnet 읽기 전용 계좌·주문내역 조회",
+        "docs/BINANCE_TESTNET_READONLY.md",
     ),
 )
 _FAILURE = "Broker configuration diagnosis failed; no broker request was made."
@@ -142,6 +150,7 @@ def render_text(report):
                 "다음 단계: 누락된 값은 신뢰하는 로컬 세션에서 설정한 뒤 다시 진단하세요.",
                 "실제 값은 출력하거나 공유하지 말고, 위 문서에서 별도 조회 절차를 확인하세요.",
                 "Toss 토큰 발급은 기존 수집기의 --issue-token 명시적 선택이 필요합니다.",
+                "Binance Testnet 조회는 별도 테스트 계정 키와 명시적 읽기 전용 실행이 필요합니다.",
                 "이 진단은 토큰 발급·갱신, 인증, 네트워크 요청 또는 주문을 수행하지 않습니다.",
                 "비어 있지 않은 문자열이면 존재로 표시하므로 만료·잘못된 형식도 구분하지 않습니다.",
             ]

@@ -323,6 +323,7 @@ def render_index(summary):
         "toss_token_issuance": "토스 토큰 발급 설정",
         "kis_vts_quote": "KIS 모의 현재가 조회",
         "kis_vts_order_inquiry": "KIS 모의 주문 내역 조회",
+        "binance_testnet_readonly": "Binance Spot Testnet 읽기 전용 조회",
     }
     environment_rows = []
     for capability in summary["broker_readiness"]["capabilities"]:
@@ -370,8 +371,8 @@ p{margin:5px 0;color:var(--muted)}.badge{background:#deefe6;color:#226445;paddin
         + links
         + """</div>
 <p style="margin-top:15px;font-size:13px">주문 생명주기와 주문 대조는 같은 합성 시나리오를 따로 실행한 결과입니다. 두 실험의 체결 수를 합산하지 않습니다. 복원 DB는 새 경로의 후보로 남습니다.</p></section>
-<section class="panel"><h2>증권사 연결 준비 상태</h2><p>설정값의 존재 여부만 확인합니다. 값·계좌번호는 이 보고서에 기록하지 않으며 토큰을 발급하거나 조회를 실행하지 않습니다.</p>
-<div class="table-wrap" role="region" aria-label="증권사 설정 상태" tabindex="0"><table><thead><tr><th>기능</th><th>현재 확인 결과</th><th>필요한 설정</th></tr></thead><tbody>"""
+<section class="panel"><h2>거래소·증권사 연결 준비 상태</h2><p>설정값의 존재 여부만 확인합니다. 값·계좌번호는 이 보고서에 기록하지 않으며 토큰을 발급하거나 조회를 실행하지 않습니다.</p>
+<div class="table-wrap" role="region" aria-label="거래소·증권사 설정 상태" tabindex="0"><table><thead><tr><th>기능</th><th>현재 확인 결과</th><th>필요한 설정</th></tr></thead><tbody>"""
         + "".join(environment_rows)
         + """</tbody></table></div></section>
 <footer>정적 실험 보고서 · 각 링크는 같은 결과 폴더의 파일을 엽니다. 보고서를 이동할 때는 폴더 전체를 함께 보관하세요. 현재 인증·실시간 운영 상태는 표시하지 않습니다.</footer>

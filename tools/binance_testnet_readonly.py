@@ -506,11 +506,20 @@ def read_snapshot(path, expected_hash=None):
     return result
 
 
+def preflight_destination(path):
+    """Refuse invalid or occupied destinations before accessing an account."""
+    path = Path(path)
+    parent = path.parent.resolve(strict=True)
+    require(parent.is_dir(), "invalid_snapshot_directory")
+    destination = parent / path.name
+    require(not os.path.lexists(destination), "snapshot_destination_exists")
+    require(os.access(parent, os.W_OK | os.X_OK), "snapshot_directory_not_writable")
+    return destination
+
+
 def publish(path, value):
     """Write private fsynced evidence and publish exclusively; no overwrite."""
-    path = Path(path)
-    path = path.parent.resolve(strict=True) / path.name
-    require(not os.path.lexists(path), "snapshot_destination_exists")
+    path = preflight_destination(path)
     raw = canonical(value)
     require(len(raw) <= MAX_FILE, "oversized_snapshot")
     fd, name = tempfile.mkstemp(prefix=".testnet-evidence-", dir=path.parent)
@@ -548,7 +557,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "capture":
-            require(not os.path.lexists(args.output), "snapshot_destination_exists")
+            destination = preflight_destination(args.output)
             reader = TestnetReader(
                 os.environ.get("BINANCE_TESTNET_API_KEY"),
                 os.environ.get("BINANCE_TESTNET_API_SECRET"),
@@ -558,7 +567,7 @@ def main(argv=None):
                 "mode": MODE,
                 "live_orders_enabled": False,
                 "safe_to_submit": False,
-                "snapshot_sha256": publish(args.output, result),
+                "snapshot_sha256": publish(destination, result),
                 "balance_count": len(result["balances"]),
                 "open_order_count": len(result["open_orders"]),
                 "recent_trade_count": len(result["recent_trades"]),
