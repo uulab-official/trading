@@ -293,6 +293,7 @@ class Coverage:
         self.last_good = None
         self.last_deep_ms = None
         self.streak_start_ms = None
+        self.first_qualifying_window = None
 
     def deep_due(self, now):
         return (
@@ -332,6 +333,21 @@ class Coverage:
             self.last_deep_ms = None
         self.count += 1
         self.last = sample
+        if (
+            self.first_qualifying_window is None
+            and self.streak_start_ms is not None
+            and self.last_deep_ms is not None
+            and start - self.streak_start_ms >= DURATION_MS
+            and 0 <= sample["finished_ms"] - self.last_deep_ms <= MAX_DEEP_GAP_MS
+        ):
+            self.first_qualifying_window = {
+                "started_ms": self.streak_start_ms,
+                "last_sample_started_ms": start,
+                "qualified_ms": sample["finished_ms"],
+                "last_deep_started_ms": self.last_deep_ms,
+                "elapsed_ms": start - self.streak_start_ms,
+                "qualifying_sample_number": self.count,
+            }
 
     def report(self, now):
         integer(now, 1)
@@ -345,6 +361,14 @@ class Coverage:
         deep_current = (
             self.last_deep_ms is not None and 0 <= now - self.last_deep_ms <= MAX_DEEP_GAP_MS
         )
+        # Historical acceptance is reproducible from the audited journal even
+        # after the foreground pilot exits. Do not confuse it with a current
+        # health check, or accept a journal whose latest timestamp is future.
+        historical = (
+            self.first_qualifying_window
+            if last is not None and now >= last["finished_ms"]
+            else None
+        )
         return {
             "mode": "paper_pilot_sampled_evidence",
             "live_orders_enabled": False,
@@ -352,6 +376,8 @@ class Coverage:
             "actual_exchange_authentication_verified": False,
             "continuous_uptime_proven": False,
             "sampled_window_complete": current and deep_current and span >= DURATION_MS,
+            "historical_sampled_window_complete": historical is not None,
+            "first_qualifying_window": None if historical is None else dict(historical),
             "healthy_streak_ms": span,
             "required_duration_ms": DURATION_MS,
             "samples": self.count,

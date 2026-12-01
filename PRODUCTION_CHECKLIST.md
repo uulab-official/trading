@@ -213,4 +213,6 @@ Long-minute capacity extension, closed-order history optimization and integrated
 The remaining gates cannot be established by more synthetic data or code completion alone. No automatic promotion, approval or live trading is authorized by the study or pilot.
 
 - [x] Actual current public-data paper smoke on `bb41820`: [46568786680](https://github.com/uulab-official/trading/actions/runs/46568786680). Logged receipt: 48 BTCUSDT hourly bars, two simulated strategies, one deep-audited sample, verified backup and stopped restore. No account credentials, actual orders, profitability or 14-day duration established. Every later revision still requires its own verification.
-- [ ] Verify operator dashboard capacity/STOP precedence and post-observation freshness changes in exact-head CI.
+- [x] Verify operator dashboard capacity/STOP precedence and post-observation freshness changes in PR #30 CI ([46578495052](https://github.com/uulab-official/trading/actions/runs/46578495052)).
+- [x] Verify strict shared closed-bar freshness in PR #31 CI ([46578656722](https://github.com/uulab-official/trading/actions/runs/46578656722)).
+- [ ] Verify historical 14-day acceptance summary replay in exact-head CI; actual elapsed paper operation remains outstanding.
