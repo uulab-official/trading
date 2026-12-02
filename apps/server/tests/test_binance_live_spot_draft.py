@@ -338,7 +338,8 @@ class LiveDraftTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(broker.decode(guard.read_bytes())["client_id"], calls[0])
         self.assertEqual(
-            self.journal.audit_integrity()["intent_count"] + other.audit_integrity()["intent_count"],
+            self.journal.audit_integrity()["intent_count"]
+            + other.audit_integrity()["intent_count"],
             1,
         )
 
