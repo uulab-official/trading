@@ -323,7 +323,9 @@ def read_pinned(path, digest):
 def capture_window(path, expected, policy, *, clock=archive.now_ms):
     policy_check(policy)
     broker.digest(expected)
-    first = archive.status(path, expected_head=expected, clock=clock, max_age_ms=policy["max_age_ms"])
+    first = archive.status(
+        path, expected_head=expected, clock=clock, max_age_ms=policy["max_age_ms"]
+    )
     require(first["capture_current"], "archive_not_current")
     window = archive.export_window(path, policy["slow"] + 1)
     require(
@@ -331,7 +333,9 @@ def capture_window(path, expected, policy, *, clock=archive.now_ms):
         and window["bars"][-1]["open_ms"] == first["last_open_ms"],
         "archive_changed",
     )
-    last = archive.status(path, expected_head=expected, clock=clock, max_age_ms=policy["max_age_ms"])
+    last = archive.status(
+        path, expected_head=expected, clock=clock, max_age_ms=policy["max_age_ms"]
+    )
     require(last["capture_current"], "archive_not_current")
     return window
 
@@ -372,7 +376,15 @@ def main(argv=None):
         broker.publish(target, result)
         print(broker.canonical(result).decode("ascii"))
         return 3 if result["decision"] == "blocked" else 0
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RuntimeError):
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        ArithmeticError,
+        RuntimeError,
+    ):
         print("Signal risk review refused; no order was sent.", file=sys.stderr)
         return 2
 
