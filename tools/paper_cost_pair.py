@@ -174,7 +174,10 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError):
-        print("Paired study refused; preserve partial evidence. No strategy approved.", file=sys.stderr)
+        print(
+            "Paired study refused; preserve partial evidence. No strategy approved.",
+            file=sys.stderr,
+        )
         return 3
 
 
