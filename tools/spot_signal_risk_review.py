@@ -35,6 +35,7 @@ POLICY_FIELDS = {
     "max_drawdown_bps",
     "fee_buffer_bps",
     "max_age_ms",
+    "max_price_deviation_bps",
 }
 STATE_FIELDS = {
     "version",
@@ -65,7 +66,7 @@ def policy_check(policy):
     require(isinstance(policy, dict) and set(policy) == POLICY_FIELDS, "invalid_risk_policy")
     require(type(policy["version"]) is int and policy["version"] == 1, "invalid_version")
     base = broker.asset(policy["base"])
-    require(base != "USDT" and len(base) <= 20, "invalid_base")
+    require(base != "USDT" and 2 <= len(base) <= 20, "invalid_base")
     require(policy["interval"] in archive.INTERVALS, "invalid_interval")
     strategy_id = policy["strategy_id"]
     require(
@@ -84,6 +85,7 @@ def policy_check(policy):
         broker.integer(policy[key], 1, 9999)
     broker.integer(policy["fee_buffer_bps"], 1, 1000)
     broker.integer(policy["max_age_ms"], 1000, 180_000)
+    broker.integer(policy["max_price_deviation_bps"], 1, 1000)
     return policy
 
 
@@ -209,9 +211,7 @@ def review(window, policy, state, *, side, quantity, limit_price, now):
     free = {row["asset"]: Fraction(row["free"]) for row in state["balances"]}
     locked = {row["asset"]: Fraction(row["locked"]) for row in state["balances"]}
     holdings = {asset: free[asset] + locked[asset] for asset in free}
-    marked = {
-        asset: holdings.get(asset, Fraction(0)) * price for asset, price in prices.items()
-    }
+    marked = {asset: holdings.get(asset, Fraction(0)) * price for asset, price in prices.items()}
     exposure = sum(marked.values(), Fraction(0))
     equity = holdings.get("USDT", Fraction(0)) + exposure
     require(equity > 0, "nonpositive_equity")
@@ -232,6 +232,12 @@ def review(window, policy, state, *, side, quantity, limit_price, now):
     reasons = []
     if signal["side"] != side:
         reasons.append("no_matching_crossover")
+    close = Fraction(signal["close"])
+    deviation = policy["max_price_deviation_bps"]
+    if abs(mark - close) * 10_000 > close * deviation:
+        reasons.append("mark_deviation_from_closed_bar")
+    if abs(limit - mark) * 10_000 > mark * deviation:
+        reasons.append("limit_deviation_from_mark")
     if state["operator_stop"]:
         reasons.append("operator_stop")
     if state["unresolved_orders"]:
@@ -284,6 +290,7 @@ def review(window, policy, state, *, side, quantity, limit_price, now):
         "reasons": reasons,
         "review_id": identity,
         "as_of_ms": now,
+        "account_ref": state["account_ref"],
         "signal": signal,
         "order_preview": {"side": side, "quantity": quantity, "limit_price": limit_price},
         "risk": {
@@ -293,6 +300,8 @@ def review(window, policy, state, *, side, quantity, limit_price, now):
             "projected_total_exposure_bps": projected_total_bps,
             "projected_asset_exposure_bps": projected_asset_bps,
             "fee_buffer_bps": policy["fee_buffer_bps"],
+            "mark_deviation_bps": bps(abs(mark - close), close),
+            "limit_deviation_bps": bps(abs(limit - mark), mark),
         },
         "risk_snapshot_authenticated": False,
         "funding_flows_verified": False,
