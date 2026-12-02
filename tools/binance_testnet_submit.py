@@ -20,8 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "packages/core"))
 
-from tools import binance_testnet_readonly as broker
 from trading_core.order_intent_journal import OrderIntentJournal
+
+from tools import binance_testnet_readonly as broker
 
 BASE = re.compile(r"[A-Z0-9]{2,20}\Z")
 CLIENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,35}\Z")
