@@ -220,16 +220,39 @@ def integrated_review(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--allow-live-readonly", action="store_true", required=True)
+    sub = parser.add_subparsers(dest="command", required=True)
+    identity = sub.add_parser("identify")
+    identity.add_argument("--allow-live-readonly", action="store_true", required=True)
+    collect = sub.add_parser("capture")
+    collect.add_argument("--allow-live-readonly", action="store_true", required=True)
     for name in ("policy", "baseline", "journal", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
+        collect.add_argument("--" + name, type=Path, required=True)
     for name in ("policy-sha256", "baseline-sha256", "account-ref"):
-        parser.add_argument("--" + name, required=True)
-    parser.add_argument("--archive", type=Path)
+        collect.add_argument("--" + name, required=True)
+    collect.add_argument("--archive", type=Path)
     for name in ("archive-head", "side", "quantity", "limit-price"):
-        parser.add_argument("--" + name)
+        collect.add_argument("--" + name)
     args = parser.parse_args(argv)
     try:
+        if args.command == "identify":
+            client = ReadOnlyClient(
+                os.environ.get("BINANCE_LIVE_READONLY_API_KEY"),
+                os.environ.get("BINANCE_LIVE_READONLY_API_SECRET"),
+            )
+            client.check_clock()
+            require(client.permissions() == READONLY_PERMISSIONS, "readonly_permissions_required")
+            account = balance.validate_account(client.account(), client.clock())
+            print(
+                broker.canonical(
+                    {
+                        "mode": "live_readonly_identity",
+                        "account_ref": account["account_ref"],
+                        "readonly_key_permissions_checked": True,
+                        "safe_to_submit": False,
+                    }
+                ).decode("ascii")
+            )
+            return 0
         review_args = (args.archive, args.archive_head, args.side, args.quantity, args.limit_price)
         require(
             all(value is None for value in review_args)
