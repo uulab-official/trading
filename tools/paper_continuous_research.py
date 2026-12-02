@@ -42,6 +42,149 @@ def continuous_input(development, profile):
     return result
 
 
+def signed_bps(delta, reference):
+    """Use the same truncation toward zero as the Rust paper ledger."""
+    consensus.integer(delta)
+    consensus.integer(reference, 1)
+    return (abs(delta) * 10_000 // reference) * (-1 if delta < 0 else 1)
+
+
+def path_diagnostics(curve, initial, block_bars):
+    """Describe one continuously carried account, not independent-fold sums."""
+    consensus.integer(initial, 1)
+    consensus.integer(block_bars, 1)
+    require(curve and len(curve) % block_bars == 0, "wrong_path_block_count")
+    peak = previous = opening = initial
+    maximum_drawdown = below_peak = longest = current = below_initial = 0
+    positive = negative = flat = 0
+    blocks = []
+    for index, point in enumerate(curve):
+        equity = consensus.integer(point["equity_atoms"], 0)
+        peak = max(peak, equity)
+        maximum_drawdown = max(maximum_drawdown, (peak - equity) * 10_000 // peak)
+        current = current + 1 if equity < peak else 0
+        below_peak += int(equity < peak)
+        longest = max(longest, current)
+        below_initial += int(equity < initial)
+        positive += int(equity > previous)
+        negative += int(equity < previous)
+        flat += int(equity == previous)
+        previous = equity
+        if (index + 1) % block_bars == 0:
+            blocks.append(
+                {
+                    "block": len(blocks) + 1,
+                    "bars": block_bars,
+                    "start_equity_atoms": opening,
+                    "end_equity_atoms": equity,
+                    "marked_pnl_atoms": equity - opening,
+                    "return_bps": signed_bps(equity - opening, opening) if opening else None,
+                }
+            )
+            opening = equity
+    return {
+        "bars": len(curve),
+        "close_only_max_drawdown_bps": maximum_drawdown,
+        "below_prior_peak_closes": below_peak,
+        "below_initial_cash_closes": below_initial,
+        "longest_below_peak_streak_bars": longest,
+        "ending_below_peak_streak_bars": current,
+        "positive_close_changes": positive,
+        "negative_close_changes": negative,
+        "flat_close_changes": flat,
+        "positive_blocks": sum(row["marked_pnl_atoms"] > 0 for row in blocks),
+        "negative_blocks": sum(row["marked_pnl_atoms"] < 0 for row in blocks),
+        "blocks": blocks,
+        "intrabar_path_verified": False,
+    }
+
+
+def fill_accounting(attempts, initial, *, start, end, step):
+    """Reconcile marked account cash and lots using exact reported fills."""
+    cash = initial
+    lots = buy_notional = sell_notional = fees = fills = 0
+    previous_execution = None
+    for item in attempts:
+        side = item["side"]
+        require(side in ("Buy", "Sell"), "invalid_fill_side")
+        filled = consensus.integer(item["filled_lots"], 0)
+        requested = consensus.integer(item["requested_lots"], 1)
+        fee = consensus.integer(item["fee_atoms"], 0)
+        price = item["fill_price_atoms_per_lot"]
+        signal = consensus.integer(item["signal_ms"], start, end)
+        require((signal - start + 1) % step == 0, "invalid_signal_boundary")
+        execution = item["execution_ms"]
+        if execution is not None:
+            execution = consensus.integer(execution, start, end)
+            require(
+                execution > signal
+                and (execution - start) % step == 0
+                and (previous_execution is None or execution > previous_execution),
+                "invalid_fill_chronology",
+            )
+            previous_execution = execution
+        require(filled <= requested, "fill_exceeds_request")
+        if not filled:
+            require(fee == 0 and price is None, "nonfill_has_cost")
+            continue
+        require(execution is not None, "fill_without_execution")
+        price = consensus.integer(price, 1)
+        gross = filled * price
+        if side == "Buy":
+            lots += filled
+            cash -= gross + fee
+            buy_notional += gross
+        else:
+            lots -= filled
+            cash += gross - fee
+            sell_notional += gross
+        require(cash >= 0 and lots >= 0, "invalid_reconstructed_account")
+        fees += fee
+        fills += 1
+    return {
+        "reconstructed_cash_atoms": cash,
+        "reconstructed_remaining_lots": lots,
+        "buy_notional_atoms": buy_notional,
+        "sell_notional_atoms": sell_notional,
+        "gross_turnover_atoms": buy_notional + sell_notional,
+        "gross_turnover_bps_of_initial_cash": (buy_notional + sell_notional) * 10_000 // initial,
+        "fees_atoms": fees,
+        "fees_bps_of_initial_cash": fees * 10_000 // initial,
+        "fills": fills,
+    }
+
+
+def compare_profiles(profiles):
+    require(set(profiles) == set(consensus.COSTS), "wrong_cost_profiles")
+    baseline = profiles["baseline"]["results"]
+    stress = profiles["stress"]["results"]
+    expected = [candidate["id"] for candidate in consensus.CANDIDATES]
+    require(
+        [row["id"] for row in baseline] == [row["id"] for row in stress] == expected,
+        "wrong_comparison_candidates",
+    )
+    rows = []
+    for left, right in zip(baseline, stress):
+        initial = left["initial_cash_atoms"]
+        require(initial == right["initial_cash_atoms"], "wrong_comparison_initial_cash")
+        difference = right["final_marked_equity_atoms"] - left["final_marked_equity_atoms"]
+        rows.append(
+            {
+                "id": left["id"],
+                "both_profiles_positive_marked_pnl": all(
+                    row["final_marked_equity_atoms"] > initial for row in (left, right)
+                ),
+                "stress_minus_baseline_marked_equity_atoms": difference,
+                "stress_minus_baseline_marked_return_bps": signed_bps(difference, initial),
+                "stress_minus_baseline_fees_atoms": right["fees_atoms"] - left["fees_atoms"],
+                "stress_minus_baseline_fill_count": right["fills"] - left["fills"],
+                "same_execution_path_proven": False,
+                "causal_cost_attribution_proven": False,
+            }
+        )
+    return rows
+
+
 def summarize(report, envelope):
     require(
         report["mode"] == "offline_paper_continuous_research"
@@ -56,7 +199,9 @@ def summarize(report, envelope):
     )
     cfg = envelope["scenario"]
     replay = report["replay"]
-    start = history.midnight(consensus.START) + (consensus.WARMUP + consensus.TRAIN) * consensus.STEP
+    start = (
+        history.midnight(consensus.START) + (consensus.WARMUP + consensus.TRAIN) * consensus.STEP
+    )
     count = consensus.FOLDS * consensus.TEST
     end = start + count * consensus.STEP - 1
     require(
@@ -95,12 +240,21 @@ def summarize(report, envelope):
             consensus.integer(point["equity_atoms"], 0)
             consensus.integer(point["drawdown_bps"], 0, metrics["drawdown_bps"])
         require(curve[-1]["equity_atoms"] == equity, "continuous_curve_equity")
-        attempts = row["attempts"]
-        fees = sum(consensus.integer(item["fee_atoms"], 0) for item in attempts)
-        fills = sum(consensus.integer(item["filled_lots"], 0) > 0 for item in attempts)
+        accounting = fill_accounting(
+            row["attempts"], initial, start=start, end=end, step=consensus.STEP
+        )
         require(
-            fees == metrics["fees_atoms"] and fills == metrics["fills"],
+            accounting["fees_atoms"] == metrics["fees_atoms"]
+            and accounting["fills"] == metrics["fills"]
+            and accounting["reconstructed_cash_atoms"] == cash
+            and accounting["reconstructed_remaining_lots"] == lots,
             "continuous_attempt_totals",
+        )
+        path = path_diagnostics(curve, initial, count // 4)
+        require(
+            path["close_only_max_drawdown_bps"] <= metrics["drawdown_bps"]
+            and sum(block["marked_pnl_atoms"] for block in path["blocks"]) == equity - initial,
+            "continuous_path_mismatch",
         )
         rows.append(
             {
@@ -115,6 +269,10 @@ def summarize(report, envelope):
                 "position_value_atoms_at_last_mark": equity - cash,
                 "terminal_liquidation_performed": False,
                 "quote_scale": cfg["quote_scale"],
+                "fill_accounting": accounting,
+                "path_diagnostics": path,
+                "marked_pnl_plus_reported_fees_atoms": equity - initial + metrics["fees_atoms"],
+                "fee_addback_is_counterfactual_return": False,
             }
         )
     return rows
@@ -203,6 +361,7 @@ def run(binary, output, *, downloader=history.download_day, runner=invoke):
             "separate_accounts_not_portfolio": True,
             "cash_reference_return_bps": 0,
             "profiles": profiles,
+            "paired_cost_comparison": compare_profiles(profiles),
         }
         study.publish(output / "result.json", result)
         history.sync_directory(receipts)

@@ -32,3 +32,28 @@ python tools/paper_continuous_research.py --allow-public-download \
   --binary apps/server/target/release/trading-server \
   --output continuous-paper-evidence
 ```
+
+## Continuous-path and cost diagnostics
+
+The report now reconstructs final cash and held lots from the ordered,
+exact simulated fills, with separate buy/sell notional, paid fees and
+gross turnover relative to initial paper cash. A mismatch, impossible
+negative cash/holdings, fill on or before its signal, or a fill without
+price/quantity evidence refuses the result. This is a consistency check
+on the simulated account, not independent broker reconciliation.
+
+The marked equity path retains four equal 288-bar chronological blocks
+without resetting positions or capital, close-only drawdown, the longest
+and current consecutive closes below the prior peak, closes below
+initial cash, and positive/negative/flat changes. Block P&L amounts must
+sum to the final marked P&L. Close-only drawdown cannot exceed the
+engine's broader sampled open/fill/close maximum. These are sampled
+observations, not an intrabar risk bound. Fee addback is a descriptive
+accounting quantity, not a simulated zero-fee counterfactual.
+
+Both modeled cost profiles are compared per candidate on identical
+data. Report marked-equity and fee differences and whether both profiles
+have positive marked P&L. Different execution paths remain possible;
+this is neither a causal decomposition nor a selection rule. There is
+still no automatic promotion, live orders, terminal liquidation or
+proof of prospective profitability.
