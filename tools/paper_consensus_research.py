@@ -5,6 +5,7 @@ import copy
 import os
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -61,6 +62,62 @@ SAFETY = {
 }
 
 
+@dataclass(frozen=True)
+class Experiment:
+    name: str
+    interval: str
+    start: date
+    development_days: int
+    holdout_days: int
+    warmup: int
+    train: int
+    test: int
+    folds: int
+    block_size: int
+
+    @property
+    def step(self):
+        return archive.INTERVALS[self.interval]
+
+    @property
+    def bars_per_day(self):
+        return history.DAY_MS // self.step
+
+    @property
+    def development_bars(self):
+        return self.development_days * self.bars_per_day
+
+    @property
+    def holdout_bars(self):
+        return self.holdout_days * self.bars_per_day
+
+    @property
+    def policy(self):
+        return {
+            **POLICY,
+            "min_active_folds": (2 * self.folds + 2) // 3,
+            "min_positive_folds": self.folds // 2 + 1,
+        }
+
+
+HOURLY = Experiment(
+    "original_hourly", "1h", START, DEV_DAYS, HOLDOUT_DAYS, WARMUP, TRAIN, TEST, FOLDS, 6
+)
+FOUR_HOUR = Experiment(
+    "later_four_hour", "4h", date(2025, 10, 16), 112, 14, 48, 120, 24, 21, 7
+)
+
+
+def validate_experiment(experiment):
+    require(experiment in (HOURLY, FOUR_HOUR), "unknown_experiment")
+    require(
+        experiment.development_bars
+        == experiment.warmup + experiment.train + experiment.test * experiment.folds
+        and experiment.folds % experiment.block_size == 0,
+        "invalid_experiment_geometry",
+    )
+
+
 def require(condition, reason):
     study.require(condition, reason)
 
@@ -72,9 +129,14 @@ def integer(value, minimum=None, maximum=None):
     return value
 
 
-def template():
+def template(experiment=HOURLY):
+    validate_experiment(experiment)
     cfg = copy.deepcopy(study.TEMPLATE)
-    cfg.update(warmup_bars=WARMUP, strategies=copy.deepcopy(CANDIDATES))
+    cfg.update(
+        timeframe=experiment.interval,
+        warmup_bars=experiment.warmup,
+        strategies=copy.deepcopy(CANDIDATES),
+    )
     return cfg
 
 
@@ -111,26 +173,28 @@ def metrics(result, candidate):
     }
 
 
-def assess(report, candidate):
+def assess(report, candidate, *, experiment=HOURLY):
+    validate_experiment(experiment)
+    policy = experiment.policy
     require(
         report["mode"] == "offline_paper_archive_research"
         and report["source"] == history.SOURCE
         and report["live_orders_enabled"] is False
-        and integer(report["input_bar_count"]) == DEV_BARS,
+        and integer(report["input_bar_count"]) == experiment.development_bars,
         "unexpected_development_report",
     )
     research = report["research"]
     require(
         research["config"]
         == {
-            "train_bars": TRAIN,
-            "test_bars": TEST,
+            "train_bars": experiment.train,
+            "test_bars": experiment.test,
             "min_train_fills": 1,
-            "max_train_drawdown_bps": POLICY["max_drawdown_bps"],
+            "max_train_drawdown_bps": policy["max_drawdown_bps"],
         }
-        and research["warmup_bars"] == WARMUP
+        and research["warmup_bars"] == experiment.warmup
         and research["unused_trailing_bars"] == 0
-        and len(research["folds"]) == FOLDS,
+        and len(research["folds"]) == experiment.folds,
         "wrong_fold_configuration",
     )
     returns = []
@@ -138,12 +202,13 @@ def assess(report, candidate):
     fold_fees = []
     active = positive = raw_positive = evaluated = fills = worst = halts = 0
     for i, fold in enumerate(research["folds"]):
-        first = history.midnight(START) + (WARMUP + TRAIN + i * TEST) * STEP
+        offset = experiment.warmup + experiment.train + i * experiment.test
+        first = history.midnight(experiment.start) + offset * experiment.step
         require(
             fold["fold"] == i + 1
             and fold["test_start_ms"] == first
-            and fold["test_end_ms"] == first + TEST * STEP - 1
-            and fold["train_start_ms"] == first - TRAIN * STEP
+            and fold["test_end_ms"] == first + experiment.test * experiment.step - 1
+            and fold["train_start_ms"] == first - experiment.train * experiment.step
             and fold["train_end_ms"] == first - 1
             and [row["id"] for row in fold["training_candidates"]] == [candidate],
             "wrong_fold_scope",
@@ -177,23 +242,26 @@ def assess(report, candidate):
     mean = None if not evaluated else (abs(total) // evaluated) * (-1 if total < 0 else 1)
     require(
         research["evaluated_folds"] == evaluated
-        and research["skipped_folds"] == FOLDS - evaluated
+        and research["skipped_folds"] == experiment.folds - evaluated
         and research["positive_test_folds"] == raw_positive
         and research["mean_test_return_bps"] == mean
         and research["worst_test_drawdown_bps"] == (worst if evaluated else None),
         "fold_summary_mismatch",
     )
-    blocks = [sum(scores[i : i + 6]) for i in range(0, FOLDS, 6)]
+    blocks = [
+        sum(scores[i : i + experiment.block_size])
+        for i in range(0, experiment.folds, experiment.block_size)
+    ]
     reasons = []
-    if active < POLICY["min_active_folds"]:
+    if active < policy["min_active_folds"]:
         reasons.append("insufficient_active_folds")
-    if positive < POLICY["min_positive_folds"]:
+    if positive < policy["min_positive_folds"]:
         reasons.append("insufficient_positive_folds")
-    if total < POLICY["min_mean_bps_all_folds"] * FOLDS:
+    if total < policy["min_mean_bps_all_folds"] * experiment.folds:
         reasons.append("mean_return_below_threshold")
-    if min(blocks) < POLICY["min_chronological_block_sum_bps"]:
+    if min(blocks) < policy["min_chronological_block_sum_bps"]:
         reasons.append("negative_chronological_block")
-    if worst > POLICY["max_drawdown_bps"] or halts:
+    if worst > policy["max_drawdown_bps"] or halts:
         reasons.append("risk_or_drawdown_limit")
     return {
         "eligible": not reasons,
@@ -214,24 +282,29 @@ def assess(report, candidate):
     }
 
 
-def development_context(envelope):
+def development_context(envelope, *, experiment=HOURLY):
     """Retrospective context only; never an input to candidate selection."""
+    validate_experiment(experiment)
     bars = envelope["scenario"]["bars"]
-    require(len(bars) == DEV_BARS, "wrong_development_count")
+    require(len(bars) == experiment.development_bars, "wrong_development_count")
     rows = []
-    for i in range(FOLDS):
-        offset = WARMUP + TRAIN + i * TEST
-        start = history.midnight(START) + offset * STEP
+    for i in range(experiment.folds):
+        offset = experiment.warmup + experiment.train + i * experiment.test
+        start = history.midnight(experiment.start) + offset * experiment.step
         context = study.holdout_price_context(
-            {"scenario": {"bars": bars[offset : offset + TEST]}}, start, TEST
+            {"scenario": {"bars": bars[offset : offset + experiment.test]}},
+            start,
+            experiment.test,
+            interval=experiment.interval,
         )
         rows.append({"fold": i + 1, **context})
     return rows
 
 
-def paired_diagnostics(profiles, context):
+def paired_diagnostics(profiles, context, *, experiment=HOURLY):
     """Compare matching test windows without claiming a causal fee decomposition."""
-    require(set(profiles) == set(COSTS) and len(context) == FOLDS, "wrong_paired_scope")
+    validate_experiment(experiment)
+    require(set(profiles) == set(COSTS) and len(context) == experiment.folds, "wrong_paired_scope")
     baseline, stress = (profiles[name] for name in ("baseline", "stress"))
     groups = {
         regime: {
@@ -263,7 +336,7 @@ def paired_diagnostics(profiles, context):
     }
     for profile in profiles.values():
         for field in ("fold_returns_bps", "fold_fills", "fold_fees_atoms"):
-            require(len(profile[field]) == FOLDS, "wrong_paired_count")
+            require(len(profile[field]) == experiment.folds, "wrong_paired_count")
     for i, row in enumerate(context):
         require(row["fold"] == i + 1 and row["regime"] in groups, "wrong_context_scope")
         group = groups[row["regime"]]
@@ -323,7 +396,16 @@ def holdout_pass(row):
     )
 
 
-def run(binary, output, *, downloader=history.download_day, runner=study.run_research):
+def run(
+    binary,
+    output,
+    *,
+    downloader=history.download_day,
+    runner=study.run_research,
+    experiment=HOURLY,
+):
+    validate_experiment(experiment)
+    policy = experiment.policy
     binary = Path(binary).resolve(strict=True)
     require(binary.is_file() and os.access(binary, os.X_OK), "invalid_binary")
     pinned = suite.executable_digest(binary)
@@ -333,27 +415,29 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
     output.mkdir(mode=0o700)
     receipts = output / "receipts"
     receipts.mkdir(mode=0o700)
-    cfg = template()
+    cfg = template(experiment)
     template_sha = study.publish(output / "template.json", cfg)
-    start_ms = history.midnight(START)
-    holdout_start = start_ms + DEV_BARS * STEP
-    holdout_end = holdout_start + HOLDOUT_BARS * STEP - 1
+    start_ms = history.midnight(experiment.start)
+    holdout_start = start_ms + experiment.development_bars * experiment.step
+    holdout_end = holdout_start + experiment.holdout_bars * experiment.step - 1
     experiment_sha = study.publish(
         output / "experiment.json",
         {
             "version": 1,
             **SAFETY,
             "symbol": study.SYMBOL,
-            "interval": study.INTERVAL,
-            "start": START.isoformat(),
-            "development_days": DEV_DAYS,
-            "holdout_days": HOLDOUT_DAYS,
-            "warmup_bars": WARMUP,
-            "train_bars": TRAIN,
-            "test_bars": TEST,
-            "folds": FOLDS,
+            "interval": experiment.interval,
+            "experiment": experiment.name,
+            "chronological_block_size": experiment.block_size,
+            "start": experiment.start.isoformat(),
+            "development_days": experiment.development_days,
+            "holdout_days": experiment.holdout_days,
+            "warmup_bars": experiment.warmup,
+            "train_bars": experiment.train,
+            "test_bars": experiment.test,
+            "folds": experiment.folds,
             "cost_profiles": COSTS,
-            "policy": POLICY,
+            "policy": policy,
             "template_sha256": template_sha,
             "binary_sha256": pinned,
         },
@@ -362,11 +446,11 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
     print(f"Fixed experiment SHA-256: {experiment_sha}", flush=True)
     selection = [
         "--train-bars",
-        str(TRAIN),
+        str(experiment.train),
         "--min-train-fills",
         "1",
         "--max-train-drawdown-bps",
-        str(POLICY["max_drawdown_bps"]),
+        str(policy["max_drawdown_bps"]),
     ]
 
     def invoke(command, envelope, args, label, root):
@@ -384,14 +468,26 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
         raw = root / "raw"
         raw.mkdir(mode=0o700)
         days = [
-            study.collect_day(START + timedelta(days=i), raw, receipts, downloader=downloader)
-            for i in range(DEV_DAYS)
+            study.collect_day(
+                experiment.start + timedelta(days=i),
+                raw,
+                receipts,
+                downloader=downloader,
+                interval=experiment.interval,
+            )
+            for i in range(experiment.development_days)
         ]
         development, dev_sha = study.export_envelope(
-            output, raw, days, "development", start=START, template=cfg
+            output,
+            raw,
+            days,
+            "development",
+            start=experiment.start,
+            template=cfg,
+            interval=experiment.interval,
         )
-        require(len(development["scenario"]["bars"]) == DEV_BARS, "wrong_development_count")
-        context = development_context(development)
+        require(len(development["scenario"]["bars"]) == experiment.development_bars, "wrong_development_count")
+        context = development_context(development, experiment=experiment)
         context_sha = study.publish(output / "development-market-context.json", context)
         diagnostics = []
         for candidate in CANDIDATES:
@@ -401,16 +497,21 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
                 walk, sha = invoke(
                     "paper-walk-forward",
                     variant(development, candidate, profile),
-                    ["--archive-input", "--test-bars", str(TEST), *selection],
+                    ["--archive-input", "--test-bars", str(experiment.test), *selection],
                     label,
                     root,
                 )
-                profiles[profile] = {**assess(walk, candidate["id"]), "report_sha256": sha}
+                profiles[profile] = {
+                    **assess(walk, candidate["id"], experiment=experiment),
+                    "report_sha256": sha,
+                }
             diagnostics.append(
                 {
                     "id": candidate["id"],
                     "profiles": profiles,
-                    "paired_diagnostics": paired_diagnostics(profiles, context),
+                    "paired_diagnostics": paired_diagnostics(
+                        profiles, context, experiment=experiment
+                    ),
                 }
             )
         best = select(diagnostics)
@@ -421,14 +522,14 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
                 plan, sha = invoke(
                     "paper-holdout-plan",
                     variant(development, candidate, profile),
-                    ["--holdout-bars", str(HOLDOUT_BARS), *selection],
+                    ["--holdout-bars", str(experiment.holdout_bars), *selection],
                     f"plan-{profile}",
                     root,
                 )
                 require(
                     plan["mode"] == "offline_paper_holdout_plan"
                     and plan["source"] == history.SOURCE
-                    and plan["development_bar_count"] == DEV_BARS
+                    and plan["development_bar_count"] == experiment.development_bars
                     and plan["holdout_start_ms"] == holdout_start
                     and plan["holdout_end_ms"] == holdout_end
                     and plan["selected_strategy"] in (best, None),
@@ -445,7 +546,7 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
             "experiment_sha256": experiment_sha,
             "development_manifest_sha256": dev_sha,
             "development_market_context_sha256": context_sha,
-            "development_bars": DEV_BARS,
+            "development_bars": experiment.development_bars,
             "cash_reference_return_bps": 0,
             "candidates": diagnostics,
             "ranked_best": best,
@@ -459,33 +560,43 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
             **SAFETY,
             "version": 1,
             "mode": "fixed_dual_cost_paper_research",
+            "experiment": experiment.name,
+            "interval": experiment.interval,
             "experiment_sha256": experiment_sha,
             "screen_sha256": screen_sha,
-            "development_bars": DEV_BARS,
-            "candidate_profile_fold_evaluations": len(CANDIDATES) * len(COSTS) * FOLDS,
+            "development_bars": experiment.development_bars,
+            "candidate_profile_fold_evaluations": len(CANDIDATES) * len(COSTS) * experiment.folds,
             "selected_strategy": frozen,
             "reserved_data_requested": False,
             "decision": "cash_reference_no_candidate",
             "cash_reference_return_bps": 0,
         }
         if frozen is not None:
-            for i in range(DEV_DAYS, DEV_DAYS + HOLDOUT_DAYS):
+            for i in range(experiment.development_days, experiment.development_days + experiment.holdout_days):
                 days.append(
                     study.collect_day(
-                        START + timedelta(days=i),
+                        experiment.start + timedelta(days=i),
                         raw,
                         receipts,
                         downloader=downloader,
                         cross_check=True,
+                        interval=experiment.interval,
                     )
                 )
             full, full_sha = study.export_envelope(
-                output, raw, days, "full", start=START, template=cfg
+                output,
+                raw,
+                days,
+                "full",
+                start=experiment.start,
+                template=cfg,
+                interval=experiment.interval,
             )
             require(
                 full["source_id"] == development["source_id"]
-                and full["scenario"]["bars"][:DEV_BARS] == development["scenario"]["bars"]
-                and len(full["scenario"]["bars"]) == DEV_BARS + HOLDOUT_BARS,
+                and full["scenario"]["bars"][:experiment.development_bars] == development["scenario"]["bars"]
+                and len(full["scenario"]["bars"])
+                == experiment.development_bars + experiment.holdout_bars,
                 "development_prefix_changed",
             )
             tested = {}
@@ -517,9 +628,11 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
                 }
             result.update(
                 reserved_data_requested=True,
-                holdout_bars=HOLDOUT_BARS,
+                holdout_bars=experiment.holdout_bars,
                 full_manifest_sha256=full_sha,
-                market_context=study.holdout_price_context(full, holdout_start, HOLDOUT_BARS),
+                market_context=study.holdout_price_context(
+                    full, holdout_start, experiment.holdout_bars, interval=experiment.interval
+                ),
                 holdout=tested,
                 decision=(
                     "candidate_for_further_research_only"
@@ -540,9 +653,11 @@ def main(argv=None):
     parser.add_argument("--allow-public-download", action="store_true", required=True)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--four-hour-followup", action="store_true")
     args = parser.parse_args(argv)
+    experiment = FOUR_HOUR if args.four_hour_followup else HOURLY
     try:
-        print(archive.canonical(run(args.binary, args.output)))
+        print(archive.canonical(run(args.binary, args.output, experiment=experiment)))
         return 0
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         parser.exit(2, "Dual-cost paper research refused; preserve evidence.\n")

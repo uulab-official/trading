@@ -125,14 +125,14 @@ def run_research(binary, command, args, directory):
     return value, result.stdout
 
 
-def collect_day(day, raw_dir, receipt_dir, *, downloader, cross_check=False):
+def collect_day(day, raw_dir, receipt_dir, *, downloader, cross_check=False, interval=INTERVAL):
     candidate = raw_dir / f"capture-{day.isoformat()}"
-    receipt = downloader(SYMBOL, INTERVAL, day, candidate, cross_check_rest=cross_check)
-    name = history.filename(SYMBOL, INTERVAL, day)
+    receipt = downloader(SYMBOL, interval, day, candidate, cross_check_rest=cross_check)
+    name = history.filename(SYMBOL, interval, day)
     require(
         receipt["filename"] == name
         and receipt["date"] == day.isoformat()
-        and receipt["bars"] == 24
+        and receipt["bars"] == history.DAY_MS // archive.INTERVALS[interval]
         and receipt["live_orders_enabled"] is False
         and receipt["rest_same_provider_cross_checked"] is cross_check,
         "unexpected_download_receipt",
@@ -153,12 +153,12 @@ def research_template(cost_stress=False):
     return template
 
 
-def export_envelope(output, raw_dir, days, label, *, start=START, template=None):
+def export_envelope(output, raw_dir, days, label, *, start=START, template=None, interval=INTERVAL):
     template = TEMPLATE if template is None else template
     manifest = output / f"{label}-manifest.json"
     head = publish(
         manifest,
-        {"version": 1, "symbol": SYMBOL, "interval": INTERVAL, "days": days},
+        {"version": 1, "symbol": SYMBOL, "interval": interval, "days": days},
     )
     return (
         history.export_research(
@@ -167,15 +167,15 @@ def export_envelope(output, raw_dir, days, label, *, start=START, template=None)
             raw_dir,
             template,
             start_open_ms=history.midnight(start),
-            count=len(days) * 24,
+            count=len(days) * (history.DAY_MS // archive.INTERVALS[interval]),
         ),
         head,
     )
 
 
-def holdout_price_context(envelope, start_ms, bars_count):
+def holdout_price_context(envelope, start_ms, bars_count, *, interval=INTERVAL):
     """Describe the reserved market window, not an executable benchmark."""
-    step = archive.INTERVALS[INTERVAL]
+    step = archive.INTERVALS[interval]
     require(type(bars_count) is int and 2 <= bars_count <= 240, "invalid_context_count")
     require(
         type(start_ms) is int and start_ms > 0 and start_ms % step == 0, "invalid_context_start"

@@ -79,3 +79,32 @@ fill counts nor shared data prove identical execution paths. The new
 diagnostics do not alter the fixed candidate grid, selection thresholds,
 dates or cost assumptions. Replaying this already observed development
 set is not independent confirmation.
+
+## Separate later four-hour exploratory profile
+
+The fixed `--four-hour-followup` profile uses the same six indicator
+parameter sets and the same illustrative risk, position and transaction
+cost assumptions. It changes the candle horizon, not the production
+strategy. Development is 112 UTC days (2025-10-16 through 2026-02-04),
+672 four-hour bars, with a reserved 14-day window (2026-02-05 through
+2026-02-18, 84 bars). The periods do not overlap the hourly experiment's
+development or reserved dates. Its 21 test folds each cover 24 four-hour
+bars; 48 warmup and 120 training bars precede each fold. There are three
+chronological seven-fold blocks and 252 candidate/profile/fold slots.
+The activity minimum is 14/21 and the positive rounded-bps minimum is
+11/21, derived from the unchanged two-thirds active and strict-majority
+positive criteria. Both cost profiles, nonnegative block sums, mean
+score, risk and reserved-period rules remain mandatory. Changing the
+horizon and dates together does not establish that the horizon alone
+caused a performance difference. The second profile is exploratory,
+not independent proof of statistical significance or profitability.
+
+```sh
+python tools/paper_consensus_research.py --allow-public-download \
+  --four-hour-followup --binary apps/server/target/release/trading-server \
+  --output four-hour-evidence
+```
+
+The new public-data workflow pins the same Rust executable and runs
+this separate fixed profile; it does not change the original hourly
+defaults. Both successful and no-candidate research results are retained.
