@@ -231,6 +231,7 @@ def nonzero(holdings):
 
 
 def consume(lots, quantity):
+    require(quantity > 0, "invalid_disposal_quantity")
     cost = Fraction(0)
     while quantity:
         require(bool(lots), "inventory_cost_basis_missing")
@@ -260,6 +261,8 @@ def replay(orders, account_ref):
     summaries = []
     trade_count = 0
     all_acks = True
+    fees = {}
+    realized_by_asset = {}
     for item in orders:
         require(item["account_ref"] == account_ref, "account_binding_mismatch")
         require(
@@ -289,6 +292,8 @@ def replay(orders, account_ref):
             fee = Fraction(trade["fee"])
             fee_asset = trade["fee_asset"]
             require(fee == 0 or fee_asset in (asset, "USDT"), "third_asset_fee_unsupported")
+            if fee:
+                fees[fee_asset] = fees.get(fee_asset, Fraction(0)) + fee
             base_fee = fee if fee_asset == asset else Fraction(0)
             quote_fee = fee if fee_asset == "USDT" else Fraction(0)
             if trade["buyer"]:
@@ -303,6 +308,8 @@ def replay(orders, account_ref):
                 order_pnl += proceeds - consume(inventory, qty + base_fee)
                 cash += proceeds
         realized += order_pnl
+        realized_by_asset[asset] = realized_by_asset.get(asset, Fraction(0)) + order_pnl
+        exact(realized)
         expected = {"USDT": cash}
         for name, entries in lots.items():
             expected[name] = sum((qty for qty, _ in entries), Fraction(0))
@@ -343,6 +350,10 @@ def replay(orders, account_ref):
         "ending_cash_usdt": exact(cash),
         "fifo_realized_pnl_usdt": exact(realized),
         "remaining_cost_usdt": exact(remaining_cost),
+        "fees_by_asset": {asset: exact(value) for asset, value in sorted(fees.items())},
+        "realized_by_asset_usdt": {
+            asset: exact(value) for asset, value in sorted(realized_by_asset.items())
+        },
         "positions": positions,
         "orders": summaries,
         "all_ack_files_correlated": all_acks,
@@ -375,6 +386,7 @@ def read_manifest(path, sha):
     require(bool(entries), "empty_fifo_manifest")
     used = {path.name}
     orders = []
+    trade_count = 0
     for entry in entries:
         require(set(entry) == {"plan", "baseline", "evidence", "ack"}, "invalid_manifest_entry")
         refs = {}
@@ -397,6 +409,8 @@ def read_manifest(path, sha):
         plan = live.read_plan(plan_path, plan_sha)
         before = balance.read_baseline(baseline_path, baseline_sha, plan, plan_sha)
         report = pinned_json(report_path, report_sha)
+        trade_count += broker.integer(report["trade_count"], 0, 999)
+        require(trade_count <= MAX_TRADES, "trade_budget_exceeded")
         ack = None
         ack_sha = None
         if refs["ack"] is not None:
