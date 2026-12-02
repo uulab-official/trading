@@ -456,10 +456,14 @@ struct ReplayRunner {
 
 impl ReplayRunner {
     fn new(input: &ReplayInput, prepared: &Prepared, spec: &StrategySpec) -> Result<Self> {
+        Self::with_binding(input, strategy(spec, input, prepared)?)
+    }
+
+    fn with_binding(input: &ReplayInput, strategy: StrategyBinding) -> Result<Self> {
         let mut ledger = PaperLedger::new(input.account.clone())?;
         ledger.apply(event("risk-policy".into(), Action::ConfigureRisk(input.risk)))?;
         Ok(Self {
-            ledger, strategy: strategy(spec, input, prepared)?, pending: None,
+            ledger, strategy, pending: None,
             attempts: Vec::new(), equity_curve: Vec::new(), buy_signals: 0,
             sell_signals: 0, max_dd: 0, processed_bars: 0,
         })
@@ -525,7 +529,7 @@ impl ReplayRunner {
         Ok(())
     }
 
-    fn report(&self, input: &ReplayInput, spec: &StrategySpec, seal_bars: bool, event_limit: i64) -> Result<StrategyReport> {
+    fn report(&self, input: &ReplayInput, id: &str, seal_bars: bool, event_limit: i64) -> Result<StrategyReport> {
         let mut attempts = self.attempts.clone();
         if let Some(intent) = self.pending.as_ref() {
             attempts.push(Attempt { side: intent.side, signal_ms: intent.signal_ms,
@@ -537,7 +541,7 @@ impl ReplayRunner {
         let last = account.risk.as_ref().and_then(|risk| risk.last_report.as_ref()).context("No evaluation sample")?;
         let fees_atoms = attempts.iter().try_fold(0u64, |total, a| total.checked_add(a.fee_atoms).context("Report fee overflow"))?;
         Ok(StrategyReport {
-            id: spec.id.clone(), initial_cash_atoms: input.account.initial_cash,
+            id: id.to_owned(), initial_cash_atoms: input.account.initial_cash,
             final_cash_atoms: account.cash, final_equity_atoms: last.equity,
             realized_pnl_atoms: account.realized_pnl, unrealized_pnl_atoms: last.unrealized_pnl,
             return_bps: (i128::from(last.equity) - i128::from(input.account.initial_cash)) * 10_000 / i128::from(input.account.initial_cash),
@@ -553,7 +557,7 @@ impl ReplayRunner {
 fn run_one(input: &ReplayInput, prepared: &Prepared, spec: &StrategySpec, seal_bars: bool, event_limit: i64) -> Result<Run> {
     let mut runner = ReplayRunner::new(input, prepared, spec)?;
     runner.consume(input, prepared, seal_bars, event_limit)?;
-    let report = runner.report(input, spec, seal_bars, event_limit)?;
+    let report = runner.report(input, &spec.id, seal_bars, event_limit)?;
     Ok(Run { report, ledger: runner.ledger })
 }
 
@@ -814,9 +818,61 @@ pub struct ContinuousResearchReport {
     pub range_end_sha256: String,
     pub input_bar_count: usize,
     pub replay: ReplayReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_entry_reference: Option<StrategyReport>,
+}
+
+const REFERENCE_ID: &str = "fixed-entry-reference";
+
+/// This reference is internal to the continuous research command. It is
+/// not a StrategyKind, is not selectable by walk-forward research, and
+/// is not registered with the worker. It emits exactly one buy signal
+/// at the first evaluated close, regardless of price direction.
+struct FixedEntryReference {
+    remaining_warmup: usize,
+    emitted: bool,
+}
+
+impl Strategy for FixedEntryReference {
+    fn name(&self) -> &str { REFERENCE_ID }
+
+    fn on_candle(&mut self, _candle: &Candle) -> Signal {
+        if self.remaining_warmup > 0 {
+            self.remaining_warmup -= 1;
+            Signal::Hold
+        } else if !self.emitted {
+            self.emitted = true;
+            Signal::Buy
+        } else {
+            Signal::Hold
+        }
+    }
+
+    fn get_parameters(&self) -> serde_json::Value {
+        serde_json::json!({"kind": "fixed_entry_reference_v1"})
+    }
+}
+
+fn fixed_entry_reference(scenario: &ReplayInput) -> Result<StrategyReport> {
+    let prepared = prepare_bounded(scenario, MAX_CONTINUOUS_RESEARCH_BARS)?;
+    ensure!(scenario.strategies.iter().all(|spec|
+        !spec.id.eq_ignore_ascii_case(REFERENCE_ID)), "Reserved benchmark ID");
+    let binding = StrategyBinding::new(&prepared.symbol, &scenario.timeframe,
+        Box::new(FixedEntryReference { remaining_warmup: scenario.warmup_bars, emitted: false }))?;
+    let mut runner = ReplayRunner::with_binding(scenario, binding)?;
+    runner.consume(scenario, &prepared, false, MAX_EVENTS)?;
+    runner.report(scenario, REFERENCE_ID, false, MAX_EVENTS)
 }
 
 pub fn continuous_research(input: &ArchiveResearchInput) -> Result<ContinuousResearchReport> {
+    continuous_research_inner(input, false)
+}
+
+pub fn continuous_research_with_reference(input: &ArchiveResearchInput) -> Result<ContinuousResearchReport> {
+    continuous_research_inner(input, true)
+}
+
+fn continuous_research_inner(input: &ArchiveResearchInput, include_reference: bool) -> Result<ContinuousResearchReport> {
     validate_research_source(input)?;
     let (replay, _) = experiment_bounded(
         &input.scenario, false, MAX_CONTINUOUS_RESEARCH_BARS, MAX_EVENTS,
@@ -831,6 +887,9 @@ pub fn continuous_research(input: &ArchiveResearchInput) -> Result<ContinuousRes
         range_end_sha256: input.range_end_sha256.clone(),
         input_bar_count: input.scenario.bars.len(),
         replay,
+        fixed_entry_reference: if include_reference {
+            Some(fixed_entry_reference(&input.scenario)?)
+        } else { None },
     })
 }
 
@@ -1467,7 +1526,7 @@ impl ForwardStream {
         for (index, spec) in input.scenario.strategies.iter().enumerate() {
             let mut runner = ReplayRunner::new(&input.scenario, &prepared, spec)?;
             runner.consume(&input.scenario, &prepared, true, storage.event_limit())?;
-            ensure!(runner.report(&input.scenario, spec, true, storage.event_limit())? == report.replay.results[index],
+            ensure!(runner.report(&input.scenario, &spec.id, true, storage.event_limit())? == report.replay.results[index],
                 "Initial incremental strategy reconstruction differs");
             let checkpoint = report.accounts[index].checkpoint.clone();
             let path = storage.path(directory, &spec.id);
@@ -1524,7 +1583,7 @@ impl ForwardStream {
         // All candidates must validate the entire suffix before any DB changes.
         for (account, spec) in self.accounts.iter_mut().zip(&input.scenario.strategies) {
             account.runner.consume(&input.scenario, &prepared, true, self.storage.event_limit())?;
-            results.push(account.runner.report(&input.scenario, spec, true, self.storage.event_limit())?);
+            results.push(account.runner.report(&input.scenario, &spec.id, true, self.storage.event_limit())?);
         }
         let mut accounts = Vec::with_capacity(self.accounts.len());
         for (account, spec) in self.accounts.iter_mut().zip(&input.scenario.strategies) {

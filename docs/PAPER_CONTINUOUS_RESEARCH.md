@@ -102,3 +102,28 @@ The previous exact-head arithmetic research run
 successfully reconstructed all 13,824 sampled closes (1,152 times six
 candidates times two cost profiles), with the same reported P&L.
 The new execution audit requires its own verification.
+
+## Fixed-entry paper reference
+
+The optional Rust continuous-research reference emits a single buy
+signal at the first evaluated candle close and holds the resulting
+position. It uses the same delayed simulated fill, requested quantity,
+account cash, market grid, fees, slippage, participation and risk rules
+as the candidate accounts. It never retries a rejected/partial entry
+and does not liquidate at the end. It is internal to this command,
+not a deserializable strategy candidate or a production worker rule.
+The ordinary continuous-research command's candidate reports are
+unchanged when the option is absent.
+
+The Python comparison now requests this additional separate account
+under each cost assumption and applies the same independent accounting
+and execution audits to it. It reports exact marked P&L versus zero
+return cash and versus the fixed-entry reference, and sampled drawdown
+differences. A no-fill or partial-fill reference is explicitly labeled
+and does not receive relative-return scores. This is equal initial
+cash and requested lot size, NOT equal time in market, exposure or
+risk-adjusted alpha. A losing reference can be outperformed by a
+losing active strategy, so the report also identifies whether the
+candidate beats cash. The benchmark never influences eligibility,
+holdout collection or promotion. Past returns remain exploratory;
+there is no live execution or terminal liquidation.

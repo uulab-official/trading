@@ -121,6 +121,9 @@ enum Cli {
     PaperContinuousResearch {
         #[arg(long)]
         input: std::path::PathBuf,
+        /// Add an independent one-attempt fixed-entry paper reference account.
+        #[arg(long)]
+        include_fixed_entry_reference: bool,
     },
     /// Rolling out-of-sample strategy research; no orders or databases.
     PaperWalkForward {
@@ -266,9 +269,13 @@ async fn main() -> Result<()> {
             let report = core::paper_sim::evaluate_holdout(&input, &plan)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        Cli::PaperContinuousResearch { input } => {
+        Cli::PaperContinuousResearch { input, include_fixed_entry_reference } => {
             let input = core::paper_sim::read_archive_research_input(&input)?;
-            let report = core::paper_sim::continuous_research(&input)?;
+            let report = if include_fixed_entry_reference {
+                core::paper_sim::continuous_research_with_reference(&input)?
+            } else {
+                core::paper_sim::continuous_research(&input)?
+            };
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Cli::PaperWalkForward {

@@ -88,6 +88,70 @@ def fixture():
 
 
 class ContinuousTests(unittest.TestCase):
+    def test_reference_is_separate_and_incomplete_fill_cannot_prove_outperformance(self):
+        _, envelope, report = fixture()
+        reference = copy.deepcopy(report["replay"]["results"][0])
+        reference.update(
+            id=continuous.REFERENCE_ID,
+            buy_signals=1,
+            sell_signals=0,
+        )
+        report["fixed_entry_reference"] = reference
+        with self.assertRaisesRegex(ValueError, "unexpected_reference_scope"):
+            continuous.summarize(report, envelope)
+        rows = continuous.summarize(report, envelope, include_reference=True)
+        self.assertEqual(len(rows), 7)
+        result = continuous.reference_comparison(
+            rows[:-1], rows[-1], envelope["scenario"]["execution"]["buy_lots"]
+        )
+        self.assertEqual(result["reference_status"], "no_fill")
+        self.assertTrue(
+            all(row["marked_return_vs_reference_bps"] is None for row in result["candidates"])
+        )
+        self.assertFalse(any(row["both_references_outperformed"] for row in result["candidates"]))
+
+    def test_full_reference_uses_exact_equity_difference_and_keeps_risk_descriptive(self):
+        _, envelope, report = fixture()
+        rows = continuous.summarize(report, envelope)
+        initial = rows[0]["initial_cash_atoms"]
+        ref = {
+            **rows[0],
+            "id": continuous.REFERENCE_ID,
+            "remaining_lots": 100,
+            "fills": 1,
+            "final_marked_equity_atoms": initial - initial // 100,
+            "drawdown_bps": 110,
+        }
+        rows[0]["final_marked_equity_atoms"] += initial // 200
+        comparison = continuous.reference_comparison(rows, ref, 100)
+        first = comparison["candidates"][0]
+        self.assertEqual(comparison["reference_status"], "full_fill")
+        self.assertEqual(first["marked_return_vs_cash_bps"], 50)
+        self.assertEqual(first["marked_return_vs_reference_bps"], 150)
+        self.assertTrue(first["both_references_outperformed"])
+        self.assertFalse(comparison["risk_adjusted_alpha_proven"])
+        self.assertFalse(comparison["selection_uses_reference"])
+        self.assertEqual(
+            continuous.reference_comparison(rows, ref, 101)["reference_status"], "partial_fill"
+        )
+
+    def test_reference_rejects_sell_signal_or_changed_first_signal(self):
+        _, envelope, report = fixture()
+        row = copy.deepcopy(report["replay"]["results"][0])
+        row.update(id=continuous.REFERENCE_ID, buy_signals=1, sell_signals=1)
+        report["fixed_entry_reference"] = row
+        with self.assertRaisesRegex(ValueError, "invalid_fixed_entry_reference"):
+            continuous.summarize(report, envelope, include_reference=True)
+        row["sell_signals"] = 0
+        row["attempts"] = [
+            {
+                "side": "Buy",
+                "signal_ms": report["replay"]["evaluation_start_ms"] + 2 * C.STEP - 1,
+            }
+        ]
+        with self.assertRaisesRegex(ValueError, "invalid_reference_signal"):
+            continuous.summarize(report, envelope, include_reference=True)
+
     def test_fixed_union_of_test_folds_and_unchanged_source(self):
         original, envelope, report = fixture()
         initial = copy.deepcopy(original)
