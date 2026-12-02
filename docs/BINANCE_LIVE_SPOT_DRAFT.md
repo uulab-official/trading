@@ -115,3 +115,53 @@ post-order account update cannot be independently established.
 The new regression cases use synthetic before/after balances, demonstrate
 an exact match and an unrelated asset discrepancy, and refuse a bad digest,
 incorrect temporal ordering or a baseline created after submission.
+
+
+## Strategy signal and portfolio risk review
+
+`tools/spot_signal_risk_review.py` bridges the existing Python MA crossover
+strategy to the verified public candle archive without invoking an order API.
+The prior complete moving-average window seeds the strategy; only a fresh
+crossover on the final closed bar is considered. A startup trend is not
+treated as a new crossover. The supplied archive head must match before and
+after the read, and stopped, stale, future or gapped inputs are refused.
+
+The policy and risk snapshot are independently digest-pinned JSON inputs.
+All fields must be supplied explicitly by the operator; the module does not
+select a strategy, order size, risk tolerance or market. For policy schema,
+see POLICY_FIELDS in the module. It requires base asset, interval, strategy
+identity, fast/slow periods, maximum order budget, aggregate and per-asset
+exposure caps, daily loss and peak drawdown limits, modeled fee buffer,
+maximum age and maximum price deviation in basis points. The risk snapshot
+schema is STATE_FIELDS; it contains account reference, observation UTC day
+and time, independently supplied start-of-day and peak equity, normalized
+free/locked balances, one current USDT mark per nonquote holding and the
+requested base asset, unresolved order count and operator STOP state.
+
+The screen uses exact rational arithmetic for portfolio exposure, order
+budget, fee reserves and projected equity. It refuses incompatible signal
+direction, missing holdings, insufficient cash, excessive concentration,
+daily loss, drawdown, locked balances, unresolved orders, STOP and
+inconsistent prices. The fee buffer is a hypothetical quote-denominated
+stress allowance, not a verified broker fee or a binding exchange-side cap.
+Sell proceeds may differ from limit-price notional. The module is not an
+emergency liquidation system.
+
+Run its CLI with `--help` for the required archive path, archive head, policy
+path/hash, risk snapshot path/hash, operator-supplied side, quantity, limit
+price and private existing output directory. Each review identity binds the
+account, market, strategy configuration and closed-bar time; publishing
+uses exclusive creation, refusing a second result at the same path even
+after restart. Keep the same output directory and preserve all receipts.
+This does not provide broker idempotence, global deduplication across
+directories/strategies or a persistent worker cursor.
+
+A return code of 0 denotes a manual review candidate only, 3 a valid blocked
+review, and 2 refused input or output. A candidate does not authorize
+`prepare`, `submit`, automatic risk promotion or another order. The risk
+snapshot, marks, external cash flows and account histories are not
+authenticated by this tool. It does not connect to the live adapter or use
+credentials. A verified broker-bound portfolio ledger and independently
+audited funding-adjusted equity baselines are still required before
+automated execution. Regression tests use mock archive data and synthetic
+balances; no actual exchange requests are sent.
