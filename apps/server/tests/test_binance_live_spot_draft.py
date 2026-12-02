@@ -182,6 +182,36 @@ class LiveDraftTests(unittest.TestCase):
     def count_orders(self):
         return self.routes.count(("POST", "/api/v3/order"))
 
+    def evidence_client(self):
+        return live.ReadOnlyEvidenceClient(KEY, SECRET, opener=self, clock=lambda: self.clock_ms)
+
+    def test_recovery_transport_refuses_all_mutating_routes(self):
+        client = self.evidence_client()
+        for method, route in (
+            ("POST", "/api/v3/order"),
+            ("POST", "/api/v3/order/test"),
+            ("DELETE", "/api/v3/order"),
+            ("PUT", "/api/v3/order"),
+        ):
+            with self.subTest(method=method, route=route):
+                with self.assertRaisesRegex(broker.Refused, "readonly_evidence_route_refused"):
+                    client._request(method, route)
+        with self.assertRaisesRegex(broker.Refused, "readonly_evidence_route_refused"):
+            client.validate_order(self.terms)
+        with self.assertRaisesRegex(broker.Refused, "readonly_evidence_route_refused"):
+            client._submit_once(self.terms)
+        self.assertEqual(self.routes, [])
+
+    def test_recovery_transport_preserves_account_identity_and_reads_terminal_evidence(self):
+        digest, path, baseline_sha = self.setup_balance_comparison()
+        before = len(self.routes)
+        self.client = self.evidence_client()
+        result = self.capture_evidence(digest, baseline_path=path, baseline_sha256=baseline_sha)
+        self.assertEqual(result["account_ref"], self.account_ref)
+        self.assertTrue(result["balance_comparison"]["observed_balance_deltas_match"])
+        self.assertTrue(all(method == "GET" for method, _ in self.routes[before:]))
+        self.assertEqual(self.count_orders(), 1)
+
     def test_prepare_only_validates_and_requires_exact_manual_approval(self):
         plan, digest = self.prepare()
         self.assertFalse(plan["matching_order_sent"])
