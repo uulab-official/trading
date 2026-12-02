@@ -72,6 +72,25 @@ def report(returns, experiment=research.HOURLY):
     }
 
 
+def synthetic_bars(experiment):
+    start = research.history.midnight(experiment.start)
+    return {
+        "scenario": {
+            "bars": [
+                {
+                    "open_ms": start + i * experiment.step,
+                    "open": "100",
+                    "high": "100",
+                    "low": "100",
+                    "close": "100",
+                    "volume": "1",
+                }
+                for i in range(experiment.development_bars)
+            ]
+        }
+    }
+
+
 class ConsensusTests(unittest.TestCase):
     def assess(self, returns):
         return research.assess(report(returns), research.CANDIDATES[0]["id"])
@@ -191,6 +210,47 @@ class ConsensusTests(unittest.TestCase):
             {"baseline": result, "stress": result}, context, experiment=exp
         )
         self.assertEqual(paired["both_evaluated"], 21)
+
+    def test_pretest_label_cannot_depend_on_test_or_future_prices(self):
+        for exp in (research.HOURLY, research.FOUR_HOUR):
+            with self.subTest(experiment=exp.name):
+                data = synthetic_bars(exp)
+                before = research.pretest_context(data, experiment=exp)
+                test_end = exp.warmup + exp.train + exp.test - 1
+                data["scenario"]["bars"][test_end].update(high="110", close="110")
+                after = research.pretest_context(data, experiment=exp)
+                realized = research.development_context(data, experiment=exp)
+                self.assertEqual(before[0], after[0])
+                self.assertEqual(after[0]["regime"], "range")
+                self.assertEqual(realized[0]["regime"], "rising")
+                self.assertEqual(after[1]["regime"], "rising")
+                self.assertEqual(after[0]["end_close_ms"], after[0]["test_start_ms"] - 1)
+
+    def test_transition_counts_are_exact_and_require_strict_boundary(self):
+        exp = research.FOUR_HOUR
+        data = synthetic_bars(exp)
+        test_end = exp.warmup + exp.train + exp.test - 1
+        data["scenario"]["bars"][test_end].update(low="90", close="90")
+        prior = research.pretest_context(data, experiment=exp)
+        realized = research.development_context(data, experiment=exp)
+        result = research.regime_transitions(prior, realized, experiment=exp)
+        self.assertEqual(result["folds"], 21)
+        self.assertEqual(result["same_regime_folds"], 19)
+        self.assertEqual(result["counts"]["range"]["falling"], 1)
+        self.assertEqual(result["counts"]["falling"]["range"], 1)
+        self.assertFalse(result["predictive_validity_proven"])
+        self.assertFalse(result["selection_uses_context"])
+        prior[0]["end_close_ms"] += 1
+        with self.assertRaises(ValueError):
+            research.regime_transitions(prior, realized, experiment=exp)
+
+    def test_pretest_refuses_shifted_history(self):
+        exp = research.FOUR_HOUR
+        data = synthetic_bars(exp)
+        index = exp.warmup + exp.train - 1
+        data["scenario"]["bars"][index]["open_ms"] += exp.step
+        with self.assertRaises(ValueError):
+            research.pretest_context(data, experiment=exp)
 
     def test_holdout_requires_profit_fills_and_risk(self):
         good = {"return_bps": 1, "fills": 2, "drawdown_bps": 20, "buys_halted": False}

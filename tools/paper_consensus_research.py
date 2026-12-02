@@ -103,9 +103,7 @@ class Experiment:
 HOURLY = Experiment(
     "original_hourly", "1h", START, DEV_DAYS, HOLDOUT_DAYS, WARMUP, TRAIN, TEST, FOLDS, 6
 )
-FOUR_HOUR = Experiment(
-    "later_four_hour", "4h", date(2025, 10, 16), 112, 14, 48, 120, 24, 21, 7
-)
+FOUR_HOUR = Experiment("later_four_hour", "4h", date(2025, 10, 16), 112, 14, 48, 120, 24, 21, 7)
 
 
 def validate_experiment(experiment):
@@ -301,6 +299,62 @@ def development_context(envelope, *, experiment=HOURLY):
     return rows
 
 
+def pretest_context(envelope, *, experiment=HOURLY):
+    """Classify only closed bars strictly before each test; never read test prices."""
+    validate_experiment(experiment)
+    bars = envelope["scenario"]["bars"]
+    require(len(bars) == experiment.development_bars, "wrong_development_count")
+    rows = []
+    for i in range(experiment.folds):
+        offset = experiment.warmup + experiment.train + i * experiment.test
+        start = history.midnight(experiment.start) + offset * experiment.step
+        lookback = offset - experiment.test
+        require(lookback >= 0, "insufficient_pretest_history")
+        context = study.holdout_price_context(
+            {"scenario": {"bars": bars[lookback:offset]}},
+            start - experiment.test * experiment.step,
+            experiment.test,
+            interval=experiment.interval,
+        )
+        require(context["end_close_ms"] == start - 1, "pretest_context_cutoff_mismatch")
+        rows.append({"fold": i + 1, "test_start_ms": start, **context})
+    return rows
+
+
+def regime_transitions(prior, realized, *, experiment=HOURLY):
+    """Describe prior-to-test regime transitions, not a fitted classifier."""
+    validate_experiment(experiment)
+    require(len(prior) == len(realized) == experiment.folds, "wrong_transition_count")
+    regimes = ("rising", "falling", "range")
+    matrix = {left: {right: 0 for right in regimes} for left in regimes}
+    for i, (left, right) in enumerate(zip(prior, realized)):
+        offset = experiment.warmup + experiment.train + i * experiment.test
+        start = history.midnight(experiment.start) + offset * experiment.step
+        span = experiment.test * experiment.step
+        require(
+            left["fold"] == right["fold"] == i + 1
+            and left["test_start_ms"] == right["start_open_ms"] == start
+            and left["start_open_ms"] == start - span
+            and left["end_close_ms"] == start - 1
+            and right["end_close_ms"] == start + span - 1
+            and left["bars"] == right["bars"] == experiment.test
+            and left["regime"] in regimes
+            and right["regime"] in regimes,
+            "wrong_transition_scope",
+        )
+        matrix[left["regime"]][right["regime"]] += 1
+    return {
+        "method": "fixed_pretest_vs_realized_price_context_v1",
+        "lookback_bars": experiment.test,
+        "folds": experiment.folds,
+        "counts": matrix,
+        "same_regime_folds": sum(matrix[name][name] for name in regimes),
+        "selection_uses_context": False,
+        "predictive_validity_proven": False,
+        "real_time_data_availability_verified": False,
+    }
+
+
 def paired_diagnostics(profiles, context, *, experiment=HOURLY):
     """Compare matching test windows without claiming a causal fee decomposition."""
     validate_experiment(experiment)
@@ -486,9 +540,16 @@ def run(
             template=cfg,
             interval=experiment.interval,
         )
-        require(len(development["scenario"]["bars"]) == experiment.development_bars, "wrong_development_count")
+        require(
+            len(development["scenario"]["bars"]) == experiment.development_bars,
+            "wrong_development_count",
+        )
         context = development_context(development, experiment=experiment)
         context_sha = study.publish(output / "development-market-context.json", context)
+        prior = pretest_context(development, experiment=experiment)
+        prior_sha = study.publish(output / "pretest-market-context.json", prior)
+        transitions = regime_transitions(prior, context, experiment=experiment)
+        transition_sha = study.publish(output / "regime-transitions.json", transitions)
         diagnostics = []
         for candidate in CANDIDATES:
             profiles = {}
@@ -512,6 +573,11 @@ def run(
                     "paired_diagnostics": paired_diagnostics(
                         profiles, context, experiment=experiment
                     ),
+                    "pretest_regime_diagnostics": {
+                        **paired_diagnostics(profiles, prior, experiment=experiment),
+                        "classification_uses_only_pretest_bars": True,
+                        "selection_uses_context": False,
+                    },
                 }
             )
         best = select(diagnostics)
@@ -546,6 +612,9 @@ def run(
             "experiment_sha256": experiment_sha,
             "development_manifest_sha256": dev_sha,
             "development_market_context_sha256": context_sha,
+            "pretest_market_context_sha256": prior_sha,
+            "regime_transitions_sha256": transition_sha,
+            "regime_transitions": transitions,
             "development_bars": experiment.development_bars,
             "cash_reference_return_bps": 0,
             "candidates": diagnostics,
@@ -572,7 +641,9 @@ def run(
             "cash_reference_return_bps": 0,
         }
         if frozen is not None:
-            for i in range(experiment.development_days, experiment.development_days + experiment.holdout_days):
+            for i in range(
+                experiment.development_days, experiment.development_days + experiment.holdout_days
+            ):
                 days.append(
                     study.collect_day(
                         experiment.start + timedelta(days=i),
@@ -594,7 +665,8 @@ def run(
             )
             require(
                 full["source_id"] == development["source_id"]
-                and full["scenario"]["bars"][:experiment.development_bars] == development["scenario"]["bars"]
+                and full["scenario"]["bars"][: experiment.development_bars]
+                == development["scenario"]["bars"]
                 and len(full["scenario"]["bars"])
                 == experiment.development_bars + experiment.holdout_bars,
                 "development_prefix_changed",
@@ -645,7 +717,7 @@ def run(
         history.sync_directory(receipts)
         history.sync_directory(output)
         history.sync_directory(output.parent)
-        return {**result, "candidates": diagnostics}
+        return {**result, "regime_transitions": transitions, "candidates": diagnostics}
 
 
 def main(argv=None):

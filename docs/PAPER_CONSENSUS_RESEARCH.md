@@ -108,3 +108,37 @@ python tools/paper_consensus_research.py --allow-public-download \
 The new public-data workflow pins the same Rust executable and runs
 this separate fixed profile; it does not change the original hourly
 defaults. Both successful and no-candidate research results are retained.
+
+## Observed four-hour result and pretest-context diagnostics
+
+The four-hour public research run
+[46790471966](https://github.com/uulab-official/trading/actions/runs/46790471966)
+completed 672 bars and 252 candidate/profile/fold slots. No candidate
+passed, and the reserved 14 days were not collected.
+
+| Candidate | Baseline fold sum (bp) | Doubled cost fold sum (bp) |
+| --- | ---: | ---: |
+| MA 5/20 | -89 | -116 |
+| RSI 14 | -236 | -257 |
+| MA 12/36 | -41 | -53 |
+| RSI 21 | -9 | -16 |
+| Channel 20/10 | -82 | -97 |
+| Channel 48/24 | 0 | 0 |
+
+The last candidate had only one active test fold; a rounded zero
+score is not evidence of positive expectancy. The slower horizon
+did not establish profitability.
+
+Retrospective test-window labels can explain historical outcomes but
+cannot be used as information known at entry. The added pretest
+diagnostic classifies the immediately preceding TEST closed bars with
+the same fixed +/-1% price-change thresholds. The last context candle
+must close strictly before the test starts. Retain a separate prior
+context file, its digest, a prior-to-realized regime transition matrix
+and both-cost score breakdowns by prior regime. These are descriptive
+research results, not a fitted forecasting model or a new trading
+filter. They do not modify candidate selection, thresholds or the
+reserved periods. Tests mutate a test-period candle and check that
+its own prior classification cannot change; the later fold can see
+that candle only once it belongs to its preceding window. Actual
+arrival latency and future predictive validity remain unverified.
