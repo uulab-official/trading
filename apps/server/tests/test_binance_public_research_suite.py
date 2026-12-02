@@ -1,5 +1,6 @@
 """Fixed dates, pinned assumptions and suite refusal tests. No public requests."""
 
+import copy
 import hashlib
 import json
 import sys
@@ -15,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 from tools import binance_public_archive as archive
 from tools import binance_public_research_suite as suite
 from tools import binance_public_research_trial as study
+from tools import paper_cost_comparison as comparison
 
 POLICY = ROOT / "apps/server/config/paper_research_review_example.json"
 FIXTURE = ROOT / "apps/server/tests/fixtures/public_study_20261130.json"
@@ -176,6 +178,75 @@ class SuiteTests(unittest.TestCase):
             self.run_suite(wrong, extended=True, cost_stress=True)
         self.assertEqual(len(self.seen), 1)
         self.assertFalse((self.output / "suite-summary.json").exists())
+
+    def paired_reports(self, runner=None):
+        baseline = self.run_suite(runner)
+        self.output = self.root / "stress"
+        self.seen = []
+        stress = self.run_suite(runner, cost_stress=True)
+        return baseline, stress
+
+    def test_matched_cost_comparison_preserves_negative_research(self):
+        baseline, stress = self.paired_reports()
+        result = comparison.compare(baseline, stress)
+        self.assertEqual(result["decision"], "blocked")
+        self.assertIn("baseline_review_blocked", result["reasons"])
+        self.assertIn("stress_holdout_not_positive_and_active", result["reasons"])
+        self.assertEqual(len(result["windows"]), 3)
+        self.assertEqual(result["windows"][0]["pipeline_return_delta_bps"], 0)
+        self.assertFalse(result["safe_to_submit"])
+        self.assertFalse(result["causal_cost_effect_proven"])
+
+    def test_cost_comparison_refuses_mismatched_evidence(self):
+        baseline, stress = self.paired_reports()
+        for field in ("binary_sha256", "policy_file_sha256"):
+            altered = copy.deepcopy(stress)
+            altered[field] = "f" * 64
+            with self.subTest(field=field), self.assertRaises(archive.ArchiveError):
+                comparison.compare(baseline, altered)
+        altered = copy.deepcopy(stress)
+        altered["windows"][0]["full_manifest_sha256"] = "f" * 64
+        with self.assertRaises(archive.ArchiveError):
+            comparison.compare(baseline, altered)
+        altered = copy.deepcopy(stress)
+        altered["fee_bps"] = 19
+        with self.assertRaises(archive.ArchiveError):
+            comparison.compare(baseline, altered)
+
+    def test_cost_comparison_refuses_false_review_or_unsafe_flags(self):
+        baseline, stress = self.paired_reports()
+        altered = copy.deepcopy(stress)
+        altered["review"]["findings"][0]["holdout"]["return_bps"] = 50
+        with self.assertRaises(archive.ArchiveError):
+            comparison.compare(baseline, altered)
+        altered = copy.deepcopy(stress)
+        altered["review"]["decision"] = "candidate_for_further_review"
+        with self.assertRaises(archive.ArchiveError):
+            comparison.compare(baseline, altered)
+        altered = copy.deepcopy(stress)
+        altered["safe_to_submit"] = True
+        with self.assertRaises(archive.ArchiveError):
+            comparison.compare(baseline, altered)
+
+    def test_positive_cost_comparison_remains_diagnostic_only(self):
+        def positive(binary, directory, *, start, cost_stress=False):
+            value = self.run_window(
+                binary, directory, start=start, cost_stress=cost_stress
+            )
+            value["development"].update(mean_test_return_bps=10, positive_test_folds=5)
+            value["holdout"].update(
+                fills=2, return_bps=10 if cost_stress else 20, fees_atoms=100
+            )
+            (directory / "summary.json").write_text(archive.canonical(value))
+            return value
+
+        baseline, stress = self.paired_reports(positive)
+        result = comparison.compare(baseline, stress)
+        self.assertEqual(result["decision"], "diagnostic_only_further_review")
+        self.assertEqual(result["windows"][0]["pipeline_return_delta_bps"], -10)
+        self.assertFalse(result["automatic_strategy_promotion"])
+        self.assertFalse(result["operational_approval"])
+        self.assertFalse(result["live_orders_enabled"])
 
     def test_wrong_date_or_template_never_produces_complete_summary(self):
         def bad(binary, directory, *, start):
