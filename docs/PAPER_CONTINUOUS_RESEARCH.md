@@ -57,3 +57,31 @@ have positive marked P&L. Different execution paths remain possible;
 this is neither a causal decomposition nor a selection rule. There is
 still no automatic promotion, live orders, terminal liquidation or
 proof of prospective profitability.
+
+## First continuous result and independent arithmetic checks
+
+The original continuous public run
+[46806586452](https://github.com/uulab-official/trading/actions/runs/46806586452)
+completed 1,152 evaluation bars. Rounded marked account returns in bp:
+
+| Candidate | Baseline | Doubled costs |
+| --- | ---: | ---: |
+| MA 5/20 | -92 | -220 |
+| RSI 14 | 11 | -40 |
+| MA 12/36 | 9 | -56 |
+| RSI 21 | -56 | -65 |
+| Channel 20/10 | -117 | -190 |
+| Channel 48/24 | -22 | -56 |
+
+No candidate had positive marked returns under both profiles.
+This is the earlier exact-head research execution, not the result of the
+new audit. The new independent Python reconstruction uses rational
+source closes and the fixed tick/lot grid to verify every marked close.
+It checks ceiling-rounded fees, cash, held lots, proportional integer
+cost basis allocation and realized/unrealized P&L separately.
+A fabricated intermediate gain or compensating error between realized
+and unrealized P&L must refuse the report even if the final net balance
+matches. This audits arithmetic on the reported fills and pinned source
+data; it does not independently authenticate real fills, reconstruct
+every execution decision, certify intrabar drawdown or establish
+liquidation proceeds. No strategy or cost thresholds were changed.

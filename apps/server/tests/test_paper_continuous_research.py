@@ -16,7 +16,9 @@ C = continuous.consensus
 def fixture():
     cfg = C.template()
     start = continuous.history.midnight(C.START)
-    cfg["bars"] = [{"open_ms": start + i * C.STEP} for i in range(C.DEV_BARS)]
+    cfg["bars"] = [
+        {"open_ms": start + i * C.STEP, "close": "1.50"} for i in range(C.DEV_BARS)
+    ]
     original = {
         "version": 1,
         "source": continuous.history.SOURCE,
@@ -113,10 +115,14 @@ class ContinuousTests(unittest.TestCase):
                 }
             ],
         )
-        row["equity_curve"][-1]["equity_atoms"] = initial + 50
+        for point in row["equity_curve"][1:]:
+            point["equity_atoms"] = initial + 50
         result = continuous.summarize(report, envelope)[0]
         self.assertEqual(result["position_value_atoms_at_last_mark"], 150)
         self.assertFalse(result["terminal_liquidation_performed"])
+        self.assertEqual(result["fill_accounting"]["reconstructed_cost_basis_atoms"], 100)
+        self.assertEqual(result["fill_accounting"]["reconstructed_unrealized_pnl_atoms"], 50)
+        self.assertEqual(result["fill_accounting"]["audited_close_count"], C.FOLDS * C.TEST)
 
     def test_continuous_path_carries_losses_and_recovery_across_blocks(self):
         curve = [{"equity_atoms": value} for value in (110, 90, 95, 110, 120, 105, 100, 120)]
@@ -148,22 +154,27 @@ class ContinuousTests(unittest.TestCase):
             "execution_ms": 110,
             "filled_lots": 1,
             "fill_price_atoms_per_lot": 120,
-            "fee_atoms": 1,
+            "fee_atoms": 2,
         }
-        result = continuous.fill_accounting([buy, sell], 1000, start=90, end=129, step=10)
-        self.assertEqual(result["reconstructed_cash_atoms"], 917)
+        result = continuous.fill_accounting(
+            [buy, sell], 1000, start=90, end=129, step=10, fee_bps=100
+        )
+        self.assertEqual(result["reconstructed_cash_atoms"], 916)
         self.assertEqual(result["reconstructed_remaining_lots"], 1)
         self.assertEqual(result["gross_turnover_atoms"], 320)
-        self.assertEqual(result["fees_atoms"], 3)
+        self.assertEqual(result["fees_atoms"], 4)
+        self.assertEqual(result["reconstructed_cost_basis_atoms"], 101)
+        self.assertEqual(result["reconstructed_realized_pnl_atoms"], 17)
         for update in (
             {"filled_lots": 3},
             {"execution_ms": 100},
             {"fill_price_atoms_per_lot": None},
             {"filled_lots": 0},
+            {"fee_atoms": 1},
         ):
             with self.subTest(update=update), self.assertRaises(ValueError):
                 continuous.fill_accounting(
-                    [buy, {**sell, **update}], 1000, start=90, end=129, step=10
+                    [buy, {**sell, **update}], 1000, start=90, end=129, step=10, fee_bps=100
                 )
 
     def test_paired_comparison_keeps_cost_effects_descriptive(self):
@@ -179,6 +190,46 @@ class ContinuousTests(unittest.TestCase):
         self.assertEqual(comparison[0]["stress_minus_baseline_fees_atoms"], 10)
         self.assertFalse(comparison[0]["both_profiles_positive_marked_pnl"])
         self.assertFalse(comparison[0]["causal_cost_attribution_proven"])
+
+    def test_rejects_off_grid_close_and_inconsistent_intermediate_equity(self):
+        _, envelope, report = fixture()
+        envelope["scenario"]["bars"][-1]["close"] = "1.505"
+        with self.assertRaisesRegex(ValueError, "off_grid_mark"):
+            continuous.summarize(report, envelope)
+        _, envelope, report = fixture()
+        report["replay"]["results"][0]["equity_curve"][3]["equity_atoms"] += 1
+        with self.assertRaisesRegex(ValueError, "reconstructed_marked_equity_mismatch"):
+            continuous.summarize(report, envelope)
+
+    def test_rejects_offsetting_realized_and_unrealized_errors(self):
+        _, envelope, report = fixture()
+        row = report["replay"]["results"][0]
+        initial = row["initial_cash_atoms"]
+        start = report["replay"]["evaluation_start_ms"]
+        row.update(
+            final_cash_atoms=initial - 100,
+            final_equity_atoms=initial + 50,
+            remaining_lots=1,
+            realized_pnl_atoms=1,
+            unrealized_pnl_atoms=49,
+            fills=1,
+            fees_atoms=1,
+            attempts=[
+                {
+                    "side": "Buy",
+                    "signal_ms": start + C.STEP - 1,
+                    "execution_ms": start + C.STEP,
+                    "requested_lots": 1,
+                    "filled_lots": 1,
+                    "fill_price_atoms_per_lot": 99,
+                    "fee_atoms": 1,
+                }
+            ],
+        )
+        for point in row["equity_curve"][1:]:
+            point["equity_atoms"] = initial + 50
+        with self.assertRaisesRegex(ValueError, "continuous_attempt_totals"):
+            continuous.summarize(report, envelope)
 
     def test_wrong_provenance_or_execution_flags_refuse(self):
         for field, value in (("safe_to_submit", True), ("archive_head_sha256", "f" * 64)):

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import timedelta
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -99,10 +100,30 @@ def path_diagnostics(curve, initial, block_bars):
     }
 
 
-def fill_accounting(attempts, initial, *, start, end, step):
-    """Reconcile marked account cash and lots using exact reported fills."""
+def closing_marks(cfg):
+    """Convert exact source closes to quote atoms per lot without rounding."""
+    scale = consensus.integer(cfg["quote_scale"], 0, 18)
+    lot = Fraction(archive.decimal_text(cfg["market"]["lot_size"], positive=True))
+    tick = Fraction(archive.decimal_text(cfg["market"]["price_tick"], positive=True))
+    units = lot * 10**scale
+    require((tick * units).denominator == 1, "nonintegral_tick_lot")
+    marks = []
+    for bar in cfg["bars"][cfg["warmup_bars"] :]:
+        price = Fraction(archive.decimal_text(bar["close"], positive=True))
+        value = price * units
+        require(price % tick == 0 and value.denominator == 1, "off_grid_mark")
+        marks.append(consensus.integer(value.numerator, 1, (1 << 64) - 1))
+    return marks
+
+
+def fill_accounting(attempts, initial, *, start, end, step, fee_bps, marks=None, curve=None):
+    """Reconstruct cost basis, realized P&L and each supplied marked close."""
+    consensus.integer(initial, 1)
+    consensus.integer(fee_bps, 0, 10_000)
+    require((marks is None) == (curve is None), "missing_mark_audit_input")
     cash = initial
-    lots = buy_notional = sell_notional = fees = fills = 0
+    lots = buy_notional = sell_notional = fees = fills = basis = realized = 0
+    checkpoints = {}
     previous_execution = None
     for item in attempts:
         side = item["side"]
@@ -130,20 +151,47 @@ def fill_accounting(attempts, initial, *, start, end, step):
         require(execution is not None, "fill_without_execution")
         price = consensus.integer(price, 1)
         gross = filled * price
+        require(fee == (gross * fee_bps + 9999) // 10_000, "fill_fee_formula_mismatch")
         if side == "Buy":
             lots += filled
             cash -= gross + fee
+            basis += gross + fee
             buy_notional += gross
         else:
+            require(0 < filled <= lots and fee <= gross, "invalid_reconstructed_sale")
+            allocated_basis = basis * filled // lots
+            basis -= allocated_basis
             lots -= filled
             cash += gross - fee
+            realized += gross - fee - allocated_basis
             sell_notional += gross
         require(cash >= 0 and lots >= 0, "invalid_reconstructed_account")
+        require(initial + realized == cash + basis, "reconstructed_basis_mismatch")
+        checkpoints[execution] = (cash, lots)
         fees += fee
         fills += 1
+    if marks is not None:
+        require(len(marks) == len(curve) > 0, "mark_audit_count_mismatch")
+        running_cash, running_lots = initial, 0
+        for i, (mark, point) in enumerate(zip(marks, curve)):
+            stamp = start + i * step
+            running_cash, running_lots = checkpoints.get(stamp, (running_cash, running_lots))
+            require(
+                point["at_ms"] == stamp + step - 1
+                and point["equity_atoms"] == running_cash + running_lots * mark,
+                "reconstructed_marked_equity_mismatch",
+            )
+        require(
+            running_cash == cash and running_lots == lots and point["at_ms"] == end,
+            "mark_audit_terminal_mismatch",
+        )
     return {
         "reconstructed_cash_atoms": cash,
         "reconstructed_remaining_lots": lots,
+        "reconstructed_cost_basis_atoms": basis,
+        "reconstructed_realized_pnl_atoms": realized,
+        "reconstructed_unrealized_pnl_atoms": None if marks is None else lots * marks[-1] - basis,
+        "audited_close_count": 0 if marks is None else len(marks),
         "buy_notional_atoms": buy_notional,
         "sell_notional_atoms": sell_notional,
         "gross_turnover_atoms": buy_notional + sell_notional,
@@ -215,6 +263,8 @@ def summarize(report, envelope):
         and [row["id"] for row in replay["results"]] == [row["id"] for row in cfg["strategies"]],
         "continuous_scope_mismatch",
     )
+    marks = closing_marks(cfg)
+    require(len(marks) == count, "wrong_mark_count")
     rows = []
     for row in replay["results"]:
         metrics = consensus.metrics(row, row["id"])
@@ -241,13 +291,22 @@ def summarize(report, envelope):
             consensus.integer(point["drawdown_bps"], 0, metrics["drawdown_bps"])
         require(curve[-1]["equity_atoms"] == equity, "continuous_curve_equity")
         accounting = fill_accounting(
-            row["attempts"], initial, start=start, end=end, step=consensus.STEP
+            row["attempts"],
+            initial,
+            start=start,
+            end=end,
+            step=consensus.STEP,
+            fee_bps=cfg["execution"]["fee_bps"],
+            marks=marks,
+            curve=curve,
         )
         require(
             accounting["fees_atoms"] == metrics["fees_atoms"]
             and accounting["fills"] == metrics["fills"]
             and accounting["reconstructed_cash_atoms"] == cash
-            and accounting["reconstructed_remaining_lots"] == lots,
+            and accounting["reconstructed_remaining_lots"] == lots
+            and accounting["reconstructed_realized_pnl_atoms"] == realized
+            and accounting["reconstructed_unrealized_pnl_atoms"] == unrealized,
             "continuous_attempt_totals",
         )
         path = path_diagnostics(curve, initial, count // 4)
