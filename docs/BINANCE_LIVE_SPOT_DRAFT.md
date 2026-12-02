@@ -432,3 +432,44 @@ Regression coverage includes nonzero and net-zero funding, wrong amounts,
 duplicate identities, observation boundaries, insufficient cash, unexplained
 nonquote holdings, missing digests and combined opening lots/third-asset
 fees. All test data are synthetic.
+
+
+## Read-only recovery and local cross-key account identity
+
+The account and query CLI paths in the draft adapter, and the pre-order
+balance and terminal evidence CLIs, now use `ReadOnlyEvidenceClient`.
+Its transport rejects every non-GET request before reaching the HTTP
+opener, including inherited test-order and matching-order methods.
+It preserves the existing secret-derived account reference, so the
+original trading-enabled key is still needed for evidence bound to that
+key. This is defense in depth, not a reduction of the actual key's
+exchange permissions. The risk snapshot uses a stricter GET allowlist
+and separately verifies read-only key restrictions.
+
+`tools/binance_live_account_binding.py` can prepare the existing
+account-binding assertion for a pinned FIFO manifest and risk capture.
+It requires the corresponding manifest and capture SHA-256 digests,
+a new private output path and explicit read-only opt-in. It uses two
+distinct local credential pairs, the trading-enabled and read-only
+pairs already described above, but both transports are GET-only.
+It replays the manifest before contacting the exchange and compares
+each live key-derived reference to the retained input. Two observations
+under each key must report the expected key permissions, the same
+exchange UID, identical normalized account state, empty open orders,
+and bounded, consistent clock readings. Any discrepancy refuses output.
+The raw UID is compared only in process memory; it, API keys, and secrets
+are not included in the saved binding.
+
+A matching local observation does not independently authenticate
+historical evidence, prove that earlier trades belong to the account,
+or establish full funding history. The result deliberately retains the
+original operator-assertion schema, and the offline PnL report continues
+to set same_broker_account_authenticated and actual_profit_verified to
+false. No order is sent and no journal is reconciled by these tools.
+Review the exact account references and pinned inputs before retaining
+the local assertion. Actual account access and permissions remain
+unverified until the operator runs the local workflow.
+
+The network-free regressions test both GET-only recovery paths and
+the cross-key identity review, including inherited POST refusal,
+wrong account, changed balances, open orders and unsafe permissions.
