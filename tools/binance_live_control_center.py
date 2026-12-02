@@ -235,15 +235,21 @@ def performance_section(report, performance):
         and performance["same_broker_account_authenticated"] is False
         and performance["actual_profit_verified"] is False
         and performance["future_exit_costs_included"] is False
+        and performance["opening_cost_basis_authenticated"] is False
+        and performance["period_return_verified"] is False
         and performance["safe_to_submit"] is False
         and performance["live_orders_enabled"] is False,
         "unsafe_performance_report",
     )
+    basis = broker.enum(performance["return_basis"], ("initial_cash", "opening_cost_basis"))
+    return_label = "추정 누적 수익률" if basis == "initial_cash" else "추정 원가 기준 수익률"
     metrics = (
         ("실현손익 (FIFO)", "fifo_realized_pnl_usdt", " USDT"),
         ("미실현손익", "unrealized_pnl_usdt", " USDT"),
         ("합계 손익", "total_pnl_usdt", " USDT"),
-        ("추정 누적 수익률", "indicative_total_return_pct", "%"),
+        (return_label, "indicative_total_return_pct", "%"),
+        ("시작 현금 + 보유 원가", "initial_cost_basis_usdt", " USDT"),
+        ("시작 보유 자산 원가", "opening_inventory_cost_usdt", " USDT"),
     )
     cards = "".join(
         f"<article><span>{escape(label)}</span><strong>"
@@ -264,15 +270,31 @@ def performance_section(report, performance):
         f"<li>{escape(asset)}: {escape(value['display'])}</li>"
         for asset, value in performance["fees_by_asset"].items()
     )
+    origin_notice = ""
+    if basis == "opening_cost_basis":
+        origin_notice = (
+            "<p>시작 보유 자산 원가는 운영자가 제공했습니다. 원가 대비 손익에는 "
+            "검토 시작 전의 가격 변동이 포함될 수 있으며 기간 수익률이 아닙니다. "
+            "제3 자산 수수료는 FIFO 장부 원가로 비용 처리합니다.</p>"
+        )
+    third_fees = "".join(
+        f"<li>{escape(asset)}: {escape(value['display'])} USDT</li>"
+        for asset, value in performance["third_asset_fee_cost_usdt"].items()
+    )
+    third_section = ""
+    if third_fees:
+        third_section = "<h2>제3 자산 수수료 장부 비용</h2><ul>" + third_fees + "</ul>"
     return f"""<section><h2>거래 증빙 기반 손익 추정</h2>
 <p class="notice">FIFO 원장과 저장 계좌 수량 일치. 계좌 연결은 운영자 진술에 의존하며
 실제 이익, 전체 거래 이력, 외부 자금 흐름은 인증되지 않았습니다.
 미래 청산 비용 및 세금은 반영하지 않습니다.</p>
+{origin_notice}
 <div class="grid">{cards}</div>
 <div class="scroll"><table><thead><tr><th>자산</th><th>보유 수량</th>
 <th>잔여 원가 (USDT)</th><th>추정 평가액 (USDT)</th><th>미실현손익 (USDT)</th>
 </tr></thead><tbody>{rows}</tbody></table></div>
-<h2>자산별 누적 수수료 (원 단위)</h2><ul>{fees or '<li>기록된 수수료 없음</li>'}</ul>
+<h2>자산별 누적 수수료 (각 자산 단위)</h2><ul>{fees or '<li>기록된 수수료 없음</li>'}</ul>
+{third_section}
 <p>표시값은 최대 8자리까지 절삭했습니다. 파일의 해시 일치는 출처 인증을 뜻하지 않습니다.</p>
 <p>원장 목록 해시: <code>{escape(performance['manifest_sha256'])}</code></p>
 <p>계좌 관측 해시: <code>{escape(performance['capture_sha256'])}</code></p>
