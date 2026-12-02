@@ -19,9 +19,10 @@ before any real-money trial.
   order to the matching engine.
 - Submission is a separate explicitly opted-in, interactive local action
   requiring the complete plan digest. A plan expires after five minutes.
-- A private, dedicated, initially empty intent journal is required. Persist
-  uncertainty before the single POST. Never replace or reset the journal
-  to bypass uncertainty.
+- A private, dedicated, initially empty intent journal and a stable private
+  account state directory are required. Reserve the exclusive account attempt
+  guard and persist journal uncertainty before the single matching POST.
+  Never replace or reset either to bypass uncertainty.
 - Acknowledgment is not proof of fill. Read-only client-order-ID lookup
   verifies returned order terms but does not reconcile fees or account equity.
 
@@ -473,3 +474,47 @@ unverified until the operator runs the local workflow.
 The network-free regressions test both GET-only recovery paths and
 the cross-key identity review, including inherited POST refusal,
 wrong account, changed balances, open orders and unsafe permissions.
+
+
+## Fail-closed account attempt guard
+
+The draft submit operation additionally requires an explicit `--state-dir`.
+It must be a pre-existing, non-symlink local directory owned by the current
+operator with mode 0700. Use one stable directory for the account and retain
+it across process restarts. The key-derived account reference identifies a
+single attempt marker in that directory.
+
+After the exact plan has been confirmed and revalidated, the adapter
+exclusively publishes and fsyncs the marker before reserving the intent
+journal and before any matching-order POST. A competing plan using the same
+account reference and directory cannot reserve another attempt, even when
+using a different journal or client order ID. Any existing marker (including
+an unreadable or malformed one) blocks the attempt. The marker remains after
+an ACK, missing ACK, journal failure, stop, expiry or interrupted process.
+There is intentionally no reset, release or automatic reconciliation command.
+An ACK is not a fill and a local guard does not cancel an in-flight request.
+
+The guard is not exchange-wide idempotency, account-level risk enforcement or
+a distributed lock: another directory, API key rotation, another host or a
+noncooperating process is outside its scope. It is a conservative one-shot
+local trial boundary, not a continuous trading engine. Trusted local storage,
+exclusive account operation and independent external reconciliation are still
+required. Never remove the marker, choose a new journal/state directory or
+rotate credentials to bypass an unresolved attempt.
+
+The account-permission parser now requires all expected permission fields,
+including disabled FIX trading and FIX read-only access. Only documented
+timestamp metadata is accepted in addition to those fields; missing, unknown,
+nonboolean or overly permissive capability fields refuse the operation.
+This deliberately conservative policy may reject an otherwise usable key
+when the exchange response changes; investigate the official contract and
+do not weaken the check as an operational workaround. Plans also require an
+exact field set, as well as canonical terms and a pinned digest.
+
+Official API permission reference:
+https://developers.binance.com/en/docs/catalog/core-trading-wallet/api/rest-api/account
+
+Network-free regression coverage includes an ambiguous ACK followed by an
+attempt in another journal, two competing approved mock plans sharing a
+state directory, private-directory and plan-schema refusal, and missing,
+unknown or overly broad key permissions. No real account or funds were used.
