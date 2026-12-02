@@ -184,3 +184,30 @@ operator interruption. No status enables actual orders, automatic
 promotion, or real-money allocation. The fixture regressions exercise
 completion, interrupted second-profile preservation, post-baseline
 tampering, and preflight refusal without public requests.
+
+
+## Re-audit and view a completed paired study
+
+Retain both the original paired plan SHA-256 (emitted before the study) and
+the completed paired summary SHA-256 independently of the study directory.
+A private static Korean research dashboard can then be generated offline:
+
+```sh
+python tools/paper_pair_report.py \
+  --directory data/paired-study-001 \
+  --expected-plan-sha256 "$PAIR_PLAN_SHA256" \
+  --expected-summary-sha256 "$PAIR_SUMMARY_SHA256" \
+  --output data/paired-study-001-review.html
+```
+
+The reader rechecks both retained suites and their plans and window
+summaries against the externally pinned pair plan and summary, independently
+recomputes the cost comparison, and refuses a contradictory result. Existing
+output files are never overwritten. The HTML displays separate period returns,
+sampled drawdown, fills, candidates, cost assumptions and refusal reasons.
+It does not sum the independent-period returns or imply current balances.
+Exit 2 is a completed, blocked study with a report; exit 0 is further
+review only; exit 3 refuses inconsistent evidence or output errors.
+No network calls, scripts, orders or automatic promotion are involved.
+This is a summary/plan audit, not a new economic replay of raw market data,
+authenticated source validation, or real-time operator dashboard.
