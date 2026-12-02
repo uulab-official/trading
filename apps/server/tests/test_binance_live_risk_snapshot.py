@@ -1,5 +1,6 @@
 """Network-free read-only account/market risk capture regressions."""
 
+import copy
 import hashlib
 import hmac
 import json
@@ -7,11 +8,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
+from tools import binance_live_control_center as center
 from tools import binance_live_risk_snapshot as snapshot
 from tools import binance_public_archive as archive
 from tools import binance_testnet_readonly as broker
@@ -201,7 +204,7 @@ class ReadOnlyCaptureTests(unittest.TestCase):
             self.capture()
         self.assertEqual(self.account_calls, 0)
 
-    def test_integrated_archive_risk_review_remains_non_executable(self):
+    def integrated_fixture(self):
         path = self.root / "archive.sqlite"
         archive.create(path, "BTCUSDT", "1m", START, 2)
         prices = ["10", "10", "20"]
@@ -246,12 +249,130 @@ class ReadOnlyCaptureTests(unittest.TestCase):
             quantity="1",
             limit_price="20",
         )
+        return path, result, fetch
+
+    def test_integrated_archive_risk_review_remains_non_executable(self):
+        _, result, _ = self.integrated_fixture()
         self.assertEqual(result["review"]["signal"]["side"], "BUY")
         self.assertEqual(result["review"]["decision"], "manual_review_candidate")
         self.assertEqual(result["review"]["risk"]["current_exposure_bps"], 120)
         self.assertFalse(result["review"]["risk_snapshot_authenticated"])
         self.assertFalse(result["review"]["safe_to_submit"])
         self.assertFalse(result["safe_to_submit"])
+
+    def control_center_fixture(self):
+        path, receipt, fetch = self.integrated_fixture()
+        policy_sha = hashlib.sha256(broker.canonical(self.policy)).hexdigest()
+        baseline_sha = hashlib.sha256(broker.canonical(self.baseline)).hexdigest()
+        receipt.update(policy_sha256=policy_sha, baseline_sha256=baseline_sha)
+        return path, receipt, fetch, policy_sha, baseline_sha
+
+    def audit_report(self, path, receipt, policy_sha, baseline_sha, *, now=NOW):
+        window = center.retained_window(path, receipt, self.policy)
+        return center.audit_capture(
+            receipt,
+            self.policy,
+            self.baseline,
+            window,
+            policy_sha=policy_sha,
+            baseline_sha=baseline_sha,
+            now=now,
+        )
+
+    def test_control_center_replays_strategy_and_values_portfolio(self):
+        path, receipt, _, policy_sha, baseline_sha = self.control_center_fixture()
+        result = self.audit_report(path, receipt, policy_sha, baseline_sha)
+        self.assertEqual(result["estimated_equity_usdt"], "1000")
+        self.assertEqual(result["status"], "retained_recent_observation")
+        self.assertTrue(result["review_recomputed"])
+        self.assertFalse(result["current_account_verified"])
+        self.assertFalse(result["safe_to_submit"])
+        page = center.render(result)
+        self.assertIn("1000 USDT", page)
+        self.assertIn("수동 검토 후보", page)
+        self.assertIn("default-src 'none'", page)
+        self.assertNotIn("<script", page)
+
+    def test_control_center_refuses_changed_metrics_and_safety_flags(self):
+        path, receipt, _, policy_sha, baseline_sha = self.control_center_fixture()
+        altered = copy.deepcopy(receipt)
+        altered["review"]["risk"]["drawdown_bps"] = 500
+        with self.assertRaisesRegex(broker.Refused, "review_replay_mismatch"):
+            self.audit_report(path, altered, policy_sha, baseline_sha)
+        altered = copy.deepcopy(receipt)
+        altered["safe_to_submit"] = True
+        with self.assertRaisesRegex(broker.Refused, "invalid_capture_safety_flag"):
+            self.audit_report(path, altered, policy_sha, baseline_sha)
+
+    def test_control_center_stale_and_stopped_records_are_historical(self):
+        path, receipt, _, policy_sha, baseline_sha = self.control_center_fixture()
+        stale = self.audit_report(
+            path, receipt, policy_sha, baseline_sha, now=NOW + self.policy["max_age_ms"] + 1
+        )
+        self.assertEqual(stale["status"], "historical_only")
+        Path(str(path) + ".STOP").touch()
+        stopped = self.audit_report(path, receipt, policy_sha, baseline_sha)
+        self.assertEqual(stopped["status"], "historical_only")
+        self.assertTrue(stopped["archive_observation"]["stopped"])
+
+    def test_control_center_can_replay_old_prefix_after_archive_advances(self):
+        path, receipt, _, policy_sha, baseline_sha = self.control_center_fixture()
+
+        def fetch(route, params):
+            if route == "time":
+                return {"serverTime": NOW + STEP}
+            rows = []
+            for index in range(params["limit"]):
+                stamp = params["startTime"] + index * STEP
+                rows.append(
+                    [
+                        stamp,
+                        "20",
+                        "20",
+                        "20",
+                        "20",
+                        "1",
+                        stamp + STEP - 1,
+                        "0",
+                        1,
+                        "0",
+                        "0",
+                        "0",
+                    ]
+                )
+            return rows
+
+        self.assertEqual(archive.sync_once(path, fetch=fetch, clock=lambda: NOW + STEP), "caught_up")
+        result = self.audit_report(path, receipt, policy_sha, baseline_sha, now=NOW + STEP)
+        self.assertEqual(result["status"], "historical_only")
+        self.assertTrue(result["archive_observation"]["newer_bars_present"])
+        self.assertTrue(result["review_recomputed"])
+
+    def test_control_center_cli_refuses_bad_digest_and_existing_output(self):
+        path, receipt, _, policy_sha, baseline_sha = self.control_center_fixture()
+        args = ["--archive", str(path), "--output", str(self.root / "center.html")]
+        for name, value in (
+            ("capture", receipt),
+            ("policy", self.policy),
+            ("baseline", self.baseline),
+        ):
+            target = self.root / (name + ".json")
+            digest = broker.publish(target, value)
+            args.extend(["--" + name, str(target), "--" + name + "-sha256", digest])
+        with patch.object(broker, "now_ms", return_value=NOW):
+            self.assertEqual(center.main(args), 0)
+            output = self.root / "center.html"
+            original = output.read_bytes()
+            self.assertEqual(center.main(args), 2)
+            self.assertEqual(output.read_bytes(), original)
+            args[3] = str(self.root / "another.html")
+            args[-1] = "0" * 64
+            self.assertEqual(center.main(args), 2)
+            self.assertFalse((self.root / "another.html").exists())
+        self.assertEqual(
+            self.audit_report(path, receipt, policy_sha, baseline_sha)["status"],
+            "retained_recent_observation",
+        )
 
 
 if __name__ == "__main__":
