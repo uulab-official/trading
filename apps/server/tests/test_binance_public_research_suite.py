@@ -18,6 +18,7 @@ from tools import binance_public_research_suite as suite
 from tools import binance_public_research_trial as study
 from tools import paper_cost_comparison as comparison
 from tools import paper_cost_pair as pair
+from tools import paper_pair_report as pair_report
 
 POLICY = ROOT / "apps/server/config/paper_research_review_example.json"
 FIXTURE = ROOT / "apps/server/tests/fixtures/public_study_20261130.json"
@@ -353,6 +354,66 @@ class SuiteTests(unittest.TestCase):
         with self.assertRaisesRegex(archive.ArchiveError, "review_digest_mismatch"):
             self.run_pair(tampered)
         self.assertFalse((self.root / "pair" / "pair-summary.json").exists())
+
+    def test_pair_report_reaudits_and_renders_blocked_result(self):
+        self.run_pair(extended=True)
+        root = self.root / "pair"
+        plan_sha = hashlib.sha256((root / "pair-plan.json").read_bytes()).hexdigest()
+        summary_sha = hashlib.sha256((root / "pair-summary.json").read_bytes()).hexdigest()
+        report = pair_report.audit(root, plan_sha, summary_sha)
+        self.assertEqual(report["decision"], "blocked")
+        self.assertFalse(report["safe_to_submit"])
+        self.assertEqual(report["market"], "BTCUSDT")
+        page = pair_report.render(report)
+        self.assertIn("BTCUSDT", page)
+        self.assertIn("연구 기준 미충족", page)
+        self.assertIn("default-src 'none'", page)
+        self.assertNotIn("<script", page)
+        self.assertIn(summary_sha, page)
+        self.assertIn("0.00%", page)
+        output = self.root / "report.html"
+        args = [
+            "--directory",
+            str(root),
+            "--expected-plan-sha256",
+            plan_sha,
+            "--expected-summary-sha256",
+            summary_sha,
+            "--output",
+            str(output),
+        ]
+        self.assertEqual(pair_report.main(args), 2)
+        original = output.read_bytes()
+        self.assertEqual(pair_report.main(args), 3)
+        self.assertEqual(output.read_bytes(), original)
+
+    def test_pair_report_rejects_rehashed_forged_summary(self):
+        self.run_pair()
+        root = self.root / "pair"
+        plan_sha = hashlib.sha256((root / "pair-plan.json").read_bytes()).hexdigest()
+        path = root / "pair-summary.json"
+        summary = json.loads(path.read_text())
+        summary["decision"] = "diagnostic_only_further_review"
+        path.write_text(json.dumps(summary))
+        summary_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(archive.ArchiveError, "pair_summary_mismatch"):
+            pair_report.audit(root, plan_sha, summary_sha)
+
+    def test_pair_report_refuses_modified_plan_even_when_rehashed(self):
+        self.run_pair()
+        root = self.root / "pair"
+        plan_path = root / "pair-plan.json"
+        plan = json.loads(plan_path.read_text())
+        plan["profiles"]["baseline"]["fee_bps"] += 1
+        plan_path.write_text(json.dumps(plan))
+        plan_sha = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+        summary_path = root / "pair-summary.json"
+        summary = json.loads(summary_path.read_text())
+        summary["pair_plan_sha256"] = plan_sha
+        summary_path.write_text(json.dumps(summary))
+        summary_sha = hashlib.sha256(summary_path.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(archive.ArchiveError, "pair_cost_plan_mismatch"):
+            pair_report.audit(root, plan_sha, summary_sha)
 
     def test_pair_preflight_refuses_invalid_policy_before_output(self):
         self.policy_sha = "0" * 64
