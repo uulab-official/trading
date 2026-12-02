@@ -54,3 +54,36 @@ Official references:
 https://developers.binance.com/docs/binance-spot-api-docs/rest-api/trading-endpoints
 https://developers.binance.com/docs/binance-spot-api-docs/rest-api/account-endpoints
 https://developers.binance.com/en/docs/catalog/core-trading-wallet/api/rest-api/account
+
+
+## Read-only terminal-order evidence
+
+The separate `tools/binance_live_spot_evidence.py` module captures a terminal
+order and its executions using signed GET requests only. Supply the original
+plan and its independently retained SHA-256, the original uncertain journal,
+and, if available, the acknowledgment file and its independently retained
+SHA-256. The command's `--help` describes the input and output paths.
+
+It verifies the order's identity, side, requested quantity, limit price,
+exchange timestamps and terminal status. The order-specific `myTrades`
+query is bounded to 1,000 rows; a saturated response is refused rather than
+assumed complete. Two matching observations of account, order and executions
+are required. Duplicate or mismatched executions, wrong-side fills, fills
+outside the limit price, incomplete quantities and conflicting cumulative
+quote totals are refused. Exact rational arithmetic produces the executed
+quantity, gross quote amount, commissions by currency and net movements by
+asset. Commissions paid in a third asset are retained separately.
+
+A lost acknowledgment can be investigated by client-order ID and the retained
+plan. A successful report establishes only consistency of the observed,
+order-scoped evidence. It does not prove that the original local request
+caused the observed order, that the retained files are independently
+authenticated, or that actual account balance changes match the inferred
+movements. It does not compute realized P&L, mutate the order journal,
+authorize a retry, or authorize another order. Keep the journal uncertain
+until independent balance/fee/position reconciliation and operator review.
+All account reads in the tests are synthetic; real account authentication
+and the full lifecycle remain unverified.
+
+API reference:
+https://developers.binance.com/docs/binance-spot-api-docs/rest-api/account-endpoints
