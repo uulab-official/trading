@@ -132,16 +132,34 @@ class FIFOReviewTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.fixtures = [
             fixture(
-                1, "BUY", "2", "10", "0.1", "BTC",
-                {"USDT": "100"}, {"USDT": "80", "BTC": "1.9"},
+                1,
+                "BUY",
+                "2",
+                "10",
+                "0.1",
+                "BTC",
+                {"USDT": "100"},
+                {"USDT": "80", "BTC": "1.9"},
             ),
             fixture(
-                2, "BUY", "1", "20", "0.2", "USDT",
-                {"USDT": "80", "BTC": "1.9"}, {"USDT": "59.8", "BTC": "2.9"},
+                2,
+                "BUY",
+                "1",
+                "20",
+                "0.2",
+                "USDT",
+                {"USDT": "80", "BTC": "1.9"},
+                {"USDT": "59.8", "BTC": "2.9"},
             ),
             fixture(
-                3, "SELL", "2", "30", "0.3", "USDT",
-                {"USDT": "59.8", "BTC": "2.9"}, {"USDT": "119.5", "BTC": "0.9"},
+                3,
+                "SELL",
+                "2",
+                "30",
+                "0.3",
+                "USDT",
+                {"USDT": "59.8", "BTC": "2.9"},
+                {"USDT": "119.5", "BTC": "0.9"},
             ),
         ]
 
@@ -157,8 +175,14 @@ class FIFOReviewTests(unittest.TestCase):
 
     def test_fifo_nonterminating_cost_basis_stays_exact(self):
         sell = fixture(
-            2, "SELL", "0.5", "20", "0", "USDT",
-            {"USDT": "80", "BTC": "1.9"}, {"USDT": "90", "BTC": "1.4"},
+            2,
+            "SELL",
+            "0.5",
+            "20",
+            "0",
+            "USDT",
+            {"USDT": "80", "BTC": "1.9"},
+            {"USDT": "90", "BTC": "1.4"},
         )
         result = fifo.replay([audited(self.fixtures[0]), audited(sell)], ACCOUNT)
         self.assertEqual(result["fifo_realized_pnl_usdt"], fifo.exact(Fraction(90, 19)))
@@ -166,8 +190,14 @@ class FIFOReviewTests(unittest.TestCase):
 
     def test_sell_base_fee_consumes_inventory_cost(self):
         sell = fixture(
-            2, "SELL", "1", "20", "0.1", "BTC",
-            {"USDT": "80", "BTC": "1.9"}, {"USDT": "100", "BTC": "0.8"},
+            2,
+            "SELL",
+            "1",
+            "20",
+            "0.1",
+            "BTC",
+            {"USDT": "80", "BTC": "1.9"},
+            {"USDT": "100", "BTC": "0.8"},
         )
         result = fifo.replay([audited(self.fixtures[0]), audited(sell)], ACCOUNT)
         self.assertEqual(result["fifo_realized_pnl_usdt"], fifo.exact(Fraction(160, 19)))
@@ -232,9 +262,12 @@ class FIFOReviewTests(unittest.TestCase):
         sha = broker.publish(path, manifest)
         output = self.root / "review.json"
         args = [
-            "--manifest", str(path),
-            "--expected-manifest-sha256", sha,
-            "--output", str(output),
+            "--manifest",
+            str(path),
+            "--expected-manifest-sha256",
+            sha,
+            "--output",
+            str(output),
         ]
         self.assertEqual(fifo.main(args), 0)
         original = output.read_bytes()
