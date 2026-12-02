@@ -6,15 +6,20 @@ import tempfile
 import unittest
 from fractions import Fraction
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from tools import binance_live_balance_review as balance
+from tools import binance_live_control_center as center
 from tools import binance_live_fifo_review as fifo
+from tools import binance_live_pnl_review as pnl
 from tools import binance_live_spot_draft as live
 from tools import binance_live_spot_evidence as evidence
+from tools import binance_public_archive as archive
 from tools import binance_testnet_readonly as broker
+from tools import spot_signal_risk_review as risk
 
 NOW = 1_800_000_000_000
 ACCOUNT = "a" * 64
@@ -236,7 +241,7 @@ class FIFOReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(broker.Refused, "third_asset_fee_unsupported"):
             fifo.replay(changed, ACCOUNT)
 
-    def test_manifest_cli_replays_pinned_files_without_overwrite(self):
+    def save_manifest(self):
         entries = []
         for index, (plan, baseline, report) in enumerate(self.fixtures):
             paths = {}
@@ -260,6 +265,10 @@ class FIFOReviewTests(unittest.TestCase):
         }
         path = self.root / "manifest.json"
         sha = broker.publish(path, manifest)
+        return manifest, path, sha
+
+    def test_manifest_cli_replays_pinned_files_without_overwrite(self):
+        manifest, path, sha = self.save_manifest()
         output = self.root / "review.json"
         args = [
             "--manifest",
@@ -280,6 +289,248 @@ class FIFOReviewTests(unittest.TestCase):
         bad_sha = broker.publish(bad, manifest)
         with self.assertRaisesRegex(broker.Refused, "unsafe_or_duplicate_file"):
             fifo.read_manifest(bad, bad_sha)
+
+    def valuation_fixture(self):
+        _, manifest, manifest_sha = self.save_manifest()
+        ledger = fifo.read_manifest(manifest, manifest_sha)
+        readonly_ref = "b" * 64
+        step = 60_000
+        start = NOW - 2 * step
+        now = NOW + step + archive.CLOSE_GRACE_MS
+        path = self.root / "archive.sqlite"
+        archive.create(path, "BTCUSDT", "1m", start, 2)
+        prices = ("10", "10", "20")
+
+        def fetch(route, params):
+            if route == "time":
+                return {"serverTime": now}
+            rows = []
+            for i in range(params["limit"]):
+                stamp = params["startTime"] + i * step
+                price = prices[(stamp - start) // step]
+                rows.append(
+                    [
+                        stamp,
+                        price,
+                        price,
+                        price,
+                        price,
+                        "1",
+                        stamp + step - 1,
+                        "0",
+                        1,
+                        "0",
+                        "0",
+                        "0",
+                    ]
+                )
+            return rows
+
+        self.assertEqual(archive.sync_once(path, fetch=fetch, clock=lambda: now), "caught_up")
+        head = archive.status(path, clock=lambda: now)["head_sha256"]
+        policy = {
+            "version": 1,
+            "base": "BTC",
+            "interval": "1m",
+            "strategy_id": "fixture-ma",
+            "fast": 1,
+            "slow": 2,
+            "max_order_notional": "100",
+            "max_total_exposure_bps": 3000,
+            "max_asset_exposure_bps": 2000,
+            "max_daily_loss_bps": 500,
+            "max_drawdown_bps": 1000,
+            "fee_buffer_bps": 20,
+            "max_age_ms": 120_000,
+            "max_price_deviation_bps": 100,
+        }
+        baseline = {
+            "version": 1,
+            "mode": "operator_supplied_equity_baseline",
+            "account_ref": readonly_ref,
+            "utc_day": risk.utc_day(now),
+            "as_of_ms": now - 3000,
+            "day_start_equity": "100",
+            "peak_equity": "150",
+        }
+        state = {
+            "version": 1,
+            "mode": "operator_supplied_spot_risk_snapshot",
+            "account_ref": readonly_ref,
+            "as_of_ms": now,
+            "utc_day": risk.utc_day(now),
+            "day_start_equity": baseline["day_start_equity"],
+            "peak_equity": baseline["peak_equity"],
+            "balances": [
+                {"asset": "BTC", "free": "0.9", "locked": "0"},
+                {"asset": "USDT", "free": "119.5", "locked": "0"},
+            ],
+            "marks": [{"asset": "BTC", "price": "20", "observed_ms": now - 500}],
+            "unresolved_orders": 0,
+            "operator_stop": False,
+        }
+        window = risk.capture_window(path, head, policy, clock=lambda: now)
+        review = risk.review(
+            window,
+            policy,
+            state,
+            side="BUY",
+            quantity="0.1",
+            limit_price="20",
+            now=now,
+        )
+        policy_path = self.root / "policy.json"
+        baseline_path = self.root / "equity-baseline.json"
+        policy_sha = broker.publish(policy_path, policy)
+        baseline_sha = broker.publish(baseline_path, baseline)
+        receipt = {
+            "version": 1,
+            "mode": "draft_live_readonly_risk_capture",
+            "started_ms": now - 1000,
+            "finished_ms": now,
+            "state": state,
+            "account_reads_equal": True,
+            "readonly_key_permissions_checked": True,
+            "all_symbol_open_orders_empty": True,
+            "account_read_source": "signed_spot_account",
+            "mark_source": "public_recent_trade_exchange_timestamp",
+            "funding_flows_verified": False,
+            "equity_baseline_verified": False,
+            "atomic_broker_snapshot": False,
+            "market_price_executable": False,
+            "live_orders_enabled": False,
+            "safe_to_submit": False,
+            "policy_sha256": policy_sha,
+            "baseline_sha256": baseline_sha,
+            "review": review,
+        }
+        capture_path = self.root / "capture.json"
+        capture_sha = broker.publish(capture_path, receipt)
+        binding = {
+            "version": 1,
+            "mode": "operator_asserted_spot_account_binding",
+            "fifo_account_ref": ACCOUNT,
+            "readonly_account_ref": readonly_ref,
+            "manifest_sha256": manifest_sha,
+            "capture_sha256": capture_sha,
+        }
+        binding_path = self.root / "binding.json"
+        binding_sha = broker.publish(binding_path, binding)
+        audited = center.audit_capture(
+            receipt,
+            policy,
+            baseline,
+            center.retained_window(path, receipt, policy),
+            policy_sha=policy_sha,
+            baseline_sha=baseline_sha,
+            now=now,
+        )
+        args = ["--archive", str(path)]
+        for name, file, digest in (
+            ("manifest", manifest, manifest_sha),
+            ("capture", capture_path, capture_sha),
+            ("policy", policy_path, policy_sha),
+            ("baseline", baseline_path, baseline_sha),
+            ("binding", binding_path, binding_sha),
+        ):
+            args.extend(["--" + name, str(file), "--" + name + "-sha256", digest])
+        self.valuation_args = args
+        self.valuation_inputs = {
+            "ledger": ledger,
+            "receipt": receipt,
+            "policy": policy,
+            "audited": audited,
+            "binding": binding,
+            "manifest_sha": manifest_sha,
+            "capture_sha": capture_sha,
+            "now": now,
+        }
+
+    def test_marked_pnl_reconciles_exact_cash_cost_and_inventory(self):
+        self.valuation_fixture()
+        result = pnl.value_portfolio(**self.valuation_inputs)
+        self.assertEqual(result["fifo_realized_pnl_usdt"], fifo.exact(Fraction("37.68")))
+        self.assertEqual(result["unrealized_pnl_usdt"], fifo.exact(Fraction("-0.18")))
+        self.assertEqual(result["total_pnl_usdt"], fifo.exact(Fraction("37.5")))
+        self.assertEqual(result["estimated_equity_usdt"], fifo.exact(Fraction("137.5")))
+        self.assertEqual(result["indicative_total_return_pct"], fifo.exact(Fraction("37.5")))
+        self.assertTrue(result["balance_quantities_match"])
+        self.assertFalse(result["same_broker_account_authenticated"])
+        self.assertFalse(result["actual_profit_verified"])
+        self.assertFalse(result["safe_to_submit"])
+
+    def test_pnl_rejects_changed_balances_and_locked_holdings(self):
+        self.valuation_fixture()
+        changed = copy.deepcopy(self.valuation_inputs)
+        changed["receipt"]["state"]["balances"][0]["free"] = "0.8"
+        with self.assertRaisesRegex(broker.Refused, "valuation_balance_mismatch"):
+            pnl.value_portfolio(**changed)
+        changed = copy.deepcopy(self.valuation_inputs)
+        changed["receipt"]["state"]["balances"][0].update(free="0.8", locked="0.1")
+        with self.assertRaisesRegex(broker.Refused, "locked_assets_unsupported"):
+            pnl.value_portfolio(**changed)
+
+    def test_pnl_requires_pinned_cross_key_binding_and_temporal_order(self):
+        self.valuation_fixture()
+        changed = copy.deepcopy(self.valuation_inputs)
+        changed["binding"]["readonly_account_ref"] = "c" * 64
+        with self.assertRaisesRegex(broker.Refused, "account_binding_mismatch"):
+            pnl.value_portfolio(**changed)
+        changed = copy.deepcopy(self.valuation_inputs)
+        changed["receipt"]["started_ms"] = changed["ledger"]["last_evidence_finished_ms"] - 1
+        with self.assertRaises(broker.Refused):
+            pnl.value_portfolio(**changed)
+        changed = copy.deepcopy(self.valuation_inputs)
+        changed["receipt"]["state"]["marks"][0]["observed_ms"] = (
+            changed["ledger"]["last_evidence_finished_ms"] - 1
+        )
+        with self.assertRaisesRegex(broker.Refused, "mark_precedes_terminal_evidence"):
+            pnl.value_portfolio(**changed)
+
+    def test_pnl_exact_rational_and_inconsistent_cost_refusal(self):
+        self.valuation_fixture()
+        self.assertEqual(pnl.rational(fifo.exact(Fraction(-1, 19))), Fraction(-1, 19))
+        changed = copy.deepcopy(self.valuation_inputs)
+        changed["ledger"]["positions"][0]["cost_usdt"]["display"] = "0"
+        with self.assertRaisesRegex(broker.Refused, "noncanonical_exact_value"):
+            pnl.value_portfolio(**changed)
+        changed = copy.deepcopy(self.valuation_inputs)
+        changed["ledger"]["remaining_cost_usdt"] = fifo.exact(Fraction("18"))
+        with self.assertRaisesRegex(broker.Refused, "remaining_cost_mismatch"):
+            pnl.value_portfolio(**changed)
+
+    def test_pnl_cli_replays_all_sources_and_renders_private_dashboard(self):
+        self.valuation_fixture()
+        target = self.root / "pnl.json"
+        args = self.valuation_args + ["--output", str(target)]
+        with patch.object(broker, "now_ms", return_value=self.valuation_inputs["now"]):
+            self.assertEqual(pnl.main(args), 0)
+            original = target.read_bytes()
+            saved = broker.decode(original)
+            self.assertEqual(saved["total_pnl_usdt"]["display"], "37.5")
+            self.assertEqual(pnl.main(args), 2)
+            self.assertEqual(target.read_bytes(), original)
+            page = self.root / "pnl.html"
+            html_args = self.valuation_args + ["--output", str(page), "--format", "html"]
+            self.assertEqual(pnl.main(html_args), 0)
+            content = page.read_text()
+            self.assertIn("37.68 USDT", content)
+            self.assertIn("-0.18 USDT", content)
+            self.assertIn("계좌 연결은 운영자 진술에 의존", content)
+            self.assertNotIn("<script", content)
+            self.assertEqual(page.stat().st_mode & 0o777, 0o600)
+            args = self.valuation_args.copy()
+            args[args.index("--binding-sha256") + 1] = "0" * 64
+            refused = self.root / "refused.json"
+            self.assertEqual(pnl.main(args + ["--output", str(refused)]), 2)
+            self.assertFalse(refused.exists())
+
+    def test_pnl_render_refuses_unsafe_report(self):
+        self.valuation_fixture()
+        result = pnl.value_portfolio(**self.valuation_inputs)
+        result["safe_to_submit"] = True
+        with self.assertRaisesRegex(broker.Refused, "unsafe_performance_report"):
+            center.render(self.valuation_inputs["audited"], performance=result)
 
 
 if __name__ == "__main__":
