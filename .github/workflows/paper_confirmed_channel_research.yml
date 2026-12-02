@@ -8,6 +8,8 @@ on:
       - apps/server/src/strategy/confirmed_channel.rs
       - apps/server/tests/paper_confirmed_channel_test.rs
       - tools/paper_consensus_research.py
+      - tools/paper_consensus_replay.py
+      - apps/server/tests/test_paper_consensus_replay.py
       - .github/workflows/paper_confirmed_channel_research.yml
 
 permissions:
@@ -36,6 +38,10 @@ jobs:
       run: |
         python tools/paper_consensus_research.py --allow-public-download --confirmed-channel-study --binary apps/server/target/release/trading-server --output confirmed-channel-evidence
         python -c 'import json; r=json.load(open("confirmed-channel-evidence/result.json")); assert r["experiment"] == "confirmed_channel_hourly" and r["development_bars"] == 1344 and r["candidate_profile_fold_evaluations"] == 96 and r["safe_to_submit"] is False and r["profitability_proven"] is False'
+    - name: Reproduce complete retained bundle offline
+      run: |
+        result_sha=$(sha256sum confirmed-channel-evidence/result.json | cut -d' ' -f1)
+        python tools/paper_consensus_replay.py --binary apps/server/target/release/trading-server --source confirmed-channel-evidence --expected-result-sha256 "$result_sha"
     - name: Preserve research evidence
       if: always()
       uses: actions/upload-artifact@v7.0.2

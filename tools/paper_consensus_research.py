@@ -491,6 +491,91 @@ def paired_diagnostics(profiles, context, *, experiment=HOURLY):
     return result
 
 
+def compare_confirmation(diagnostics):
+    """Compare the two fixed hypotheses on matching chronological test windows."""
+    exp = CONFIRMED_CHANNEL
+    require(
+        [row["id"] for row in diagnostics] == [item["id"] for item in candidate_grid(exp)],
+        "wrong_confirmation_candidates",
+    )
+    control, confirmed = (row["profiles"] for row in diagnostics)
+    require(set(control) == set(confirmed) == set(COSTS), "wrong_confirmation_costs")
+    result = {}
+    for profile in COSTS:
+        left, right = control[profile], confirmed[profile]
+        for row in (left, right):
+            require(
+                all(
+                    len(row[key]) == exp.folds
+                    for key in ("fold_returns_bps", "fold_fills", "fold_fees_atoms")
+                ),
+                "wrong_confirmation_fold_count",
+            )
+        both = control_only = confirmed_only = neither = better = worse = tied = 0
+        paired_sum = all_sum = fill_delta = fee_delta = 0
+        rows = []
+        for i in range(exp.folds):
+            a, b = left["fold_returns_bps"][i], right["fold_returns_bps"][i]
+            af, bf = left["fold_fills"][i], right["fold_fills"][i]
+            ac, bc = left["fold_fees_atoms"][i], right["fold_fees_atoms"][i]
+            for score, fills, fees in ((a, af, ac), (b, bf, bc)):
+                if score is None:
+                    require(fills is None and fees is None, "unexpected_skipped_cost")
+                else:
+                    integer(score)
+                    integer(fills, 0)
+                    integer(fees, 0)
+            delta = (b or 0) - (a or 0)
+            all_sum += delta
+            fill_delta += (bf or 0) - (af or 0)
+            fee_delta += (bc or 0) - (ac or 0)
+            if a is not None and b is not None:
+                both += 1
+                paired_sum += delta
+                better += int(delta > 0)
+                worse += int(delta < 0)
+                tied += int(delta == 0)
+            elif a is not None:
+                control_only += 1
+            elif b is not None:
+                confirmed_only += 1
+            else:
+                neither += 1
+            rows.append(
+                {
+                    "fold": i + 1,
+                    "control_return_bps": a,
+                    "confirmed_return_bps": b,
+                    "score_delta_bps_skipped_as_zero": delta,
+                }
+            )
+        require(
+            all_sum == right["independent_fold_sum_bps"] - left["independent_fold_sum_bps"],
+            "confirmation_score_mismatch",
+        )
+        result[profile] = {
+            "both_evaluated": both,
+            "control_only_evaluated": control_only,
+            "confirmed_only_evaluated": confirmed_only,
+            "neither_evaluated": neither,
+            "paired_improved_folds": better,
+            "paired_worsened_folds": worse,
+            "paired_tied_folds": tied,
+            "paired_score_delta_bps": paired_sum,
+            "all_fold_score_delta_bps_skipped_as_zero": all_sum,
+            "fill_count_delta": fill_delta,
+            "modeled_fee_atoms_delta": fee_delta,
+            "folds": rows,
+        }
+    return {
+        "method": "fixed_confirmed_minus_control_v1",
+        "selection_uses_comparison": False,
+        "causal_filter_effect_proven": False,
+        "compounded_return_computed": False,
+        "profiles": result,
+    }
+
+
 def select(diagnostics, *, experiment=HOURLY):
     expected = [candidate["id"] for candidate in candidate_grid(experiment)]
     require([row["id"] for row in diagnostics] == expected, "wrong_candidates")
@@ -602,7 +687,9 @@ def run(
 
     with tempfile.TemporaryDirectory(prefix="dual-cost-paper-study-") as tmp:
         root = Path(tmp)
-        raw = root / "raw"
+        # Preserve the verified compressed source days and checksum receipts
+        # so this experiment can be replayed without another network request.
+        raw = output / "public-history"
         raw.mkdir(mode=0o700)
         days = [
             study.collect_day(
@@ -707,6 +794,8 @@ def run(
             "selected_strategy": frozen,
             "holdout_plan_sha256": plans,
         }
+        if experiment == CONFIRMED_CHANNEL:
+            screen["confirmation_comparison"] = compare_confirmation(diagnostics)
         screen_sha = study.publish(output / "screen.json", screen)
         history.sync_directory(output)
         print(f"Frozen screen SHA-256: {screen_sha}", flush=True)
@@ -727,6 +816,8 @@ def run(
             "decision": "cash_reference_no_candidate",
             "cash_reference_return_bps": 0,
         }
+        if experiment == CONFIRMED_CHANNEL:
+            result["confirmation_comparison"] = screen["confirmation_comparison"]
         if frozen is not None:
             for i in range(
                 experiment.development_days, experiment.development_days + experiment.holdout_days
@@ -802,7 +893,16 @@ def run(
                 ),
             )
         require(suite.executable_digest(binary) == pinned, "research_binary_changed")
-        study.publish(output / "result.json", result)
+        result["retained_public_history"] = True
+        result["receipt_sha256"] = {
+            day["date"]: history.sha256(
+                history.read_regular(receipts / f"{day['date']}.json", 16 * 1024)
+            )
+            for day in days
+        }
+        result_sha = study.publish(output / "result.json", result)
+        print(f"Result SHA-256: {result_sha}", flush=True)
+        history.sync_directory(raw)
         history.sync_directory(receipts)
         history.sync_directory(output)
         history.sync_directory(output.parent)

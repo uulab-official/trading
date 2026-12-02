@@ -262,6 +262,27 @@ class ConsensusTests(unittest.TestCase):
         self.assertEqual(research.candidate_grid(exp)[0]["strategy"]["entry_period"], 20)
         self.assertEqual(len(research.candidate_grid()), 6)
 
+    def test_confirmation_comparison_distinguishes_common_and_skipped_folds(self):
+        left = self.assess([2, None, -1, None] + [0] * 20)
+        right = self.assess([3, 4, None, None] + [0] * 20)
+        result = research.compare_confirmation(
+            [
+                {"id": "channel-control", "profiles": {"baseline": left, "stress": left}},
+                {"id": "channel-confirmed", "profiles": {"baseline": right, "stress": right}},
+            ]
+        )
+        row = result["profiles"]["stress"]
+        self.assertEqual(row["both_evaluated"], 21)
+        self.assertEqual(row["control_only_evaluated"], 1)
+        self.assertEqual(row["confirmed_only_evaluated"], 1)
+        self.assertEqual(row["neither_evaluated"], 1)
+        self.assertEqual(row["paired_improved_folds"], 1)
+        self.assertEqual(row["paired_tied_folds"], 20)
+        self.assertEqual(row["paired_score_delta_bps"], 1)
+        self.assertEqual(row["all_fold_score_delta_bps_skipped_as_zero"], 6)
+        self.assertFalse(result["selection_uses_comparison"])
+        self.assertFalse(result["causal_filter_effect_proven"])
+
     def test_confirmation_screen_does_not_admit_failed_cost_profile(self):
         exp = research.CONFIRMED_CHANNEL
         good = self.assess([3] * 24)

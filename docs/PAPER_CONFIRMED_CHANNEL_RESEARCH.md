@@ -43,3 +43,20 @@ isolation. Historical results are exploratory and do not establish
 prospective profitability or actual market impact. No real account
 access, capital allocation, execution authorization or automatic
 strategy promotion is provided.
+
+## First observed result and integration
+
+The initial actual-data run
+[46811674891](https://github.com/uulab-official/trading/actions/runs/46811674891)
+returned independent fold-score sums of +22/+4 bp for the control
+and +23/+7 bp for confirmation (baseline/doubled costs). The modeled
+fill counts were 17 versus 15 under both profiles. Both candidates
+failed the unchanged activity, positive-fold, mean and chronological
+block criteria; no reserved data was collected. Neither is eligible.
+
+The integrated workflow preserves the exact public data, then repeats
+the study offline with the same trusted binary and compares the complete
+bundle. The added comparison distinguishes mutually evaluated windows
+from skipped windows and reports paired score changes, fills and fees
+separately from the all-window skipped-as-zero score. It is descriptive,
+not a causal decomposition, cumulative return or selection input.
