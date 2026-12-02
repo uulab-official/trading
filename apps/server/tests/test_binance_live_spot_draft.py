@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from tools import binance_live_balance_review as balance
+from tools import binance_live_fifo_review as fifo
 from tools import binance_live_spot_draft as live
 from tools import binance_live_spot_evidence as evidence
 from tools import binance_testnet_readonly as broker
@@ -368,6 +369,31 @@ class LiveDraftTests(unittest.TestCase):
         self.assertFalse(result["safe_to_submit"])
         self.assertEqual([row["difference"] for row in report["rows"]], ["0", "0"])
         self.assertEqual(self.journal.get("fixture-001")["status"], "uncertain")
+        self.assertEqual(self.count_orders(), 1)
+
+    def test_captured_v2_evidence_replays_with_pinned_ack_and_baseline(self):
+        digest, path, baseline_sha = self.setup_balance_comparison()
+        result = self.capture_evidence(digest, baseline_path=path, baseline_sha256=baseline_sha)
+        self.assertEqual(result["version"], 2)
+        plan = live.read_plan(self.root / "plan.json", digest)
+        baseline = balance.read_baseline(path, baseline_sha, plan, digest)
+        ack_path = self.root / "ack.json"
+        ack_sha = hashlib.sha256(ack_path.read_bytes()).hexdigest()
+        ack = evidence.read_ack(ack_path, ack_sha, plan, digest)
+        reviewed = fifo.audit_order(
+            result,
+            plan,
+            baseline,
+            plan_sha=digest,
+            baseline_sha=baseline_sha,
+            ack=ack,
+            ack_sha=ack_sha,
+        )
+        report = fifo.replay([reviewed], self.account_ref)
+        self.assertTrue(report["all_ack_files_correlated"])
+        self.assertEqual(report["ending_cash_usdt"]["display"], "89.996")
+        self.assertEqual(report["remaining_cost_usdt"]["display"], "10.004")
+        self.assertFalse(report["actual_realized_profit_verified"])
         self.assertEqual(self.count_orders(), 1)
 
     def test_unrelated_balance_change_is_detected(self):
