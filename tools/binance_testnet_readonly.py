@@ -1,6 +1,6 @@
 """Explicit Binance SPOT TESTNET read-only observations and offline comparison.
 
-No production host, order route, token issuance, automatic retry, or trading
+No production host, order mutation, token issuance, automatic retry, or trading
 worker. Never import these observations into the simulated economic ledger.
 """
 
@@ -269,6 +269,16 @@ class TestnetReader:
             params["limit"] = integer(limit, 1, MAX_WINDOW_TRADES if window else MAX_TRADES)
         else:
             require(limit is None, "unexpected_limit")
+        return self._read(route, params)
+
+    def query_order(self, requested_symbol, order_id):
+        """A dedicated signed GET for an explicitly identified order."""
+        return self._read(
+            "order", {"symbol": symbol(requested_symbol), "orderId": integer(order_id)}
+        )
+
+    def _read(self, route, params):
+        require(route in (*ROUTES, "order"), "unsupported_read_route")
         headers = {"Accept": "application/json"}
         if route != "time":
             params["recvWindow"] = 5000
