@@ -230,9 +230,7 @@ class SuiteTests(unittest.TestCase):
 
     def test_positive_cost_comparison_remains_diagnostic_only(self):
         def positive(binary, directory, *, start, cost_stress=False):
-            value = self.run_window(
-                binary, directory, start=start, cost_stress=cost_stress
-            )
+            value = self.run_window(binary, directory, start=start, cost_stress=cost_stress)
             value["development"].update(mean_test_return_bps=10, positive_test_folds=5)
             value["holdout"].update(
                 fills=2, return_bps=10 if cost_stress else 20, fees_atoms=100
@@ -247,6 +245,46 @@ class SuiteTests(unittest.TestCase):
         self.assertFalse(result["automatic_strategy_promotion"])
         self.assertFalse(result["operational_approval"])
         self.assertFalse(result["live_orders_enabled"])
+
+    def test_retained_cost_suite_requires_exact_plan_and_window_files(self):
+        baseline, stress = self.paired_reports()
+        for folder, profile, expected in (
+            ("suite", "baseline", baseline),
+            ("stress", "doubled_cost", stress),
+        ):
+            path = self.root / folder / "suite-summary.json"
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(comparison.read_retained_suite(path, digest, profile), expected)
+
+        path = self.root / "suite" / "suite-summary.json"
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        plan = path.parent / "suite-plan.json"
+        original = plan.read_bytes()
+        plan.write_bytes(original + b" ")
+        with self.assertRaises(archive.ArchiveError):
+            comparison.read_retained_suite(path, digest, "baseline")
+        plan.write_bytes(original)
+        window = path.parent / "window-1" / "summary.json"
+        original = window.read_bytes()
+        window.write_bytes(original + b" ")
+        with self.assertRaises(archive.ArchiveError):
+            comparison.read_retained_suite(path, digest, "baseline")
+        window.unlink()
+        with self.assertRaises(OSError):
+            comparison.read_retained_suite(path, digest, "baseline")
+
+    def test_cost_review_rejects_fabricated_global_reasons_and_duplicate_plans(self):
+        baseline, stress = self.paired_reports()
+        altered = copy.deepcopy(stress)
+        altered["review"]["reasons"].append("unverified_claim")
+        with self.assertRaises(archive.ArchiveError):
+            comparison.compare(baseline, altered)
+        altered = copy.deepcopy(stress)
+        altered["windows"][1]["plan_file_sha256"] = altered["windows"][0][
+            "plan_file_sha256"
+        ]
+        with self.assertRaises(archive.ArchiveError):
+            comparison.compare(baseline, altered)
 
     def test_wrong_date_or_template_never_produces_complete_summary(self):
         def bad(binary, directory, *, start):
