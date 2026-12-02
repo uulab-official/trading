@@ -306,7 +306,8 @@ def main(argv=None):
         target = broker.preflight_destination(args.output)
         source = archive.existing_archive(args.archive)
         reserved = {
-            Path(str(source) + suffix) for suffix in ("", "-wal", "-shm", "-journal", ".STOP", ".owner")
+            Path(str(source) + suffix)
+            for suffix in ("", "-wal", "-shm", "-journal", ".STOP", ".owner")
         }
         require(target not in reserved, "output_path_conflict")
         receipt = risk.read_pinned(args.capture, args.capture_sha256)
@@ -345,7 +346,9 @@ def main(argv=None):
         )
         return 0
     except Exception:
-        print("Offline control center refused invalid evidence; no order was sent.", file=sys.stderr)
+        print(
+            "Offline control center refused invalid evidence; no order was sent.", file=sys.stderr
+        )
         return 2
 
 
