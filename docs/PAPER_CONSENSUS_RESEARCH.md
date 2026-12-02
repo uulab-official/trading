@@ -142,3 +142,41 @@ reserved periods. Tests mutate a test-period candle and check that
 its own prior classification cannot change; the later fold can see
 that candle only once it belongs to its preceding window. Actual
 arrival latency and future predictive validity remain unverified.
+
+## Matched-date two-market exploratory extension
+
+The fixed later BTCUSDT and ETHUSDT hourly profiles use the same
+56-day development interval (2026-02-19 through 2026-04-15 UTC)
+and a separate reserved seven-day period (2026-04-16 through
+2026-04-22 UTC). The dates follow the earlier four-hour reserved
+interval. Both profiles use the original six indicator hypotheses,
+24 folds, identical cost profiles and unchanged screening thresholds.
+Each market is evaluated independently, with 288 candidate/cost/fold
+slots per market. A failed development screen does not fetch its
+reserved period; a success freezes only a research candidate.
+
+The simulated account size and risk caps remain unchanged. Fixed
+research order quantities differ (0.001 BTC and 0.03 ETH) under the
+same artificial tick/lot grid; they are not equal or dynamically
+normalized exposures and do not represent a real allocation or
+broker quantity recommendation. No portfolio, diversification benefit,
+cross-market independence or causal asset effect is established.
+
+All collected data and Rust research reports are bound to the
+expected source identity, base/quote units and archive/range digests.
+Cross-market or incorrectly scaled reports refuse instead of being
+scored. Existing hourly and four-hour profiles remain available.
+
+```sh
+python tools/paper_consensus_research.py --allow-public-download \
+  --matched-market BTCUSDT --binary apps/server/target/release/trading-server \
+  --output matched-btc-evidence
+python tools/paper_consensus_research.py --allow-public-download \
+  --matched-market ETHUSDT --binary apps/server/target/release/trading-server \
+  --output matched-eth-evidence
+```
+
+The separate CI matrix runs both fixed historical experiments without
+account credentials or production routes. All results, including no
+candidate, must be retained. A scoped historical match is not an
+authorization to execute orders or proof of profitability.

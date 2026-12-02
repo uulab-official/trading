@@ -125,10 +125,12 @@ def run_research(binary, command, args, directory):
     return value, result.stdout
 
 
-def collect_day(day, raw_dir, receipt_dir, *, downloader, cross_check=False, interval=INTERVAL):
+def collect_day(
+    day, raw_dir, receipt_dir, *, downloader, cross_check=False, interval=INTERVAL, symbol=SYMBOL
+):
     candidate = raw_dir / f"capture-{day.isoformat()}"
-    receipt = downloader(SYMBOL, interval, day, candidate, cross_check_rest=cross_check)
-    name = history.filename(SYMBOL, interval, day)
+    receipt = downloader(symbol, interval, day, candidate, cross_check_rest=cross_check)
+    name = history.filename(symbol, interval, day)
     require(
         receipt["filename"] == name
         and receipt["date"] == day.isoformat()
@@ -153,12 +155,14 @@ def research_template(cost_stress=False):
     return template
 
 
-def export_envelope(output, raw_dir, days, label, *, start=START, template=None, interval=INTERVAL):
+def export_envelope(
+    output, raw_dir, days, label, *, start=START, template=None, interval=INTERVAL, symbol=SYMBOL
+):
     template = TEMPLATE if template is None else template
     manifest = output / f"{label}-manifest.json"
     head = publish(
         manifest,
-        {"version": 1, "symbol": SYMBOL, "interval": interval, "days": days},
+        {"version": 1, "symbol": symbol, "interval": interval, "days": days},
     )
     return (
         history.export_research(
