@@ -1,0 +1,45 @@
+name: Continuous historical paper account comparison
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/paper_continuous_research.py
+      - apps/server/tests/test_paper_continuous_research.py
+      - apps/server/tests/paper_continuous_research_test.rs
+      - .github/workflows/paper_continuous_research.yml
+
+permissions:
+  contents: read
+
+jobs:
+  continuous-paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v5.1.0
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6.3.0
+      with:
+        python-version: '3.11'
+    - name: Offline report checks
+      run: python -m unittest discover -s apps/server/tests -p test_paper_continuous_research.py -v
+    - name: Build and verify the locked Rust executable
+      run: |
+        rustup toolchain install 1.99.0 --profile minimal
+        cargo +1.99.0 test --locked --manifest-path apps/server/Cargo.toml --test paper_continuous_research_test
+        cargo +1.99.0 build --release --locked --manifest-path apps/server/Cargo.toml
+    - name: Run continuous paper comparison on previously examined public data
+      run: |
+        python tools/paper_continuous_research.py --allow-public-download --binary apps/server/target/release/trading-server --output continuous-paper-evidence
+        python -c 'import json; r=json.load(open("continuous-paper-evidence/result.json")); assert r["evaluation_bars"] == 1152 and r["selection_performed"] is False and r["safe_to_submit"] is False and len(r["profiles"]) == 2'
+    - name: Retain evidence
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: continuous-paper-evidence-${{ github.run_attempt }}
+        path: continuous-paper-evidence/
+        if-no-files-found: warn
+        retention-days: 14

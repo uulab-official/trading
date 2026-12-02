@@ -63,6 +63,7 @@ def main():
         ("apps/server/tests", "test_binance_public_research_suite.py"),
         ("apps/server/tests", "test_binance_breakout_research.py"),
         ("apps/server/tests", "test_paper_consensus_research.py"),
+        ("apps/server/tests", "test_paper_continuous_research.py"),
         ("apps/server/tests", "test_binance_paper_forward_supervisor.py"),
         ("apps/server/tests", "test_binance_paper_ops.py"),
         ("apps/server/tests", "test_binance_paper_soak.py"),
