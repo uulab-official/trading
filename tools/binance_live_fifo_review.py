@@ -346,6 +346,8 @@ def replay(orders, account_ref):
         "account_ref": account_ref,
         "order_count": len(orders),
         "trade_count": trade_count,
+        "first_baseline_started_ms": orders[0]["baseline_started_ms"],
+        "last_evidence_finished_ms": previous_end,
         "initial_cash_usdt": exact(initial["USDT"]),
         "ending_cash_usdt": exact(cash),
         "fifo_realized_pnl_usdt": exact(realized),
