@@ -234,9 +234,7 @@ class SuiteTests(unittest.TestCase):
         def positive(binary, directory, *, start, cost_stress=False):
             value = self.run_window(binary, directory, start=start, cost_stress=cost_stress)
             value["development"].update(mean_test_return_bps=10, positive_test_folds=5)
-            value["holdout"].update(
-                fills=2, return_bps=10 if cost_stress else 20, fees_atoms=100
-            )
+            value["holdout"].update(fills=2, return_bps=10 if cost_stress else 20, fees_atoms=100)
             (directory / "summary.json").write_text(archive.canonical(value))
             return value
 
