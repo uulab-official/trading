@@ -140,8 +140,7 @@ def value_portfolio(ledger, receipt, policy, audited, binding, *, manifest_sha, 
     if funding_count:
         broker.digest(ledger["funding_sha256"])
         require(
-            ledger["asserted_cash_flows_match_observed_gaps"] is True
-            and deposited + withdrawn > 0,
+            ledger["asserted_cash_flows_match_observed_gaps"] is True and deposited + withdrawn > 0,
             "unreviewed_funding",
         )
     else:
