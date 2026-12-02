@@ -1,0 +1,43 @@
+name: Fixed dual-cost paper consensus research
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/paper_consensus_research.py
+      - apps/server/tests/test_paper_consensus_research.py
+      - .github/workflows/paper_consensus_research.yml
+
+permissions:
+  contents: read
+
+jobs:
+  consensus-paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v5.1.0
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6.3.0
+      with:
+        python-version: '3.11'
+    - name: Test fixed research decisions
+      run: python -m unittest discover -s apps/server/tests -p test_paper_consensus_research.py -v
+    - name: Build locked paper executable
+      run: |
+        rustup toolchain install 1.99.0 --profile minimal
+        cargo +1.99.0 build --release --locked --manifest-path apps/server/Cargo.toml
+    - name: Run fixed public historical research
+      run: |
+        python tools/paper_consensus_research.py --allow-public-download --binary apps/server/target/release/trading-server --output consensus-public-evidence
+        python -c 'import json; r=json.load(open("consensus-public-evidence/result.json")); assert r["development_bars"] == 1344 and r["candidate_profile_fold_evaluations"] == 288 and r["safe_to_submit"] is False and r["operational_approval"] is False and r["profitability_proven"] is False'
+    - name: Retain research evidence
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: consensus-public-evidence-${{ github.run_attempt }}
+        path: consensus-public-evidence/
+        if-no-files-found: warn
+        retention-days: 14

@@ -1,0 +1,49 @@
+# Fixed dual-cost paper research
+
+This is the repository-native adaptation of the offline consensus prototype.
+It reuses the checked public daily-file exporter and the Rust paper replay;
+no broker authentication, production execution, portfolio advice or capital
+allocation is part of this experiment.
+
+Fixed BTCUSDT hourly history: development 2025-08-14 through 2025-10-08
+UTC, followed by a reserved 2025-10-09 through 2025-10-15 UTC window.
+Six fixed candidates (two moving averages, two RSI and two price channels)
+are assessed separately under the existing illustrative costs (10/5 bps
+fee/slippage) and doubled costs (20/10 bps). These are modeled assumptions
+rather than measured historical execution costs.
+
+There are 24 rolling development folds per candidate/profile (48-bar
+warmup, 144-bar training and 48-bar test). Every evaluated test starts
+with fresh simulated cash. Unselected folds remain null in the report
+and contribute zero to the conservative scoring sum. A candidate must
+have at least 16 active folds, 13 positive rounded-bps folds, at least
+one mean basis point across all 24 fold scores, nonnegative sums in each
+six-fold chronological block and no risk halt or sampled drawdown above
+the configured 1000-bps limit. All thresholds must pass in both profiles.
+
+If no candidate passes, do not download the reserved period. Otherwise
+rank by worst-profile independent-fold sum, then smaller drawdown, then
+candidate ID. Freeze both Rust plans; if either final training slice is
+ineligible, retain the no-candidate outcome without trying another.
+Only then request the reserved data, cross-check the same provider's REST
+data, verify the unchanged development prefix and evaluate the frozen
+candidate under both costs. A positive holdout with at least two fills
+and acceptable drawdown/risk is only a further-research result.
+
+The scores are independent-account sums, not compounded or annualized
+returns. Training windows overlap and statistical independence is not
+proved. This is a fixed exploratory historical study, not proof of
+profitability or approval to trade. The thresholds and candidate grid are
+research assumptions. A negative result remains a successful experiment.
+
+```sh
+python tools/paper_consensus_research.py --allow-public-download \
+  --binary apps/server/target/release/trading-server --output consensus-evidence
+```
+
+The output retains the experiment/template, daily checksum receipts,
+manifest, all 12 development reports, frozen selection, any selected
+holdout plans and final result. The isolated CI workflow runs the same
+locked executable on actual public data; the ordinary regression suite
+does not access the network. Actual operational and financial validation
+remain outstanding.
