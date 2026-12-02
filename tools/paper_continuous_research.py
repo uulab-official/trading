@@ -412,9 +412,7 @@ def summarize(report, envelope):
             and accounting["reconstructed_unrealized_pnl_atoms"] == unrealized,
             "continuous_attempt_totals",
         )
-        execution = audit_execution(
-            cfg, row["attempts"], start=start, end=end, step=consensus.STEP
-        )
+        execution = audit_execution(cfg, row["attempts"], start=start, end=end, step=consensus.STEP)
         require(
             execution["audited_fills"] == metrics["fills"]
             and execution["reconstructed_remaining_lots"] == lots,
