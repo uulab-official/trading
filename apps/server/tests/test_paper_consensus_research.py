@@ -140,8 +140,7 @@ class ConsensusTests(unittest.TestCase):
         baseline = self.assess([2, None, 4, None] + [1] * 20)
         stress = self.assess([-1, 3, None, None] + [1] * 20)
         context = [
-            {"fold": i + 1, "regime": ("rising", "falling", "range")[i % 3]}
-            for i in range(24)
+            {"fold": i + 1, "regime": ("rising", "falling", "range")[i % 3]} for i in range(24)
         ]
         result = research.paired_diagnostics({"baseline": baseline, "stress": stress}, context)
         self.assertEqual(result["both_evaluated"], 21)
