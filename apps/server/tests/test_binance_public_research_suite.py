@@ -17,6 +17,7 @@ from tools import binance_public_archive as archive
 from tools import binance_public_research_suite as suite
 from tools import binance_public_research_trial as study
 from tools import paper_cost_comparison as comparison
+from tools import paper_cost_pair as pair
 
 POLICY = ROOT / "apps/server/config/paper_research_review_example.json"
 FIXTURE = ROOT / "apps/server/tests/fixtures/public_study_20261130.json"
@@ -283,6 +284,82 @@ class SuiteTests(unittest.TestCase):
         altered["windows"][1]["plan_file_sha256"] = altered["windows"][0]["plan_file_sha256"]
         with self.assertRaises(archive.ArchiveError):
             comparison.compare(baseline, altered)
+
+    def run_pair(self, runner=None, *, extended=False):
+        root = self.root / "pair"
+
+        def run_window(binary, directory, *, start, extended=False, cost_stress=False):
+            self.output = directory.parent
+            self.assertTrue((root / "pair-plan.json").is_file())
+            self.assertFalse((root / "pair-summary.json").exists())
+            return (runner or self.run_window)(
+                binary, directory, start=start, extended=extended, cost_stress=cost_stress
+            )
+
+        return pair.paired_suite(
+            self.binary,
+            root,
+            self.policy,
+            self.policy_sha,
+            extended=extended,
+            study_runner=run_window,
+        )
+
+    def test_pair_keeps_all_windows_and_blocked_result(self):
+        result = self.run_pair(extended=True)
+        root = self.root / "pair"
+        self.assertEqual(self.seen, list(study.EXTENDED_STARTS) * 2)
+        self.assertEqual(result["decision"], "blocked")
+        self.assertTrue(result["both_profiles_completed"])
+        self.assertTrue(result["retained_plan_and_window_files_verified"])
+        self.assertFalse(result["safe_to_submit"])
+        self.assertFalse(result["operational_approval"])
+        self.assertEqual(result, json.loads((root / "pair-summary.json").read_text()))
+        self.assertEqual(
+            result["pair_plan_sha256"],
+            hashlib.sha256((root / "pair-plan.json").read_bytes()).hexdigest(),
+        )
+        for folder, key in (("baseline", "baseline_sha256"), ("stress", "stress_sha256")):
+            path = root / folder / "suite-summary.json"
+            self.assertEqual(result[key], hashlib.sha256(path.read_bytes()).hexdigest())
+        plan = json.loads((root / "pair-plan.json").read_text())
+        self.assertEqual(plan["profiles"]["doubled_cost"]["fee_bps"], 20)
+        self.assertTrue(all(item["holdout_days"] == 7 for item in plan["windows"]))
+
+    def test_pair_preserves_baseline_if_second_profile_fails(self):
+        def failed(binary, directory, *, start, extended=False, cost_stress=False):
+            if cost_stress:
+                raise archive.ArchiveError("fixture_failure")
+            return self.run_window(binary, directory, start=start, extended=extended)
+
+        with self.assertRaisesRegex(archive.ArchiveError, "fixture_failure"):
+            self.run_pair(failed)
+        root = self.root / "pair"
+        self.assertTrue((root / "baseline" / "suite-summary.json").is_file())
+        self.assertTrue((root / "stress" / "suite-plan.json").is_file())
+        self.assertFalse((root / "pair-summary.json").exists())
+        with self.assertRaisesRegex(archive.ArchiveError, "research_output_exists"):
+            self.run_pair()
+
+    def test_pair_rechecks_baseline_after_stress(self):
+        def tampered(binary, directory, *, start, extended=False, cost_stress=False):
+            if cost_stress and start == study.STUDY_STARTS[0]:
+                path = self.root / "pair" / "baseline" / "window-1" / "summary.json"
+                path.write_bytes(path.read_bytes() + b" ")
+            return self.run_window(
+                binary, directory, start=start, extended=extended, cost_stress=cost_stress
+            )
+
+        with self.assertRaisesRegex(archive.ArchiveError, "review_digest_mismatch"):
+            self.run_pair(tampered)
+        self.assertFalse((self.root / "pair" / "pair-summary.json").exists())
+
+    def test_pair_preflight_refuses_invalid_policy_before_output(self):
+        self.policy_sha = "0" * 64
+        with self.assertRaisesRegex(archive.ArchiveError, "review_digest_mismatch"):
+            self.run_pair()
+        self.assertEqual(self.seen, [])
+        self.assertFalse((self.root / "pair").exists())
 
     def test_wrong_date_or_template_never_produces_complete_summary(self):
         def bad(binary, directory, *, start):
