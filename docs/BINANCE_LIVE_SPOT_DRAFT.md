@@ -260,7 +260,7 @@ new accounting review and is refused, rather than silently migrated.
 
 `tools/binance_live_fifo_review.py` performs a bounded, offline replay.
 It requires an independently pinned, canonical JSON manifest with mode
-`offline_spot_fifo_manifest`, version 1 or 2, account_ref and a chronological
+`offline_spot_fifo_manifest`, version 1, 2 or 3, account_ref and a chronological
 orders array. Each entry contains plan, baseline, evidence and ack. Each
 non-null reference is an object with file (a unique simple JSON filename
 in the manifest directory) and sha256. Ack may be null when the original
@@ -274,7 +274,8 @@ pre/post account comparison before accounting. It requires a continuous,
 nonoverlapping, single-account balance chain. Version 1 requires positive
 USDT cash and no existing nonquote inventory, and refuses nonzero third-asset
 commissions. Version 2 optionally carries existing inventory as described
-below. Both refuse missing cost basis, locked balances, inconsistent account
+below. Version 3 adds declared cash flows. All versions refuse missing
+cost basis, locked balances, inconsistent account
 identity, duplicate order or trade IDs and unexplained asset changes.
 The scope is at most 64 orders and 4,096 executions;
 it is not a complete broker trade-history importer.
@@ -287,7 +288,8 @@ nonterminating proportional cost allocations. The JSON includes exact
 numerators and denominators, eight-decimal truncated display values,
 per-asset commissions, remaining inventory cost and indicative FIFO
 realized P&L. Cash plus remaining cost minus initial cost basis (initial
-cash plus opening inventory cost) must equal the sum of realized P&L.
+cash plus opening inventory cost) minus declared net funding must equal
+the sum of realized P&L.
 No current price or unrealized P&L is inferred.
 
 These calculations assume the supplied execution and balance sequence is
@@ -320,8 +322,8 @@ binding; the output permanently records that limitation.
 The calculation uses exact rational amounts from the FIFO replay, not
 rounded dashboard values. Unrealized P&L is the marked inventory value
 less remaining FIFO cost; total indicative P&L is realized plus unrealized.
-The cash plus marked inventory minus initial cost basis identity must
-also agree. The output provides exact values and up to eight decimals of
+The cash plus marked inventory minus initial cost basis minus declared
+net funding identity must also agree. The output provides exact values and up to eight decimals of
 truncated display values. Returns are conditional on the supplied origin
 and balance chain. With opening inventory, the displayed ratio is a
 cost-basis return, not a return over the review period. Historical/stale
@@ -384,3 +386,49 @@ complete funding history or opening cost basis is authenticated.
 Tests exercise ordered opening lots, zero-cash holdings, third-asset fee
 consumption, exact cost identities, mismatches, pinned v2 inputs and the
 integrated JSON/HTML valuation. Actual account data and orders are not used.
+
+
+## Declared USDT cash movements between orders (manifest v3)
+
+Version 3 of the FIFO manifest requires the additional `funding` reference
+and an `opening` field, which may be null for a cash-only origin or a
+pinned opening-lots reference as in version 2. Versions 1 and 2 retain
+their prior strict balance-chain behavior, refusing unexplained movements.
+The new funding reference is a unique simple JSON filename and an
+independently retained SHA-256 digest. It must contain canonical JSON:
+
+- version: 1
+- mode: operator_asserted_usdt_cash_flows
+- account_ref: the account reference of the execution manifest
+- events: a nonempty chronological list of at most 1,024 entries, each
+  containing sequence (consecutive positive integers starting at 1),
+  event_id (unique simple identifier), time_ms (positive UTC milliseconds),
+  kind (deposit or withdrawal), and amount_usdt (canonical positive decimal
+  string, representing the net cash amount entering or leaving the account).
+
+Each movement must occur strictly after the previous terminal evidence
+capture finished and strictly before the next pre-order baseline started.
+The engine applies only the declared movements, checks cash sufficiency
+for every withdrawal and requires exact equality with the next observed
+balance for every asset. It refuses duplicate event identities, wrong
+amounts, missing or out-of-window events and unrelated inventory changes.
+Cash flows before the first baseline or after the last terminal evidence,
+non-USDT transfers and movements concurrent with order execution remain
+unsupported. The file is a local operator assertion: matching the observed
+gaps is not verification of exchange funding history or of its completeness.
+
+The ledger reports deposited, withdrawn and net funding separately from
+realized P&L. The marked portfolio additionally checks that final equity
+minus initial cost basis minus net funding equals total indicative P&L.
+The dashboard displays the declared movements separately. Whenever any
+external cash movements are present, even if they offset exactly, the
+percentage return is null and labeled unavailable: marked equity at the
+individual flow times is not available for a defensible time-weighted
+return. No external funding history, actual profit, or live execution
+permission is established. The funding replay never transfers assets or
+makes network requests.
+
+Regression coverage includes nonzero and net-zero funding, wrong amounts,
+duplicate identities, observation boundaries, insufficient cash, unexplained
+nonquote holdings, missing digests and combined opening lots/third-asset
+fees. All test data are synthetic.
