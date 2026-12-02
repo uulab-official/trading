@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from tools import binance_testnet_readonly as probe
+from tools import binance_testnet_submit as submit
 
 NOW = 1_800_000_000_000
 KEY = "A" * 64
@@ -362,6 +363,129 @@ class ReadonlyTests(unittest.TestCase):
         snapshot["safe_to_submit"] = True
         with self.assertRaises(probe.Refused):
             probe.validate_snapshot(snapshot)
+
+
+class SubmitTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.journal = submit.OrderIntentJournal(self.root / "intent.sqlite")
+        self.terms = submit.order_terms("BTC", "BUY", "2", "20", "40", "trial-001")
+        self.account_ref = probe.normalize_account(account(), SECRET, NOW)["account_ref"]
+        self.feed = Feed()
+        self.feed.responses["openOrders"] = []
+        self.posts = []
+        self.fail_submit = False
+        self.fail_test = False
+        self.stop_after_test = False
+        self.reader = probe.TestnetReader(KEY, SECRET, opener=self, clock=lambda: NOW)
+
+    def open(self, request, timeout):
+        if request.get_method() == "GET":
+            return self.feed.open(request, timeout)
+        self.assertEqual(request.get_method(), "POST")
+        url = urlsplit(request.full_url)
+        self.assertEqual(url.scheme, "https")
+        self.assertEqual(url.netloc, "testnet.binance.vision")
+        self.assertIn(url.path, ("/api/v3/order/test", "/api/v3/order"))
+        self.assertEqual(url.query, "")
+        query, signature = request.data.decode("ascii").rsplit("&signature=", 1)
+        expected = hmac.new(SECRET.encode(), query.encode(), hashlib.sha256).hexdigest()
+        self.assertEqual(signature, expected)
+        self.assertEqual(request.get_header("X-mbx-apikey"), KEY)
+        params = parse_qs(query)
+        self.assertEqual(params["symbol"], ["BTCUSDT"])
+        self.assertEqual(params["timeInForce"], ["IOC"])
+        self.assertEqual(params["newClientOrderId"], ["trial-001"])
+        self.assertEqual(params["quantity"], ["2"])
+        self.assertEqual(params["price"], ["20"])
+        self.posts.append(url.path)
+        if url.path.endswith("/test"):
+            self.assertIsNone(self.journal.get("trial-001"))
+            if self.fail_test:
+                raise OSError("mock transport failure")
+            if self.stop_after_test:
+                (self.root / "intent.sqlite.STOP").touch()
+            return Response(b"{}")
+        self.assertEqual(self.journal.get("trial-001")["status"], "uncertain")
+        self.assertTrue((self.root / "plan.json").is_file())
+        if self.fail_submit:
+            raise OSError("mock lost acknowledgment")
+        return Response(
+            json.dumps(
+                {
+                    "symbol": "BTCUSDT",
+                    "clientOrderId": "trial-001",
+                    "orderId": 99,
+                    "transactTime": NOW,
+                }
+            ).encode("ascii")
+        )
+
+    def execute(self, **overrides):
+        options = {
+            "journal_path": self.journal.path,
+            "expected_account_ref": self.account_ref,
+            "plan_output": self.root / "plan.json",
+            "ack_output": self.root / "ack.json",
+            "allow_testnet_order": True,
+        }
+        options.update(overrides)
+        return submit.submit(self.reader, self.terms, **options)
+
+    def test_testnet_post_has_durable_intent_and_never_claims_fill(self):
+        receipt = self.execute()
+        self.assertEqual(self.posts, ["/api/v3/order/test", "/api/v3/order"])
+        self.assertEqual(receipt["ack"]["order_id"], 99)
+        self.assertFalse(receipt["fill_verified"])
+        self.assertFalse(receipt["real_money"])
+        self.assertFalse(receipt["safe_to_retry"])
+        self.assertEqual(self.journal.get("trial-001")["status"], "uncertain")
+        self.assertEqual(receipt, json.loads((self.root / "ack.json").read_text()))
+        with self.assertRaises(probe.Refused):
+            self.execute(
+                plan_output=self.root / "another-plan.json",
+                ack_output=self.root / "another-ack.json",
+            )
+        self.assertEqual(len(self.posts), 2)
+
+    def test_lost_ack_is_never_retried(self):
+        self.fail_submit = True
+        with self.assertRaises(probe.Refused):
+            self.execute()
+        self.assertEqual(self.posts, ["/api/v3/order/test", "/api/v3/order"])
+        self.assertEqual(self.journal.get("trial-001")["status"], "uncertain")
+        self.assertFalse((self.root / "ack.json").exists())
+
+    def test_failed_validation_and_stop_prevent_matching_post(self):
+        self.fail_test = True
+        with self.assertRaises(probe.Refused):
+            self.execute()
+        self.assertIsNone(self.journal.get("trial-001"))
+        self.fail_test = False
+        self.stop_after_test = True
+        with self.assertRaises(probe.Refused):
+            self.execute()
+        self.assertEqual(self.posts, ["/api/v3/order/test"] * 2)
+        self.assertIsNone(self.journal.get("trial-001"))
+
+    def test_preflight_refuses_unapproved_and_wrong_account(self):
+        with self.assertRaises(probe.Refused):
+            self.execute(allow_testnet_order=False)
+        self.assertEqual(self.feed.calls, [])
+        with self.assertRaises(probe.Refused):
+            self.execute(expected_account_ref="0" * 64)
+        self.assertEqual(self.posts, [])
+        self.assertIsNone(self.journal.get("trial-001"))
+
+    def test_exact_notional_cap_and_invalid_order_inputs(self):
+        with self.assertRaises(probe.Refused):
+            submit.order_terms("BTC", "BUY", "2", "20.000000000000000001", "40", "trial-001")
+        with self.assertRaises(probe.Refused):
+            submit.order_terms("BTC", "BUY", "NaN", "20", "40", "trial-001")
+        with self.assertRaises(probe.Refused):
+            submit.order_terms("USDT", "BUY", "2", "20", "40", "trial-001")
 
 
 if __name__ == "__main__":
