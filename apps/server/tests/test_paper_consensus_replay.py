@@ -228,7 +228,9 @@ class ReservedReplayTests(unittest.TestCase):
                 self.assertEqual(result["decision"], expected)
                 self.assertFalse(result["safe_to_submit"])
                 pin = H.sha256((source / "result.json").read_bytes())
-                with patch.object(H, "public_file", side_effect=AssertionError("network forbidden")):
+                with patch.object(
+                    H, "public_file", side_effect=AssertionError("network forbidden")
+                ):
                     verified = replay.replay(sys.executable, source, pin, runner=engine)
                 self.assertEqual(verified["replayed_days"], 63)
                 self.assertTrue(verified["identical_result_bytes"])

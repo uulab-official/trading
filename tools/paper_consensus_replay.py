@@ -213,8 +213,7 @@ def validate_decision(source, result, screen, exp):
     reserved = result["reserved_data_requested"]
     require(type(reserved) is bool, "invalid_reserved_flag")
     require(
-        screen["selected_strategy"] == selected
-        and reserved is (selected is not None),
+        screen["selected_strategy"] == selected and reserved is (selected is not None),
         "bundle_selection_mismatch",
     )
     plans = screen["holdout_plan_sha256"]
