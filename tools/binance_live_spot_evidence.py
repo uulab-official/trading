@@ -202,7 +202,7 @@ def capture(
             baseline, account, observed, result["net_asset_deltas"], observed_ms=finished
         )
     return {
-        "version": 1,
+        "version": 2,
         "mode": "draft_live_spot_terminal_trade_evidence",
         "account_ref": plan["account_ref"],
         "plan_sha256": plan_sha256,
@@ -217,6 +217,8 @@ def capture(
         "order_trade_totals_match": True,
         "account_reads_equal": True,
         "baseline_sha256": baseline_sha256,
+        "post_account": account if baseline is not None else None,
+        "all_symbol_open_orders_empty": True if baseline is not None else None,
         "balance_comparison": comparison,
         "balance_deltas_independently_reconciled": False,
         "full_ledger_reconciled": False,
