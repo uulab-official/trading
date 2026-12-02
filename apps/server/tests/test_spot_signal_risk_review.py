@@ -181,15 +181,26 @@ class SignalRiskTests(unittest.TestCase):
                 stamp = params["startTime"] + index * STEP
                 price = prices[(stamp - START) // STEP]
                 rows.append(
-                    [stamp, price, price, price, price, "1", stamp + STEP - 1, "0", 1, "0", "0", "0"]
+                    [
+                        stamp,
+                        price,
+                        price,
+                        price,
+                        price,
+                        "1",
+                        stamp + STEP - 1,
+                        "0",
+                        1,
+                        "0",
+                        "0",
+                        "0",
+                    ]
                 )
             return rows
 
         self.assertEqual(archive.sync_once(path, fetch=fetch, clock=lambda: NOW), "caught_up")
         status = archive.status(path, clock=lambda: NOW)
-        window = review.capture_window(
-            path, status["head_sha256"], self.policy, clock=lambda: NOW
-        )
+        window = review.capture_window(path, status["head_sha256"], self.policy, clock=lambda: NOW)
         self.assertEqual(review.signal_from_window(window, self.policy, NOW)["side"], "BUY")
         with self.assertRaises(archive.ArchiveError):
             review.capture_window(path, "0" * 64, self.policy, clock=lambda: NOW)
