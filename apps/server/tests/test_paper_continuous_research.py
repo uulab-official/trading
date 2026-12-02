@@ -16,7 +16,15 @@ C = continuous.consensus
 def fixture():
     cfg = C.template()
     start = continuous.history.midnight(C.START)
-    cfg["bars"] = [{"open_ms": start + i * C.STEP, "close": "1.50"} for i in range(C.DEV_BARS)]
+    cfg["bars"] = [
+        {
+            "open_ms": start + i * C.STEP,
+            "open": "0.98",
+            "close": "1.50",
+            "volume": "0.000001",
+        }
+        for i in range(C.DEV_BARS)
+    ]
     original = {
         "version": 1,
         "source": continuous.history.SOURCE,
@@ -106,10 +114,11 @@ class ContinuousTests(unittest.TestCase):
                     "side": "Buy",
                     "signal_ms": report["replay"]["evaluation_start_ms"] + C.STEP - 1,
                     "execution_ms": report["replay"]["evaluation_start_ms"] + C.STEP,
-                    "requested_lots": 1,
+                    "requested_lots": C.study.TEMPLATE["execution"]["buy_lots"],
                     "filled_lots": 1,
                     "fill_price_atoms_per_lot": 99,
                     "fee_atoms": 1,
+                    "status": "partial_then_canceled",
                 }
             ],
         )
@@ -121,6 +130,8 @@ class ContinuousTests(unittest.TestCase):
         self.assertEqual(result["fill_accounting"]["reconstructed_cost_basis_atoms"], 100)
         self.assertEqual(result["fill_accounting"]["reconstructed_unrealized_pnl_atoms"], 50)
         self.assertEqual(result["fill_accounting"]["audited_close_count"], C.FOLDS * C.TEST)
+        self.assertEqual(result["execution_audit"]["audited_fills"], 1)
+        self.assertEqual(result["modeled_fee_and_slippage_atoms"], 2)
 
     def test_continuous_path_carries_losses_and_recovery_across_blocks(self):
         curve = [{"equity_atoms": value} for value in (110, 90, 95, 110, 120, 105, 100, 120)]
@@ -228,6 +239,61 @@ class ContinuousTests(unittest.TestCase):
             point["equity_atoms"] = initial + 50
         with self.assertRaisesRegex(ValueError, "continuous_attempt_totals"):
             continuous.summarize(report, envelope)
+
+    def test_market_fill_audit_uses_only_preceding_volume_and_delayed_open(self):
+        _, envelope, report = fixture()
+        cfg = envelope["scenario"]
+        start = report["replay"]["evaluation_start_ms"]
+        end = report["replay"]["evaluation_end_ms"]
+        attempt = {
+            "side": "Buy",
+            "signal_ms": start + C.STEP - 1,
+            "execution_ms": start + C.STEP,
+            "requested_lots": cfg["execution"]["buy_lots"],
+            "filled_lots": 1,
+            "fill_price_atoms_per_lot": 99,
+            "status": "partial_then_canceled",
+        }
+
+        def audit(attempts):
+            return continuous.audit_execution(cfg, attempts, start=start, end=end, step=C.STEP)
+
+        cfg["bars"][cfg["warmup_bars"] + 1]["volume"] = "0"
+        result = audit([attempt])
+        self.assertEqual(result["audited_fills"], 1)
+        self.assertEqual(result["modeled_adverse_slippage_atoms"], 1)
+        for changes in (
+            {"execution_ms": start + 2 * C.STEP},
+            {"fill_price_atoms_per_lot": 98},
+            {"filled_lots": 2},
+            {"status": "filled"},
+            {"requested_lots": 1},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                audit([{**attempt, **changes}])
+        cfg["bars"][cfg["warmup_bars"]]["volume"] = "0"
+        with self.assertRaisesRegex(ValueError, "execution_volume_mismatch"):
+            audit([attempt])
+
+    def test_expired_intent_is_not_a_fill_or_an_order_after_end(self):
+        _, envelope, report = fixture()
+        cfg = envelope["scenario"]
+        start = report["replay"]["evaluation_start_ms"]
+        end = report["replay"]["evaluation_end_ms"]
+        attempt = {
+            "side": "Buy",
+            "signal_ms": end,
+            "execution_ms": None,
+            "requested_lots": cfg["execution"]["buy_lots"],
+            "filled_lots": 0,
+            "status": "expired",
+        }
+        result = continuous.audit_execution(cfg, [attempt], start=start, end=end, step=C.STEP)
+        self.assertEqual(result["expired_intents"], 1)
+        self.assertEqual(result["audited_fills"], 0)
+        attempt["signal_ms"] -= C.STEP
+        with self.assertRaises(ValueError):
+            continuous.audit_execution(cfg, [attempt], start=start, end=end, step=C.STEP)
 
     def test_wrong_provenance_or_execution_flags_refuse(self):
         for field, value in (("safe_to_submit", True), ("archive_head_sha256", "f" * 64)):

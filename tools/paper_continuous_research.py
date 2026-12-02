@@ -202,6 +202,109 @@ def fill_accounting(attempts, initial, *, start, end, step, fee_bps, marks=None,
     }
 
 
+def audit_execution(cfg, attempts, *, start, end, step):
+    """Check reported attempts against the fixed market-fill assumptions."""
+    execution = cfg["execution"]
+    require(execution["style"] == {"kind": "market"}, "unsupported_execution_audit_style")
+    delay = consensus.integer(execution["delay_bars"], 1)
+    slip = consensus.integer(execution["slippage_bps"], 0, 9999)
+    participation = consensus.integer(execution["participation_bps"], 1, 10_000)
+    buy_lots = consensus.integer(execution["buy_lots"], 1)
+    scale = consensus.integer(cfg["quote_scale"], 0, 18)
+    lot = Fraction(archive.decimal_text(cfg["market"]["lot_size"], positive=True))
+    tick = Fraction(archive.decimal_text(cfg["market"]["price_tick"], positive=True))
+    units = lot * 10**scale
+    tick_atoms = tick * units
+    require(tick_atoms.denominator == 1, "nonintegral_execution_tick")
+    bars = cfg["bars"]
+    warmup = consensus.integer(cfg["warmup_bars"], 1)
+    count = (end - start + 1) // step
+    require(len(bars) == warmup + count, "execution_audit_bar_count")
+    require(len(attempts) <= count, "execution_audit_attempt_count")
+    held = fills = partial = expired = slippage_atoms = 0
+    previous_due = start - 1
+    for item in attempts:
+        side = item["side"]
+        require(side in ("Buy", "Sell"), "invalid_execution_side")
+        signal = consensus.integer(item["signal_ms"], start, end)
+        require(
+            (signal - start + 1) % step == 0 and signal > previous_due,
+            "overlapping_or_misaligned_intent",
+        )
+        due = signal + 1 + (delay - 1) * step
+        previous_due = due
+        requested = consensus.integer(item["requested_lots"], 1)
+        filled = consensus.integer(item["filled_lots"], 0, requested)
+        require(
+            (side == "Buy" and held == 0 and requested == buy_lots)
+            or (side == "Sell" and held > 0 and requested == held),
+            "execution_intent_quantity_mismatch",
+        )
+        status = item["status"]
+        if due > end:
+            require(
+                item["execution_ms"] is None and status == "expired" and filled == 0,
+                "invalid_expired_intent",
+            )
+            expired += 1
+            continue
+        require(item["execution_ms"] == due, "execution_delay_mismatch")
+        index = warmup + (due - start) // step
+        bar, preceding = bars[index], bars[index - 1]
+        require(
+            bar["open_ms"] == due and preceding["open_ms"] == due - step,
+            "execution_source_time_mismatch",
+        )
+        if not filled:
+            require(
+                status in ("invalid_terms", "risk_or_balance_rejected", "no_liquidity"),
+                "unexpected_nonfill_status",
+            )
+            if status == "no_liquidity":
+                volume = Fraction(archive.decimal_text(preceding["volume"])) / lot
+                require(
+                    volume.denominator == 1 and int(volume) * participation // 10_000 == 0,
+                    "unexpected_no_liquidity",
+                )
+            continue
+        volume = Fraction(archive.decimal_text(preceding["volume"])) / lot
+        require(volume.denominator == 1, "off_grid_execution_volume")
+        capacity = int(volume) * participation // 10_000
+        require(filled == min(requested, capacity), "execution_volume_mismatch")
+        opening = Fraction(archive.decimal_text(bar["open"], positive=True))
+        require(opening % tick == 0, "off_grid_execution_open")
+        factor = 10_000 + slip if side == "Buy" else 10_000 - slip
+        ticks = opening * factor / (tick * 10_000)
+        rounded = ticks.numerator // ticks.denominator
+        if side == "Buy" and ticks.denominator != 1:
+            rounded += 1
+        expected_price = int(tick_atoms) * rounded
+        price = consensus.integer(item["fill_price_atoms_per_lot"], 1)
+        require(price == expected_price, "execution_price_mismatch")
+        require(
+            status == ("filled" if filled == requested else "partial_then_canceled"),
+            "execution_fill_status_mismatch",
+        )
+        opening_atoms = int(opening * units)
+        adverse = price - opening_atoms if side == "Buy" else opening_atoms - price
+        require(adverse >= 0, "invalid_adverse_slippage")
+        slippage_atoms += filled * adverse
+        held += filled if side == "Buy" else -filled
+        fills += 1
+        partial += int(filled < requested)
+    return {
+        "audited_attempts": len(attempts),
+        "audited_fills": fills,
+        "partial_fills": partial,
+        "expired_intents": expired,
+        "modeled_adverse_slippage_atoms": slippage_atoms,
+        "reconstructed_remaining_lots": held,
+        "actual_market_impact_verified": False,
+        "signal_generation_recomputed": False,
+        "risk_decisions_recomputed": False,
+    }
+
+
 def compare_profiles(profiles):
     require(set(profiles) == set(consensus.COSTS), "wrong_cost_profiles")
     baseline = profiles["baseline"]["results"]
@@ -309,6 +412,14 @@ def summarize(report, envelope):
             and accounting["reconstructed_unrealized_pnl_atoms"] == unrealized,
             "continuous_attempt_totals",
         )
+        execution = audit_execution(
+            cfg, row["attempts"], start=start, end=end, step=consensus.STEP
+        )
+        require(
+            execution["audited_fills"] == metrics["fills"]
+            and execution["reconstructed_remaining_lots"] == lots,
+            "execution_audit_account_mismatch",
+        )
         path = path_diagnostics(curve, initial, count // 4)
         require(
             path["close_only_max_drawdown_bps"] <= metrics["drawdown_bps"]
@@ -329,6 +440,10 @@ def summarize(report, envelope):
                 "terminal_liquidation_performed": False,
                 "quote_scale": cfg["quote_scale"],
                 "fill_accounting": accounting,
+                "execution_audit": execution,
+                "modeled_fee_and_slippage_atoms": (
+                    metrics["fees_atoms"] + execution["modeled_adverse_slippage_atoms"]
+                ),
                 "path_diagnostics": path,
                 "marked_pnl_plus_reported_fees_atoms": equity - initial + metrics["fees_atoms"],
                 "fee_addback_is_counterfactual_return": False,

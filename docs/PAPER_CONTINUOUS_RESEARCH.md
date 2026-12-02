@@ -85,3 +85,20 @@ matches. This audits arithmetic on the reported fills and pinned source
 data; it does not independently authenticate real fills, reconstruct
 every execution decision, certify intrabar drawdown or establish
 liquidation proceeds. No strategy or cost thresholds were changed.
+
+The follow-up source-based audit also checks each simulated attempt's
+configured delay, requested buy/held sell quantity, expiry boundary,
+and successful fill size against the previous completed candle's volume.
+For successful market fills it independently calculates the delayed
+opening price with adverse slippage and tick rounding, then matches the
+reported fill status. It reports modeled slippage separately from fees.
+These are checks against the existing paper assumptions, not measured
+liquidity, independent strategy signal replay, independent risk decisions
+or real execution. The original six strategies and two cost profiles
+remain unchanged.
+
+The previous exact-head arithmetic research run
+[46807485416](https://github.com/uulab-official/trading/actions/runs/46807485416)
+successfully reconstructed all 13,824 sampled closes (1,152 times six
+candidates times two cost profiles), with the same reported P&L.
+The new execution audit requires its own verification.
