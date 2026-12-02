@@ -32,6 +32,62 @@ def totals(evidence):
     }
 
 
+def visible_order_checks(before, after, trades, start, end):
+    """Review visible cumulative deltas; missing terminal evidence stays unknown."""
+    scope = {pair["symbol"] for pair in before["pairs"]}
+    old = {(row["symbol"], row["order_id"]): row for row in before["open_orders"]}
+    new = {(row["symbol"], row["order_id"]): row for row in after["open_orders"]}
+    grouped = {}
+    for row in trades:
+        grouped.setdefault((row["symbol"], row["order_id"]), []).append(row)
+    counts = {
+        "matched": 0,
+        "mismatched": 0,
+        "unscoped": 0,
+        "terminal_order_unverified": 0,
+        "opening_order_unverified": 0,
+    }
+    terms = ("side", "type", "price", "original_qty", "stop_price", "iceberg_qty", "created_ms")
+    for key in sorted(old.keys() | new.keys() | grouped.keys()):
+        opening = old.get(key)
+        closing = new.get(key)
+        if key[0] not in scope:
+            counts["unscoped"] += 1
+            continue
+        if closing is None:
+            counts["terminal_order_unverified"] += 1
+            continue
+        if opening is None and not start < closing["created_ms"] < end:
+            counts["opening_order_unverified"] += 1
+            continue
+        if opening is not None and (
+            any(opening[field] != closing[field] for field in terms)
+            or opening["updated_ms"] > closing["updated_ms"]
+        ):
+            counts["mismatched"] += 1
+            continue
+        rows = grouped.get(key, [])
+        previous_qty = 0 if opening is None else window.atoms(opening["filled_qty"])
+        previous_quote = 0 if opening is None else window.atoms(opening["cumulative_quote_qty"])
+        qty = window.atoms(closing["filled_qty"]) - previous_qty
+        quote = window.atoms(closing["cumulative_quote_qty"]) - previous_quote
+        matched = (
+            qty >= 0
+            and quote >= 0
+            and sum(window.atoms(row["qty"]) for row in rows) == qty
+            and sum(window.atoms(row["quote_qty"]) for row in rows) == quote
+            and all(
+                row["buyer"] == (closing["side"] == "BUY")
+                and closing["created_ms"] <= row["time_ms"] <= closing["updated_ms"]
+                and (opening is None or opening["updated_ms"] < row["time_ms"])
+                for row in rows
+            )
+            and (not rows or closing["updated_ms"] < end)
+        )
+        counts["matched" if matched else "mismatched"] += 1
+    return counts
+
+
 def review(before, after, coverage):
     """Account totals versus returned scoped trades, not full broker reconciliation."""
     before, after, coverage = (window.validate(x) for x in (before, after, coverage))
@@ -107,6 +163,19 @@ def review(before, after, coverage):
         before["account_flags"] != evidence["account_flags"] for evidence in (after, coverage)
     )
     matches = all(row["unexplained_delta"] == "0" for row in rows)
+    balance_pass = matches and not boundary and not unscoped and not flags_changed
+    order_checks = visible_order_checks(before, after, interior, start, end)
+    order_pass = bool(interior) and not any(
+        count for name, count in order_checks.items() if name != "matched"
+    )
+    reasons = []
+    if not balance_pass:
+        reasons.append("balance_or_scope_review_blocked")
+    if not interior:
+        reasons.append("no_observed_trade_activity")
+    for name in ("mismatched", "unscoped", "terminal_order_unverified", "opening_order_unverified"):
+        if order_checks[name]:
+            reasons.append(name)
     return {
         "version": 1,
         "mode": MODE,
@@ -126,7 +195,12 @@ def review(before, after, coverage):
         "unscoped_open_order_observations": unscoped,
         "account_flags_changed": flags_changed,
         "scoped_balance_delta_matches": matches,
-        "scoped_review_pass": matches and not boundary and not unscoped and not flags_changed,
+        "scoped_review_pass": balance_pass,
+        "visible_order_checks": order_checks,
+        "visible_order_review_pass": order_pass,
+        "combined_review_pass": balance_pass and order_pass,
+        "combined_review_reasons": reasons,
+        "terminal_order_history_verified": False,
         "asset_deltas": rows,
     }
 
@@ -148,10 +222,11 @@ def main(argv=None):
             "mode": MODE,
             "safe_to_submit": False,
             "scoped_review_pass": report["scoped_review_pass"],
+            "combined_review_pass": report["combined_review_pass"],
             "report_sha256": broker.publish(args.output, report),
         }
         print(broker.canonical(receipt).decode("ascii"))
-        return 0 if report["scoped_review_pass"] else 2
+        return 0 if report["combined_review_pass"] else 2
     except (OSError, ValueError, TypeError, KeyError):
         print("Offline balance-delta review refused; no order was sent.", file=sys.stderr)
         return 2
