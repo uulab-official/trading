@@ -79,3 +79,66 @@ fill counts nor shared data prove identical execution paths. The new
 diagnostics do not alter the fixed candidate grid, selection thresholds,
 dates or cost assumptions. Replaying this already observed development
 set is not independent confirmation.
+
+## Separate later four-hour exploratory profile
+
+The fixed `--four-hour-followup` profile uses the same six indicator
+parameter sets and the same illustrative risk, position and transaction
+cost assumptions. It changes the candle horizon, not the production
+strategy. Development is 112 UTC days (2025-10-16 through 2026-02-04),
+672 four-hour bars, with a reserved 14-day window (2026-02-05 through
+2026-02-18, 84 bars). The periods do not overlap the hourly experiment's
+development or reserved dates. Its 21 test folds each cover 24 four-hour
+bars; 48 warmup and 120 training bars precede each fold. There are three
+chronological seven-fold blocks and 252 candidate/profile/fold slots.
+The activity minimum is 14/21 and the positive rounded-bps minimum is
+11/21, derived from the unchanged two-thirds active and strict-majority
+positive criteria. Both cost profiles, nonnegative block sums, mean
+score, risk and reserved-period rules remain mandatory. Changing the
+horizon and dates together does not establish that the horizon alone
+caused a performance difference. The second profile is exploratory,
+not independent proof of statistical significance or profitability.
+
+```sh
+python tools/paper_consensus_research.py --allow-public-download \
+  --four-hour-followup --binary apps/server/target/release/trading-server \
+  --output four-hour-evidence
+```
+
+The new public-data workflow pins the same Rust executable and runs
+this separate fixed profile; it does not change the original hourly
+defaults. Both successful and no-candidate research results are retained.
+
+## Observed four-hour result and pretest-context diagnostics
+
+The four-hour public research run
+[46790471966](https://github.com/uulab-official/trading/actions/runs/46790471966)
+completed 672 bars and 252 candidate/profile/fold slots. No candidate
+passed, and the reserved 14 days were not collected.
+
+| Candidate | Baseline fold sum (bp) | Doubled cost fold sum (bp) |
+| --- | ---: | ---: |
+| MA 5/20 | -89 | -116 |
+| RSI 14 | -236 | -257 |
+| MA 12/36 | -41 | -53 |
+| RSI 21 | -9 | -16 |
+| Channel 20/10 | -82 | -97 |
+| Channel 48/24 | 0 | 0 |
+
+The last candidate had only one active test fold; a rounded zero
+score is not evidence of positive expectancy. The slower horizon
+did not establish profitability.
+
+Retrospective test-window labels can explain historical outcomes but
+cannot be used as information known at entry. The added pretest
+diagnostic classifies the immediately preceding TEST closed bars with
+the same fixed +/-1% price-change thresholds. The last context candle
+must close strictly before the test starts. Retain a separate prior
+context file, its digest, a prior-to-realized regime transition matrix
+and both-cost score breakdowns by prior regime. These are descriptive
+research results, not a fitted forecasting model or a new trading
+filter. They do not modify candidate selection, thresholds or the
+reserved periods. Tests mutate a test-period candle and check that
+its own prior classification cannot change; the later fold can see
+that candle only once it belongs to its preceding window. Actual
+arrival latency and future predictive validity remain unverified.
