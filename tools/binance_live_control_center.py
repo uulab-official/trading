@@ -241,8 +241,20 @@ def performance_section(report, performance):
         and performance["live_orders_enabled"] is False,
         "unsafe_performance_report",
     )
-    basis = broker.enum(performance["return_basis"], ("initial_cash", "opening_cost_basis"))
+    basis = broker.enum(
+        performance["return_basis"],
+        ("initial_cash", "opening_cost_basis", "unavailable_external_cash_flows"),
+    )
+    has_funding = basis == "unavailable_external_cash_flows"
+    require(
+        has_funding == (performance["funding_event_count"] > 0)
+        and (performance["indicative_total_return_pct"] is None) == has_funding
+        and performance["funding_flows_verified"] is False,
+        "invalid_performance_funding",
+    )
     return_label = "추정 누적 수익률" if basis == "initial_cash" else "추정 원가 기준 수익률"
+    if has_funding:
+        return_label = "수익률 (산출 보류)"
     metrics = (
         ("실현손익 (FIFO)", "fifo_realized_pnl_usdt", " USDT"),
         ("미실현손익", "unrealized_pnl_usdt", " USDT"),
@@ -250,10 +262,18 @@ def performance_section(report, performance):
         (return_label, "indicative_total_return_pct", "%"),
         ("시작 현금 + 보유 원가", "initial_cost_basis_usdt", " USDT"),
         ("시작 보유 자산 원가", "opening_inventory_cost_usdt", " USDT"),
+        ("신고 입금", "deposited_usdt", " USDT"),
+        ("신고 출금", "withdrawn_usdt", " USDT"),
+        ("신고 순입출금", "net_funding_usdt", " USDT"),
     )
+
+    def metric_value(key, unit):
+        value = performance[key]
+        return "산출 불가" if value is None else escape(value["display"]) + unit
+
     cards = "".join(
         f"<article><span>{escape(label)}</span><strong>"
-        f"{escape(performance[key]['display'])}{unit}</strong></article>"
+        f"{metric_value(key, unit)}</strong></article>"
         for label, key, unit in metrics
     )
     rows = "".join(
@@ -271,11 +291,17 @@ def performance_section(report, performance):
         for asset, value in performance["fees_by_asset"].items()
     )
     origin_notice = ""
-    if basis == "opening_cost_basis":
+    if performance["origin"] == "operator_supplied_opening_lots":
         origin_notice = (
             "<p>시작 보유 자산 원가는 운영자가 제공했습니다. 원가 대비 손익에는 "
             "검토 시작 전의 가격 변동이 포함될 수 있으며 기간 수익률이 아닙니다. "
             "제3 자산 수수료는 FIFO 장부 원가로 비용 처리합니다.</p>"
+        )
+    if has_funding:
+        origin_notice += (
+            "<p>신고된 USDT 입출금은 관측 잔고의 차이와 대조했으며 "
+            "손익에서 순입출금을 제외했습니다. 거래소 자금 이동 이력은 인증되지 않았고 "
+            "각 입출금 시점의 자산 평가액이 없어 수익률은 산출하지 않습니다.</p>"
         )
     third_fees = "".join(
         f"<li>{escape(asset)}: {escape(value['display'])} USDT</li>"
