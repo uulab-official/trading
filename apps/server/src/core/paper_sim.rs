@@ -782,6 +782,41 @@ fn validate_research_source(input: &ArchiveResearchInput) -> Result<()> {
     Ok(())
 }
 
+/// Bounded continuous historical account replay, independent of the
+/// rolling research folds. No selection, persistent accounts or broker.
+pub const MAX_CONTINUOUS_RESEARCH_BARS: usize = 2048;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContinuousResearchReport {
+    pub mode: &'static str,
+    pub live_orders_enabled: bool,
+    pub safe_to_submit: bool,
+    pub source: String,
+    pub source_id: String,
+    pub archive_head_sha256: String,
+    pub range_end_sha256: String,
+    pub input_bar_count: usize,
+    pub replay: ReplayReport,
+}
+
+pub fn continuous_research(input: &ArchiveResearchInput) -> Result<ContinuousResearchReport> {
+    validate_research_source(input)?;
+    let (replay, _) = experiment_bounded(
+        &input.scenario, false, MAX_CONTINUOUS_RESEARCH_BARS, MAX_EVENTS,
+    )?;
+    Ok(ContinuousResearchReport {
+        mode: "offline_paper_continuous_research",
+        live_orders_enabled: false,
+        safe_to_submit: false,
+        source: input.source.clone(),
+        source_id: input.source_id.clone(),
+        archive_head_sha256: input.archive_head_sha256.clone(),
+        range_end_sha256: input.range_end_sha256.clone(),
+        input_bar_count: input.scenario.bars.len(),
+        replay,
+    })
+}
+
 /// Freeze one strategy using a development-only archive input. The future
 /// holdout bars must not be supplied to this function.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
