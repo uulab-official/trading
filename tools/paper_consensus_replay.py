@@ -90,7 +90,8 @@ class RetainedDays:
         self.receipts = directory(root / "receipts")
         self.experiment = experiment
         self.days = list(days)
-        self.pins = dict(receipts)
+        require(isinstance(receipts, dict), "wrong_bundle_receipts")
+        self.pins = {day: history.digest_text(pin) for day, pin in receipts.items()}
         require(
             len(self.days) == len(self.pins)
             and set(self.pins) == {day.isoformat() for day, _ in self.days},
@@ -131,6 +132,7 @@ class RetainedDays:
             and receipt["filename"] == name
             and receipt["sha256"] == expected
             and receipt["bars"] == len(bars)
+            and receipt["timestamp_unit"] == ("us" if day >= history.MICROSECOND_START else "ms")
             and receipt["first_open_ms"] == bars[0][0]
             and receipt["last_open_ms"] == bars[-1][0]
             and receipt["rest_same_provider_cross_checked"] is cross_check_rest
@@ -169,6 +171,65 @@ def compare_recreated(source, recreated):
         files += 1
     require(0 < files <= 4 * history.MAX_DAYS + 100, "bundle_file_count")
     return files
+
+
+def validate_decision(source, result, screen, exp):
+    """Reject inconsistent reserved-period decisions before local replay."""
+    selected = result["selected_strategy"]
+    reserved = result["reserved_data_requested"]
+    require(type(reserved) is bool, "invalid_reserved_flag")
+    require(
+        screen["selected_strategy"] == selected
+        and reserved is (selected is not None),
+        "bundle_selection_mismatch",
+    )
+    plans = screen["holdout_plan_sha256"]
+    require(isinstance(plans, dict), "bundle_plan_scope")
+    if not reserved:
+        require(
+            not plans and result["decision"] == "cash_reference_no_candidate",
+            "bundle_no_candidate_mismatch",
+        )
+        require(
+            not any(key in result for key in ("holdout", "holdout_bars", "full_manifest_sha256")),
+            "unexpected_reserved_evidence",
+        )
+        return False
+    require(
+        selected in [item["id"] for item in consensus.CANDIDATES]
+        and screen["ranked_best"] == selected
+        and set(plans) == set(consensus.COSTS)
+        and set(result["holdout"]) == set(consensus.COSTS)
+        and result["holdout_bars"] == exp.holdout_bars,
+        "bundle_holdout_scope",
+    )
+    start = history.midnight(exp.start) + exp.development_bars * exp.step
+    end = start + exp.holdout_bars * exp.step - 1
+    passed = []
+    for profile in consensus.COSTS:
+        plan = json.loads(
+            read_file(source / f"plan-{profile}.json", plans[profile]),
+            object_pairs_hook=archive.unique_object,
+        )
+        require(
+            plan["mode"] == "offline_paper_holdout_plan"
+            and plan["live_orders_enabled"] is False
+            and plan["selected_strategy"] == selected
+            and plan["source"] == history.SOURCE
+            and plan["source_id"] == exp.source_id
+            and plan["development_bar_count"] == exp.development_bars
+            and plan["holdout_start_ms"] == start
+            and plan["holdout_end_ms"] == end,
+            "bundle_holdout_plan_mismatch",
+        )
+        row = result["holdout"][profile]
+        read_file(source / f"holdout-{profile}.json", row["report_sha256"])
+        meets = consensus.holdout_pass(row)
+        require(row["thresholds_met"] is meets, "bundle_holdout_threshold_mismatch")
+        passed.append(meets)
+    decision = "candidate_for_further_research_only" if all(passed) else "blocked"
+    require(result["decision"] == decision, "bundle_holdout_decision_mismatch")
+    return True
 
 
 def replay(binary, source, expected_result_sha256, *, runner=study.run_research):
@@ -212,8 +273,7 @@ def replay(binary, source, expected_result_sha256, *, runner=study.run_research)
         exp,
         exp.development_days,
     )
-    reserved = result["reserved_data_requested"]
-    require(type(reserved) is bool, "invalid_reserved_flag")
+    reserved = validate_decision(source, result, screen, exp)
     days = development
     if reserved:
         days = manifest_days(

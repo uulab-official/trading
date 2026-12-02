@@ -35,3 +35,20 @@ not independent authentication; for subsequent verification use the
 separately retained original log digest. Exact reproduction across
 different binaries/builds is not claimed. This is historical PAPER
 research, not broker reconciliation or a profitability guarantee.
+
+## Reserved-period regression coverage
+
+The original real historical experiments did not qualify a candidate.
+Synthetic full-run fixtures therefore exercise both otherwise unobserved
+branches: a positive reserved-period result under both modeled costs and
+a blocked result under stress costs. They verify that the reserved days
+are requested only after both plans and the frozen screen exist, and that
+all 63 retained days reproduce offline. These are test fixtures, not
+positive market performance evidence.
+
+Before replaying, validate the consistency of the retained selection,
+reserved-period flag, pinned plan/report bytes, holdout thresholds and
+final decision. Reject an invented reserved period or damaged plan before
+executing the local research binary. Receipt pins and timestamp units
+are checked explicitly. The original data and profitability criteria
+are unchanged.
