@@ -491,8 +491,9 @@ class FIFOReviewTests(unittest.TestCase):
         ):
             changed = copy.deepcopy(funding)
             changed["events"][index][field] = value
-            with self.subTest(field=field, value=value), self.assertRaisesRegex(
-                broker.Refused, message
+            with (
+                self.subTest(field=field, value=value),
+                self.assertRaisesRegex(broker.Refused, message),
             ):
                 fifo.replay(rows, ACCOUNT, funding=changed)
 
