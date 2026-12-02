@@ -111,13 +111,16 @@ class OrderIntentJournal:
     def _row(row):
         return dict(row) if row is not None else None
 
-    def reserve(self, client_id, symbol, side, quantity):
+    def reserve(self, client_id, symbol, side, quantity, *, new_only=False):
         """Commit intent first; caller must never infer permission to send.
 
         Duplicate exact IDs return existing state without submitting an order.
         Distinct new intents are blocked while any unresolved intent exists.
+        new_only refuses even identical IDs atomically for one-shot sandbox transport.
         """
         self._require_writable()
+        if type(new_only) is not bool:
+            raise ValueError("new_only must be boolean")
         client_id = _identifier(client_id, "client_id")
         if not isinstance(symbol, str) or not re.fullmatch(r"[A-Z0-9]{2,20}/(?:KRW|USDT)", symbol):
             raise ValueError("Journal supports explicit KRW/USDT spot symbols only")
@@ -132,6 +135,8 @@ class OrderIntentJournal:
             try:
                 old = db.execute("SELECT * FROM intents WHERE client_id=?", (client_id,)).fetchone()
                 if old is not None:
+                    if new_only:
+                        raise ValueError("Client intent already exists; submission refused")
                     if (old["symbol"], old["side"], old["quantity"]) != (symbol, side, qty):
                         raise ValueError("Client intent ID reused with different order details")
                     db.execute("COMMIT")
