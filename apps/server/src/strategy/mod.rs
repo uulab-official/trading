@@ -2,6 +2,7 @@ use crate::core::models::{is_supported_timeframe, normalize_market_symbol, Candl
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
+pub(crate) mod confirmed_channel;
 pub(crate) mod donchian;
 pub mod ma_cross;
 pub mod rsi;

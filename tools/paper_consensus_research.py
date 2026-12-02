@@ -52,6 +52,22 @@ CANDIDATES = [
         "strategy": {"kind": "donchian_breakout", "entry_period": 48, "exit_period": 24},
     },
 ]
+CONFIRMATION_CANDIDATES = [
+    {
+        "id": "channel-control",
+        "strategy": {"kind": "donchian_breakout", "entry_period": 20, "exit_period": 10},
+    },
+    {
+        "id": "channel-confirmed",
+        "strategy": {
+            "kind": "confirmed_channel",
+            "entry_period": 20,
+            "exit_period": 10,
+            "min_volume_ratio_bps": 12_000,
+            "max_signal_range_bps": 200,
+        },
+    },
+]
 SAFETY = {
     "live_orders_enabled": False,
     "safe_to_submit": False,
@@ -132,8 +148,14 @@ MATCHED_ETH = Experiment(
 )
 
 
+CONFIRMED_CHANNEL = Experiment(
+    "confirmed_channel_hourly", "1h", date(2026, 4, 23), 56, 7, 48, 144, 48, 24, 6
+)
+EXPERIMENTS = (HOURLY, FOUR_HOUR, MATCHED_BTC, MATCHED_ETH, CONFIRMED_CHANNEL)
+
+
 def validate_experiment(experiment):
-    require(experiment in (HOURLY, FOUR_HOUR, MATCHED_BTC, MATCHED_ETH), "unknown_experiment")
+    require(experiment in EXPERIMENTS, "unknown_experiment")
     require(
         experiment.development_bars
         == experiment.warmup + experiment.train + experiment.test * experiment.folds
@@ -153,13 +175,19 @@ def integer(value, minimum=None, maximum=None):
     return value
 
 
+def candidate_grid(experiment=HOURLY):
+    validate_experiment(experiment)
+    grid = CONFIRMATION_CANDIDATES if experiment == CONFIRMED_CHANNEL else CANDIDATES
+    return copy.deepcopy(grid)
+
+
 def template(experiment=HOURLY):
     validate_experiment(experiment)
     cfg = copy.deepcopy(study.TEMPLATE)
     cfg.update(
         timeframe=experiment.interval,
         warmup_bars=experiment.warmup,
-        strategies=copy.deepcopy(CANDIDATES),
+        strategies=candidate_grid(experiment),
     )
     cfg["market"]["base_asset"] = experiment.base_asset
     cfg["execution"]["buy_lots"] = experiment.buy_lots
@@ -463,8 +491,94 @@ def paired_diagnostics(profiles, context, *, experiment=HOURLY):
     return result
 
 
-def select(diagnostics):
-    require([row["id"] for row in diagnostics] == [c["id"] for c in CANDIDATES], "wrong_candidates")
+def compare_confirmation(diagnostics):
+    """Compare the two fixed hypotheses on matching chronological test windows."""
+    exp = CONFIRMED_CHANNEL
+    require(
+        [row["id"] for row in diagnostics] == [item["id"] for item in candidate_grid(exp)],
+        "wrong_confirmation_candidates",
+    )
+    control, confirmed = (row["profiles"] for row in diagnostics)
+    require(set(control) == set(confirmed) == set(COSTS), "wrong_confirmation_costs")
+    result = {}
+    for profile in COSTS:
+        left, right = control[profile], confirmed[profile]
+        for row in (left, right):
+            require(
+                all(
+                    len(row[key]) == exp.folds
+                    for key in ("fold_returns_bps", "fold_fills", "fold_fees_atoms")
+                ),
+                "wrong_confirmation_fold_count",
+            )
+        both = control_only = confirmed_only = neither = better = worse = tied = 0
+        paired_sum = all_sum = fill_delta = fee_delta = 0
+        rows = []
+        for i in range(exp.folds):
+            a, b = left["fold_returns_bps"][i], right["fold_returns_bps"][i]
+            af, bf = left["fold_fills"][i], right["fold_fills"][i]
+            ac, bc = left["fold_fees_atoms"][i], right["fold_fees_atoms"][i]
+            for score, fills, fees in ((a, af, ac), (b, bf, bc)):
+                if score is None:
+                    require(fills is None and fees is None, "unexpected_skipped_cost")
+                else:
+                    integer(score)
+                    integer(fills, 0)
+                    integer(fees, 0)
+            delta = (b or 0) - (a or 0)
+            all_sum += delta
+            fill_delta += (bf or 0) - (af or 0)
+            fee_delta += (bc or 0) - (ac or 0)
+            if a is not None and b is not None:
+                both += 1
+                paired_sum += delta
+                better += int(delta > 0)
+                worse += int(delta < 0)
+                tied += int(delta == 0)
+            elif a is not None:
+                control_only += 1
+            elif b is not None:
+                confirmed_only += 1
+            else:
+                neither += 1
+            rows.append(
+                {
+                    "fold": i + 1,
+                    "control_return_bps": a,
+                    "confirmed_return_bps": b,
+                    "score_delta_bps_skipped_as_zero": delta,
+                }
+            )
+        require(
+            all_sum == right["independent_fold_sum_bps"] - left["independent_fold_sum_bps"],
+            "confirmation_score_mismatch",
+        )
+        result[profile] = {
+            "both_evaluated": both,
+            "control_only_evaluated": control_only,
+            "confirmed_only_evaluated": confirmed_only,
+            "neither_evaluated": neither,
+            "paired_improved_folds": better,
+            "paired_worsened_folds": worse,
+            "paired_tied_folds": tied,
+            "paired_score_delta_bps": paired_sum,
+            "all_fold_score_delta_bps_skipped_as_zero": all_sum,
+            "fill_count_delta": fill_delta,
+            "modeled_fee_atoms_delta": fee_delta,
+            "folds": rows,
+        }
+    return {
+        "method": "fixed_confirmed_minus_control_v1",
+        "selection_uses_comparison": False,
+        "causal_filter_effect_proven": False,
+        "compounded_return_computed": False,
+        "profiles": result,
+    }
+
+
+def select(diagnostics, *, experiment=HOURLY):
+    expected = [candidate["id"] for candidate in candidate_grid(experiment)]
+    require([row["id"] for row in diagnostics] == expected, "wrong_candidates")
     ranked = []
     for row in diagnostics:
         profiles = row["profiles"]
@@ -505,6 +619,7 @@ def run(
     receipts = output / "receipts"
     receipts.mkdir(mode=0o700)
     cfg = template(experiment)
+    candidates = cfg["strategies"]
     template_sha = study.publish(output / "template.json", cfg)
     start_ms = history.midnight(experiment.start)
     holdout_start = start_ms + experiment.development_bars * experiment.step
@@ -608,7 +723,7 @@ def run(
         transitions = regime_transitions(prior, context, experiment=experiment)
         transition_sha = study.publish(output / "regime-transitions.json", transitions)
         diagnostics = []
-        for candidate in CANDIDATES:
+        for candidate in candidates:
             profiles = {}
             for profile in COSTS:
                 label = f"walk-{candidate['id']}-{profile}"
@@ -637,10 +752,10 @@ def run(
                     },
                 }
             )
-        best = select(diagnostics)
+        best = select(diagnostics, experiment=experiment)
         plans = {}
         if best is not None:
-            candidate = next(c for c in CANDIDATES if c["id"] == best)
+            candidate = next(c for c in candidates if c["id"] == best)
             for profile in COSTS:
                 plan, sha = invoke(
                     "paper-holdout-plan",
@@ -679,6 +794,8 @@ def run(
             "selected_strategy": frozen,
             "holdout_plan_sha256": plans,
         }
+        if experiment == CONFIRMED_CHANNEL:
+            screen["confirmation_comparison"] = compare_confirmation(diagnostics)
         screen_sha = study.publish(output / "screen.json", screen)
         history.sync_directory(output)
         print(f"Frozen screen SHA-256: {screen_sha}", flush=True)
@@ -693,12 +810,14 @@ def run(
             "experiment_sha256": experiment_sha,
             "screen_sha256": screen_sha,
             "development_bars": experiment.development_bars,
-            "candidate_profile_fold_evaluations": len(CANDIDATES) * len(COSTS) * experiment.folds,
+            "candidate_profile_fold_evaluations": len(candidates) * len(COSTS) * experiment.folds,
             "selected_strategy": frozen,
             "reserved_data_requested": False,
             "decision": "cash_reference_no_candidate",
             "cash_reference_return_bps": 0,
         }
+        if experiment == CONFIRMED_CHANNEL:
+            result["confirmation_comparison"] = screen["confirmation_comparison"]
         if frozen is not None:
             for i in range(
                 experiment.development_days, experiment.development_days + experiment.holdout_days
@@ -798,8 +917,11 @@ def main(argv=None):
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--four-hour-followup", action="store_true")
     profiles.add_argument("--matched-market", choices=("BTCUSDT", "ETHUSDT"))
+    profiles.add_argument("--confirmed-channel-study", action="store_true")
     args = parser.parse_args(argv)
-    if args.matched_market:
+    if args.confirmed_channel_study:
+        experiment = CONFIRMED_CHANNEL
+    elif args.matched_market:
         experiment = MATCHED_BTC if args.matched_market == "BTCUSDT" else MATCHED_ETH
     else:
         experiment = FOUR_HOUR if args.four_hour_followup else HOURLY

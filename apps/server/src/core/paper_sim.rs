@@ -15,7 +15,7 @@ use super::{
     paper_store::{IncrementalPaperWriter, JournalCheckpoint, PaperStore, MAX_EVENTS, SEGMENT_EVENTS,
         partitioned::{PartitionedPaperStore, MAX_PARTITION_EVENTS}},
 };
-use crate::strategy::{donchian::DonchianStrategy, ma_cross::MaCrossStrategy, rsi::RsiStrategy, Signal, Strategy, StrategyBinding};
+use crate::strategy::{confirmed_channel::ConfirmedChannelStrategy, donchian::DonchianStrategy, ma_cross::MaCrossStrategy, rsi::RsiStrategy, Signal, Strategy, StrategyBinding};
 
 const MAX_BARS: usize = 240;
 /// Forward sessions have a larger but still bounded fixed-start history.
@@ -82,6 +82,10 @@ pub enum StrategyKind {
     MaCross { fast: usize, slow: usize },
     Rsi { period: usize, oversold: u8, overbought: u8 },
     DonchianBreakout { entry_period: usize, exit_period: usize },
+    ConfirmedChannel {
+        entry_period: usize, exit_period: usize,
+        min_volume_ratio_bps: u16, max_signal_range_bps: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +251,15 @@ fn prepare_bounded(input: &ReplayInput, max_bars: usize) -> Result<Prepared> {
             StrategyKind::DonchianBreakout { entry_period, exit_period } => {
                 ensure!(exit_period > 0 && exit_period <= entry_period && entry_period < MAX_BARS, "Invalid breakout periods");
                 ensure!(input.warmup_bars >= entry_period, "Insufficient breakout warmup");
+            }
+            StrategyKind::ConfirmedChannel {
+                entry_period, exit_period, min_volume_ratio_bps, max_signal_range_bps,
+            } => {
+                ensure!(entry_period >= 2 && exit_period > 0 && exit_period <= entry_period
+                    && entry_period < MAX_BARS, "Invalid confirmed channel periods");
+                ensure!((10_000..=50_000).contains(&min_volume_ratio_bps)
+                    && (1..=10_000).contains(&max_signal_range_bps), "Invalid confirmation bounds");
+                ensure!(input.warmup_bars >= entry_period, "Insufficient confirmed channel warmup");
             }
         }
     }
@@ -421,6 +434,10 @@ fn strategy(spec: &StrategySpec, input: &ReplayInput, prepared: &Prepared) -> Re
             spec.id.clone(), period, f64::from(oversold), f64::from(overbought))),
         StrategyKind::DonchianBreakout { entry_period, exit_period } => Box::new(DonchianStrategy::new(
             spec.id.clone(), entry_period, exit_period)),
+        StrategyKind::ConfirmedChannel {
+            entry_period, exit_period, min_volume_ratio_bps, max_signal_range_bps,
+        } => Box::new(ConfirmedChannelStrategy::new(
+            spec.id.clone(), entry_period, exit_period, min_volume_ratio_bps, max_signal_range_bps)),
     };
     StrategyBinding::new(&prepared.symbol, &input.timeframe, implementation)
 }
