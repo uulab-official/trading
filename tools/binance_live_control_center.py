@@ -57,8 +57,11 @@ def audit_capture(receipt, policy, baseline, window, *, policy_sha, baseline_sha
         and receipt["mode"] == "draft_live_readonly_risk_capture",
         "invalid_capture_mode",
     )
-    for key in ("account_reads_equal", "readonly_key_permissions_checked",
-                "all_symbol_open_orders_empty"):
+    for key in (
+        "account_reads_equal",
+        "readonly_key_permissions_checked",
+        "all_symbol_open_orders_empty",
+    ):
         require(receipt[key] is True, "invalid_capture_observation")
     for key in (
         "funding_flows_verified",
@@ -131,6 +134,9 @@ def audit_capture(receipt, policy, baseline, window, *, policy_sha, baseline_sha
         or now - saved["signal"]["last_close_ms"] > policy["max_age_ms"]
         or any(now - mark["observed_ms"] > policy["max_age_ms"] for mark in state["marks"])
         or risk.utc_day(now) != state["utc_day"]
+        or window["archive_observation"]["newer_bars_present"]
+        or window["archive_observation"]["stopped"]
+        or window["archive_observation"]["status"] != "caught_up"
     )
     status = "historical_only" if stale else "retained_recent_observation"
     return {
@@ -146,6 +152,9 @@ def audit_capture(receipt, policy, baseline, window, *, policy_sha, baseline_sha
         "unresolved_orders_at_capture": state["unresolved_orders"],
         "risk_review": recomputed,
         "policy": policy,
+        "policy_sha256": policy_sha,
+        "baseline_sha256": baseline_sha,
+        "archive_observation": window["archive_observation"],
         "review_recomputed": True,
         "retained_capture_authenticated": False,
         "current_account_verified": False,
@@ -171,9 +180,10 @@ def retained_window(path, receipt, policy):
     """
     expected = broker.digest(receipt["review"]["signal"]["archive_head_sha256"])
     end = broker.integer(receipt["review"]["signal"]["last_open_ms"], 1)
-    with archive.connection(archive.existing_archive(path), readonly=True) as db:
+    path = archive.existing_archive(path)
+    with archive.connection(path, readonly=True) as db:
         db.execute("BEGIN")
-        cfg, _, last = archive.audit(db)
+        cfg, meta, last = archive.audit(db)
         require(last is not None and end <= last[0], "missing_retained_signal_bar")
         row = db.execute("SELECT hash FROM bars WHERE open_ms=?", (end,)).fetchone()
         require(row is not None and row[0] == expected, "retained_archive_prefix_mismatch")
@@ -187,7 +197,16 @@ def retained_window(path, receipt, policy):
         )
         bars = [dict(row) for row in rows]
         require(len(bars) == count, "incomplete_retained_signal_window")
-        return {"identity": cfg, "archive_head_sha256": expected, "bars": bars}
+        return {
+            "identity": cfg,
+            "archive_head_sha256": expected,
+            "bars": bars,
+            "archive_observation": {
+                "status": meta["status"],
+                "stopped": archive.stop_requested(path) or meta["status"] == "halted",
+                "newer_bars_present": last[0] > end,
+            },
+        }
 
 
 def escape(value):
@@ -197,7 +216,9 @@ def escape(value):
 def percent(value):
     if value is None:
         return "—"
-    return f"{value / 100:.2f}%"
+    whole, fraction = divmod(abs(value), 100)
+    sign = "-" if value < 0 else ""
+    return f"{sign}{whole}.{fraction:02d}%"
 
 
 def render(report):
@@ -223,15 +244,19 @@ def render(report):
         for label, value in cards
     )
     rows = "".join(
-        "<tr>" + "".join(
+        "<tr>"
+        + "".join(
             f"<td>{escape(row[field])}</td>"
             for field in ("asset", "free", "locked", "mark", "estimated_value_usdt")
-        ) + "</tr>"
+        )
+        + "</tr>"
         for row in report["balances"]
     )
     reasons = "".join(f"<li>{escape(reason)}</li>" for reason in reviewed["reasons"])
     stamp = datetime.fromtimestamp(report["as_of_ms"] / 1000, timezone.utc).isoformat()
-    status = "과거 기록 / 오래된 관측" if report["status"] == "historical_only" else "최근 저장 관측"
+    status = "과거 기록 / 오래된 관측"
+    if report["status"] == "retained_recent_observation":
+        status = "최근 저장 관측"
     decision = "검토 차단" if reviewed["decision"] == "blocked" else "수동 검토 후보"
     return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -263,7 +288,10 @@ th:first-child,td:first-child{{text-align:left}}.scroll{{overflow-x:auto}}code{{
 <section><h2>검증 범위</h2><p>보존 캔들 및 전략 계산 재검토 완료.
 저장 자료의 출처 인증, 계좌 실시간 상태, 실제 수익성은 별도 확인이 필요합니다.</p>
 <p>계좌 참조: <code>{escape(report['account_ref'])}</code></p>
-<p>검토 식별자: <code>{escape(reviewed['review_id'])}</code></p></section>
+<p>검토 식별자: <code>{escape(reviewed['review_id'])}</code></p>
+<p>검증 캔들 해시: <code>{escape(reviewed['signal']['archive_head_sha256'])}</code></p>
+<p>정책 해시: <code>{escape(report['policy_sha256'])}</code></p>
+<p>기준값 해시: <code>{escape(report['baseline_sha256'])}</code></p></section>
 <p>로컬 정적 HTML · 외부 통신 없음 · 자동매매 승인 없음</p></main></body></html>"""
 
 
@@ -301,6 +329,11 @@ def main(argv=None):
             handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
+        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
         print(
             broker.canonical(
                 {
