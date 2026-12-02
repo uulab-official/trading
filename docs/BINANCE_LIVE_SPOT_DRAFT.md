@@ -214,3 +214,36 @@ required market pairs must still be validated locally.
 
 Official reference:
 https://developers.binance.com/docs/binance-spot-api-docs/rest-api/market-data-endpoints
+
+
+## Offline operator control center
+
+`tools/binance_live_control_center.py` produces a private static HTML review
+from an integrated risk capture (with the optional strategy-review arguments),
+the independently pinned policy and equity-baseline files, and the retained
+local candle archive. The CLI requires all three file paths and their SHA-256
+digests, plus the archive and a new HTML output path. See `--help` for argument
+names. It performs no broker request and requires no credentials.
+
+The control center verifies the entire local archive hash chain and the
+original closed-bar prefix, then recomputes the saved strategy and risk review
+at its original evaluation time. A mismatch is refused rather than displayed
+as a valid review. Asset totals use exact rational arithmetic, rounded toward
+zero to at most eight decimal places for display only. The report shows
+observed free/locked balances, estimated USDT asset values, exposure, modeled
+loss and drawdown, review reasons, unresolved-order count at capture, and
+input hashes. These estimates are not authenticated equity or realized P&L.
+
+A stale observation, stopped/degraded archive, UTC-day change, or later
+archive bar is labeled historical. Even a recent observation is not a
+current account check or an execution approval. Replaying an old prefix does
+not require rolling back the archive. Reports contain private financial
+information: retain them locally; do not commit or publish them. The output
+is exclusively created with private permissions, has a restrictive content
+security policy, and contains no JavaScript, external resources or order
+controls. The digest checks establish retained-file consistency, not broker
+origin or the accuracy of operator-supplied funding baselines.
+
+Regression coverage is included in `test_binance_live_risk_snapshot.py`:
+review replay, inconsistent metrics, unsafe flags, stale/stopped observations,
+advanced archive prefix verification, bad digests and no-overwrite behavior.
