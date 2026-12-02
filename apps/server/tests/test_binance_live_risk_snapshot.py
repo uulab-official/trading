@@ -342,7 +342,9 @@ class ReadOnlyCaptureTests(unittest.TestCase):
                 )
             return rows
 
-        self.assertEqual(archive.sync_once(path, fetch=fetch, clock=lambda: NOW + STEP), "caught_up")
+        self.assertEqual(
+            archive.sync_once(path, fetch=fetch, clock=lambda: NOW + STEP), "caught_up"
+        )
         result = self.audit_report(path, receipt, policy_sha, baseline_sha, now=NOW + STEP)
         self.assertEqual(result["status"], "historical_only")
         self.assertTrue(result["archive_observation"]["newer_bars_present"])
