@@ -216,7 +216,7 @@ def main(argv=None):
             },
             "output_path_conflict",
         )
-        client = live.LiveSpotClient(
+        client = live.ReadOnlyEvidenceClient(
             os.environ.get("BINANCE_LIVE_API_KEY"), os.environ.get("BINANCE_LIVE_API_SECRET")
         )
         value = capture_baseline(
