@@ -399,7 +399,159 @@ class FIFOReviewTests(unittest.TestCase):
         self.assertIn("제3 자산 수수료 장부 비용", content)
         self.assertIn("기간 수익률이 아닙니다", content)
 
-    def save_manifest(self, *, opening=None):
+    def funding_fixture(self, *, withdrawal="10", deposit="50"):
+        funded = evidence.decimal_text(Fraction(80) + Fraction(deposit))
+        second = evidence.decimal_text(Fraction(60) + Fraction(deposit))
+        third = evidence.decimal_text(Fraction(60) + Fraction(deposit) - Fraction(withdrawal))
+        final = evidence.decimal_text(Fraction(120) + Fraction(deposit) - Fraction(withdrawal))
+        self.fixtures = [
+            fixture(
+                1,
+                "BUY",
+                "2",
+                "10",
+                "0",
+                "USDT",
+                {"USDT": "100"},
+                {"USDT": "80", "BTC": "2"},
+            ),
+            fixture(
+                2,
+                "BUY",
+                "1",
+                "20",
+                "0",
+                "USDT",
+                {"USDT": funded, "BTC": "2"},
+                {"USDT": second, "BTC": "3"},
+            ),
+            fixture(
+                3,
+                "SELL",
+                "2",
+                "30",
+                "0",
+                "USDT",
+                {"USDT": third, "BTC": "3"},
+                {"USDT": final, "BTC": "1"},
+            ),
+        ]
+        return {
+            "version": 1,
+            "mode": "operator_asserted_usdt_cash_flows",
+            "account_ref": ACCOUNT,
+            "events": [
+                {
+                    "sequence": 1,
+                    "event_id": "deposit-1",
+                    "time_ms": NOW + 13_000,
+                    "kind": "deposit",
+                    "amount_usdt": deposit,
+                },
+                {
+                    "sequence": 2,
+                    "event_id": "withdraw-1",
+                    "time_ms": NOW + 23_000,
+                    "kind": "withdrawal",
+                    "amount_usdt": withdrawal,
+                },
+            ],
+        }
+
+    def test_funding_movements_match_gaps_without_counting_as_profit(self):
+        funding = self.funding_fixture()
+        rows = [audited(item) for item in self.fixtures]
+        with self.assertRaisesRegex(broker.Refused, "balance_chain_discontinuity"):
+            fifo.replay(rows, ACCOUNT)
+        result = fifo.replay(rows, ACCOUNT, funding=funding)
+        self.assertEqual(result["ending_cash_usdt"], fifo.exact(160))
+        self.assertEqual(result["remaining_cost_usdt"], fifo.exact(20))
+        self.assertEqual(result["fifo_realized_pnl_usdt"], fifo.exact(40))
+        self.assertEqual(result["net_funding_usdt"], fifo.exact(40))
+        self.assertEqual(result["deposited_usdt"], fifo.exact(50))
+        self.assertEqual(result["withdrawn_usdt"], fifo.exact(10))
+        self.assertEqual(result["funding_event_count"], 2)
+        self.assertTrue(result["asserted_cash_flows_match_observed_gaps"])
+        self.assertFalse(result["funding_flows_verified"])
+        self.assertFalse(result["safe_to_submit"])
+
+    def test_funding_rejects_duplicate_wrong_amount_time_and_cash_deficit(self):
+        funding = self.funding_fixture()
+        rows = [audited(item) for item in self.fixtures]
+        changed = copy.deepcopy(funding)
+        changed["events"][1]["event_id"] = changed["events"][0]["event_id"]
+        with self.assertRaisesRegex(broker.Refused, "duplicate_funding_event"):
+            fifo.replay(rows, ACCOUNT, funding=changed)
+        for index, field, value, message in (
+            (0, "amount_usdt", "51", "balance_chain_discontinuity"),
+            (0, "time_ms", NOW + 11_000, "funding_outside_observation_gap"),
+            (0, "time_ms", NOW + 17_000, "funding_outside_observation_gap"),
+            (1, "time_ms", NOW + 32_000, "balance_chain_discontinuity"),
+            (1, "amount_usdt", "1000", "funding_withdrawal_exceeds_cash"),
+        ):
+            changed = copy.deepcopy(funding)
+            changed["events"][index][field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(
+                broker.Refused, message
+            ):
+                fifo.replay(rows, ACCOUNT, funding=changed)
+
+    def test_funding_refuses_other_assets_and_unconsumed_events(self):
+        funding = self.funding_fixture()
+        rows = [audited(item) for item in self.fixtures]
+        rows[1]["before"]["BTC"] += 1
+        with self.assertRaisesRegex(broker.Refused, "balance_chain_discontinuity"):
+            fifo.replay(rows, ACCOUNT, funding=funding)
+        rows = [audited(item) for item in self.fixtures]
+        funding["events"].append(
+            {
+                "sequence": 3,
+                "event_id": "late-event",
+                "time_ms": NOW + 33_000,
+                "kind": "deposit",
+                "amount_usdt": "1",
+            }
+        )
+        with self.assertRaisesRegex(broker.Refused, "funding_outside_observation_gap"):
+            fifo.replay(rows, ACCOUNT, funding=funding)
+
+    def test_manifest_v3_requires_pinned_funding_file(self):
+        funding = self.funding_fixture()
+        manifest, path, sha = self.save_manifest(funding=funding)
+        result = fifo.read_manifest(path, sha)
+        self.assertEqual(result["funding_sha256"], manifest["funding"]["sha256"])
+        self.assertEqual(result["net_funding_usdt"], fifo.exact(40))
+        manifest["funding"]["sha256"] = "0" * 64
+        bad = self.root / "bad-funding.json"
+        bad_sha = broker.publish(bad, manifest)
+        with self.assertRaises(broker.Refused):
+            fifo.read_manifest(bad, bad_sha)
+
+    def test_marked_pnl_with_funding_excludes_deposits_and_suppresses_returns(self):
+        funding = self.funding_fixture()
+        self.valuation_fixture(funding=funding)
+        result = pnl.value_portfolio(**self.valuation_inputs)
+        self.assertEqual(result["estimated_equity_usdt"], fifo.exact(180))
+        self.assertEqual(result["total_pnl_usdt"], fifo.exact(40))
+        self.assertEqual(result["net_funding_usdt"], fifo.exact(40))
+        self.assertIsNone(result["indicative_total_return_pct"])
+        self.assertEqual(result["return_basis"], "unavailable_external_cash_flows")
+        self.assertFalse(result["funding_flows_verified"])
+        page = center.render(self.valuation_inputs["audited"], performance=result)
+        self.assertIn("수익률 (산출 보류)", page)
+        self.assertIn("산출 불가", page)
+        self.assertIn("신고 순입출금", page)
+        self.assertIn("손익에서 순입출금을 제외", page)
+
+    def test_offsetting_funding_still_prevents_misleading_return_ratio(self):
+        funding = self.funding_fixture(withdrawal="50")
+        self.valuation_fixture(funding=funding)
+        result = pnl.value_portfolio(**self.valuation_inputs)
+        self.assertEqual(result["net_funding_usdt"], fifo.exact(0))
+        self.assertEqual(result["total_pnl_usdt"], fifo.exact(40))
+        self.assertIsNone(result["indicative_total_return_pct"])
+
+    def save_manifest(self, *, opening=None, funding=None):
         entries = []
         for index, (plan, baseline, report) in enumerate(self.fixtures):
             paths = {}
@@ -425,6 +577,11 @@ class FIFOReviewTests(unittest.TestCase):
             manifest["version"] = 2
             opening_sha = broker.publish(self.root / "opening.json", opening)
             manifest["opening"] = {"file": "opening.json", "sha256": opening_sha}
+        if funding is not None:
+            manifest["version"] = 3
+            manifest.setdefault("opening", None)
+            funding_sha = broker.publish(self.root / "funding.json", funding)
+            manifest["funding"] = {"file": "funding.json", "sha256": funding_sha}
         path = self.root / "manifest.json"
         sha = broker.publish(path, manifest)
         return manifest, path, sha
@@ -452,8 +609,8 @@ class FIFOReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(broker.Refused, "unsafe_or_duplicate_file"):
             fifo.read_manifest(bad, bad_sha)
 
-    def valuation_fixture(self, *, opening=None, marks_by_asset=None):
-        _, manifest, manifest_sha = self.save_manifest(opening=opening)
+    def valuation_fixture(self, *, opening=None, funding=None, marks_by_asset=None):
+        _, manifest, manifest_sha = self.save_manifest(opening=opening, funding=funding)
         ledger = fifo.read_manifest(manifest, manifest_sha)
         readonly_ref = "b" * 64
         step = 60_000
