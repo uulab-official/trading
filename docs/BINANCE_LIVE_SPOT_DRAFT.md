@@ -296,3 +296,40 @@ broker account, calculate taxable profit or authorize another order.
 It never imports credentials or requests network access, and publishes
 only a new private output file. Do not use a new journal to bypass any
 unresolved order. The tests use synthetic fixtures only.
+
+
+## Offline marked portfolio P&L
+
+`tools/binance_live_pnl_review.py` replays the pinned FIFO manifest and
+independently recomputes the integrated risk capture against the retained
+candle archive, policy and equity-baseline inputs. It then checks the exact
+cash and every nonzero inventory quantity against the stored account
+balances, refusing missing marks, unexplained holdings, locked assets or
+a capture/mark that predates the final execution evidence.
+
+The trading-enabled and read-only keys use separate secret-derived account
+references. They cannot be equated from these local files. An independently
+pinned, canonical operator assertion is required with exactly these fields:
+version (1), mode (`operator_asserted_spot_account_binding`), fifo_account_ref,
+readonly_account_ref, manifest_sha256 and capture_sha256. The assertion must
+refer to the exact files being reviewed. It is not authenticated account
+binding; the output permanently records that limitation.
+
+The calculation uses exact rational amounts from the FIFO replay, not
+rounded dashboard values. Unrealized P&L is the marked inventory value
+less remaining FIFO cost; total indicative P&L is realized plus unrealized.
+The cash plus marked inventory minus initial cash identity must also agree.
+The output provides exact values and up to eight decimals of truncated
+display values. Returns are conditional on the supplied cash-only origin
+and balance chain. Historical/stale observations remain labeled as such.
+No current market value, complete funding history, actual profit,
+future exit costs or tax treatment is independently established.
+
+Use the CLI help for the required --manifest, --capture, --policy,
+--baseline, --binding and --archive inputs. Each JSON input requires its
+independently retained corresponding --NAME-sha256 digest.
+The --output path must be new; --format json (default) publishes the
+calculation and --format html adds a private performance section to
+the offline Control Center. Neither mode accesses the network or
+enables orders. Never publish the private files or use the report as
+authorization to trade.
