@@ -35,6 +35,7 @@ PERMISSIONS = {
     "enableVanillaOptions": False,
     "enablePortfolioMarginTrading": False,
     "enableFixApiTrade": False,
+    "enableFixReadOnly": False,
 }
 ROUTES = frozenset(
     {
@@ -131,6 +132,15 @@ class LiveSpotClient:
 
     def permissions(self):
         raw = self._request("GET", "/sapi/v1/account/apiRestrictions")
+        require(isinstance(raw, dict), "invalid_key_permissions")
+        require(set(PERMISSIONS).issubset(raw), "missing_key_permissions")
+        require(
+            set(raw).issubset(set(PERMISSIONS) | {"createTime", "tradingAuthorityExpirationTime"}),
+            "unknown_key_permission_field",
+        )
+        for name in ("createTime", "tradingAuthorityExpirationTime"):
+            if name in raw:
+                broker.integer(raw[name])
         return {name: broker.boolean(raw[name]) for name in PERMISSIONS}
 
     def preflight(self, terms, expected_account_ref):
@@ -294,6 +304,23 @@ def read_plan(path, digest):
     plan = broker.decode(raw)
     require(broker.canonical(plan) == raw, "noncanonical_plan")
     require(
+        isinstance(plan, dict)
+        and set(plan)
+        == {
+            "version",
+            "mode",
+            "account_ref",
+            "terms",
+            "created_ms",
+            "expires_ms",
+            "test_validation_passed",
+            "matching_order_sent",
+            "gross_cap_excludes_fees",
+            "automatic_execution_approved",
+        },
+        "invalid_live_plan_schema",
+    )
+    require(
         type(plan["version"]) is int
         and plan["version"] == 1
         and plan["mode"] == "draft_live_spot_ioc_plan"
@@ -310,10 +337,25 @@ def read_plan(path, digest):
     return plan
 
 
-def execute_once(client, *, plan_path, plan_sha256, journal_path, ack_output, confirm):
+def attempt_guard_path(state_dir, account_ref):
+    """One durable attempt slot per key-derived account in a private local directory."""
+    path = Path(state_dir)
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode), "unsafe_live_state_directory")
+    require(info.st_uid == os.getuid(), "live_state_directory_owner")
+    require(stat.S_IMODE(info.st_mode) == 0o700, "live_state_directory_not_private")
+    path = path.resolve(strict=True)
+    return path / (broker.digest(account_ref) + ".attempt.json")
+
+
+def execute_once(
+    client, *, plan_path, plan_sha256, journal_path, state_dir, ack_output, confirm
+):
     """Draft, operator-approved single attempt. Never invoke from an automatic worker."""
     plan = read_plan(plan_path, plan_sha256)
     terms = plan["terms"]
+    guard = attempt_guard_path(state_dir, plan["account_ref"])
+    require(not os.path.lexists(guard), "account_attempt_already_recorded")
     journal_path = Path(journal_path)
     info = journal_path.lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe_journal")
@@ -324,6 +366,7 @@ def execute_once(client, *, plan_path, plan_sha256, journal_path, ack_output, co
         ack
         not in (
             stop,
+            guard,
             journal_path,
             Path(str(journal_path) + "-wal"),
             Path(str(journal_path) + "-shm"),
@@ -331,6 +374,7 @@ def execute_once(client, *, plan_path, plan_sha256, journal_path, ack_output, co
         ),
         "ack_path_conflict",
     )
+    require(guard != journal_path, "guard_path_conflict")
     require(not os.path.lexists(stop), "operator_stop")
     journal = order.OrderIntentJournal.open_existing_readonly(journal_path)
     require(journal.audit_integrity()["intent_count"] == 0, "dedicated_unused_journal_required")
@@ -343,6 +387,26 @@ def execute_once(client, *, plan_path, plan_sha256, journal_path, ack_output, co
     require(plan["created_ms"] <= now <= plan["expires_ms"], "expired_live_plan")
     require(read_plan(plan_path, plan_sha256) == plan, "live_plan_changed")
     require(not os.path.lexists(stop), "operator_stop")
+    # Exclusive, fsynced publication before the journal and before any matching
+    # POST. The guard is deliberately never cleared by this draft. Even a failure
+    # writing the journal or an ACK requires independent operator review.
+    require(
+        attempt_guard_path(state_dir, plan["account_ref"]) == guard,
+        "live_state_directory_changed",
+    )
+    broker.publish(
+        guard,
+        {
+            "version": 1,
+            "mode": "draft_live_account_attempt_guard",
+            "account_ref": plan["account_ref"],
+            "plan_sha256": plan_sha256,
+            "client_id": terms["client_id"],
+            "reserved_ms": now,
+            "matching_order_outcome_known": False,
+            "safe_to_retry": False,
+        },
+    )
     journal = order.OrderIntentJournal(journal_path)
     journal.reserve(
         terms["client_id"],
@@ -395,6 +459,7 @@ def main(argv=None):
     submit.add_argument("--plan", type=Path, required=True)
     submit.add_argument("--plan-sha256", required=True)
     submit.add_argument("--journal", type=Path, required=True)
+    submit.add_argument("--state-dir", type=Path, required=True)
     submit.add_argument("--ack-output", type=Path, required=True)
     query = sub.add_parser("query")
     query.add_argument("--allow-live-readonly", action="store_true", required=True)
@@ -442,6 +507,7 @@ def main(argv=None):
                 plan_path=args.plan,
                 plan_sha256=args.plan_sha256,
                 journal_path=args.journal,
+                state_dir=args.state_dir,
                 ack_output=args.ack_output,
                 confirm=terminal_confirm,
             )
