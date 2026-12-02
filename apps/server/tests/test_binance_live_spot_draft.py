@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
+from tools import binance_live_balance_review as balance
 from tools import binance_live_spot_draft as live
 from tools import binance_live_spot_evidence as evidence
 from tools import binance_testnet_readonly as broker
@@ -44,7 +45,9 @@ class LiveDraftTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.journal = order.OrderIntentJournal(self.root / "intent.sqlite")
-        self.client = live.LiveSpotClient(KEY, SECRET, opener=self, clock=lambda: NOW)
+        self.clock_ms = NOW
+        self.account_balances = [{"asset": "USDT", "free": "100", "locked": "0"}]
+        self.client = live.LiveSpotClient(KEY, SECRET, opener=self, clock=lambda: self.clock_ms)
         self.account_ref = hmac.new(
             SECRET.encode("ascii"), b"live-spot-account-v1:123", hashlib.sha256
         ).hexdigest()
@@ -93,7 +96,7 @@ class LiveDraftTests(unittest.TestCase):
         self.routes.append(route)
         if url.path == "/api/v3/time":
             self.assertEqual(url.query, "")
-            return Response({"serverTime": NOW})
+            return Response({"serverTime": self.clock_ms})
         query = url.query if route[0] == "GET" else request.data.decode("ascii")
         unsigned, signature = query.rsplit("&signature=", 1)
         self.assertEqual(
@@ -101,7 +104,7 @@ class LiveDraftTests(unittest.TestCase):
         )
         self.assertEqual(request.get_header("X-mbx-apikey"), KEY)
         params = parse_qs(unsigned)
-        self.assertEqual(params["timestamp"], [str(NOW)])
+        self.assertEqual(params["timestamp"], [str(self.clock_ms)])
         if url.path == "/sapi/v1/account/apiRestrictions":
             return Response(self.flags)
         if url.path == "/api/v3/account":
@@ -109,11 +112,11 @@ class LiveDraftTests(unittest.TestCase):
                 {
                     "accountType": "SPOT",
                     "uid": 123,
-                    "updateTime": NOW,
+                    "updateTime": self.clock_ms,
                     "canTrade": True,
                     "canWithdraw": False,
                     "canDeposit": True,
-                    "balances": [{"asset": "USDT", "free": "100", "locked": "0"}],
+                    "balances": self.account_balances,
                 }
             )
         if url.path == "/api/v3/openOrders":
@@ -237,8 +240,7 @@ class LiveDraftTests(unittest.TestCase):
             self.execute(digest)
         self.assertEqual(self.count_orders(), 0)
 
-    def capture_evidence(self, digest, include_ack=True):
-        options = {}
+    def capture_evidence(self, digest, include_ack=True, **options):
         if include_ack:
             path = self.root / "ack.json"
             options.update(ack_path=path, ack_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
@@ -333,6 +335,75 @@ class LiveDraftTests(unittest.TestCase):
         )
         with self.assertRaises(broker.Refused):
             evidence.decimal_text(Fraction(1, 3))
+
+    def capture_preorder(self, digest):
+        value = balance.capture_baseline(
+            self.client,
+            plan_path=self.root / "plan.json",
+            plan_sha256=digest,
+            journal_path=self.journal.path,
+        )
+        path = self.root / "baseline.json"
+        return path, broker.publish(path, value)
+
+    def setup_balance_comparison(self):
+        self.clock_ms = NOW - 3000
+        _, digest = self.prepare()
+        path, baseline_sha = self.capture_preorder(digest)
+        self.clock_ms = NOW
+        self.execute(digest)
+        self.account_balances = [
+            {"asset": "BTC", "free": "0.4997", "locked": "0"},
+            {"asset": "USDT", "free": "89.996", "locked": "0"},
+        ]
+        return digest, path, baseline_sha
+
+    def test_exact_pre_post_balance_match_without_approval(self):
+        digest, path, baseline_sha = self.setup_balance_comparison()
+        result = self.capture_evidence(digest, baseline_path=path, baseline_sha256=baseline_sha)
+        report = result["balance_comparison"]
+        self.assertTrue(report["observed_balance_deltas_match"])
+        self.assertFalse(report["other_account_activity_excluded"])
+        self.assertFalse(result["full_ledger_reconciled"])
+        self.assertFalse(result["safe_to_submit"])
+        self.assertEqual([row["difference"] for row in report["rows"]], ["0", "0"])
+        self.assertEqual(self.journal.get("fixture-001")["status"], "uncertain")
+        self.assertEqual(self.count_orders(), 1)
+
+    def test_unrelated_balance_change_is_detected(self):
+        digest, path, baseline_sha = self.setup_balance_comparison()
+        self.account_balances.append({"asset": "BNB", "free": "1", "locked": "0"})
+        result = self.capture_evidence(digest, baseline_path=path, baseline_sha256=baseline_sha)
+        report = result["balance_comparison"]
+        self.assertFalse(report["observed_balance_deltas_match"])
+        row = next(item for item in report["rows"] if item["asset"] == "BNB")
+        self.assertEqual(row["difference"], "1")
+        self.assertFalse(result["safe_to_submit"])
+
+    def test_preorder_baseline_digest_and_timing_required(self):
+        digest, path, baseline_sha = self.setup_balance_comparison()
+        with self.assertRaises(broker.Refused):
+            self.capture_evidence(digest, baseline_path=path, baseline_sha256="0" * 64)
+        data = broker.decode(path.read_bytes())
+        data["finished_ms"] = NOW
+        plan = live.read_plan(self.root / "plan.json", digest)
+        checked = balance.validate_baseline(data, plan, digest)
+        with self.assertRaisesRegex(broker.Refused, "baseline_not_strictly_before_order"):
+            balance.compare(
+                checked,
+                self.client.account(),
+                self.client.query_order(self.terms),
+                {"BTC": "0.4997", "USDT": "-10.004"},
+                observed_ms=NOW,
+            )
+        self.assertEqual(self.count_orders(), 1)
+
+    def test_baseline_cannot_be_created_after_submission(self):
+        _, digest = self.prepare()
+        self.execute(digest)
+        with self.assertRaisesRegex(broker.Refused, "unused_journal_required"):
+            self.capture_preorder(digest)
+        self.assertEqual(self.count_orders(), 1)
 
 
 if __name__ == "__main__":
