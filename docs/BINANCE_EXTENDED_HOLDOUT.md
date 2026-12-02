@@ -145,3 +145,42 @@ The matching and refusal regressions are included in
 `apps/server/tests/test_binance_public_research_suite.py` and therefore the
 existing `python tools/offline_checks.py` discovery list. No new network
 permission is introduced.
+
+
+## One-command paired research run
+
+Instead of manually running the baseline and doubled-cost suites and then
+comparing them, run both through the paired research entrypoint. Use the
+existing independently retained review-policy SHA-256 and a built research
+binary. The output directory must be new, and its parent must exist.
+
+```sh
+python tools/paper_cost_pair.py \
+  --allow-public-download \
+  --binary apps/server/target/release/trading-server \
+  --output data/paired-study-001 \
+  --policy apps/server/config/paper_research_review_example.json \
+  --expected-policy-sha256 "$POLICY_SHA256" \
+  --extended-holdout
+```
+
+The pair plan fixes both cost profiles, dates, policy and engine digest
+before any historical download. The existing bounded public research suite
+runs independently for each profile; its saved plan and window summaries
+are verified again after both profiles finish. The final comparison also
+requires matching historical-data manifest digests. Downloads are repeated
+by each profile, and neither a matching manifest nor a digest proves an
+authenticated broker execution.
+
+The new output tree contains `pair-plan.json`, `baseline/`, `stress/`
+and, only after a complete consistent comparison, `pair-summary.json`.
+Preserve the plan digest emitted before execution and the output tree.
+A partial or interrupted run is never overwritten; use a fresh directory
+for a deliberate rerun. A blocked baseline does not skip the stress study.
+
+Exit status 0 is diagnostic-only further review, 2 is a valid completed
+but blocked comparison, 3 is refused/incomplete evidence, and 130 is
+operator interruption. No status enables actual orders, automatic
+promotion, or real-money allocation. The fixture regressions exercise
+completion, interrupted second-profile preservation, post-baseline
+tampering, and preflight refusal without public requests.
