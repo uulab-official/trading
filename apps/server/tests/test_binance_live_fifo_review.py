@@ -324,7 +324,7 @@ class FIFOReviewTests(unittest.TestCase):
         for field, value, message in (
             ("quantity", "2", "opening_inventory_balance_mismatch"),
             ("cost_usdt", "0", "nonpositive_decimal"),
-            ("sequence", 2, "opening_lot_sequence"),
+            ("sequence", 3, "opening_lot_sequence"),
             ("acquired_ms", opening["as_of_ms"] - 4000, "opening_lot_time_regressed"),
         ):
             changed = copy.deepcopy(opening)
