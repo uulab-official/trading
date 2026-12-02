@@ -165,3 +165,52 @@ credentials. A verified broker-bound portfolio ledger and independently
 audited funding-adjusted equity baselines are still required before
 automated execution. Regression tests use mock archive data and synthetic
 balances; no actual exchange requests are sent.
+
+
+## Signed read-only account and strategy-risk workflow
+
+The separate `tools/binance_live_risk_snapshot.py` module uses a distinct
+local environment pair, BINANCE_LIVE_READONLY_API_KEY and
+BINANCE_LIVE_READONLY_API_SECRET. There is no fallback to trading-enabled
+credentials. The transport permits only the four account/clock/permission
+GET routes, rejects all POSTs, and requires the reported key restrictions
+to match a read-only, IP-restricted key. The `identify --allow-live-readonly`
+subcommand reports the pseudonymous reference for that key. The reference
+is secret-derived and is not interchangeable with one generated using
+a separate trading-enabled key.
+
+The `capture --help` command describes the required pinned risk policy,
+operator-supplied equity baseline, journal, account reference and exclusive
+output path. The equity baseline has fields version (1), mode
+(operator_supplied_equity_baseline), account_ref, utc_day, as_of_ms,
+day_start_equity and peak_equity. It must be independently prepared and
+reviewed, tied to the same read-only account reference, on the current
+UTC day. The collector does not establish historical funding flows,
+starting equity, peak equity or actual realized profit.
+
+All nonzero spot assets plus the policy's base asset are marked in USDT
+using public recent-trade GET requests, bounded to 16 distinct nonquote
+assets. The provider trade timestamp must be current; missing, stale or
+future marks are refused. Non-USDT assets without a direct public pair
+are not silently valued at zero. No private key or signature is sent to
+the public price host. Two matching account reads and empty all-symbol
+open-order observations are required, with local journal and STOP checks.
+A bounded capture is not an atomic exchange snapshot or complete account
+reconciliation, and last-trade prices are not executable quotes.
+
+Supplying the optional archive path, pinned archive head, side, quantity
+and limit price together invokes the existing closed-bar strategy and
+portfolio risk review within the same command. The archive is checked
+before and after the account capture. The receipt includes the read-only
+capture, policy/baseline hashes and review output; a candidate still does
+not authorize submission or promotion. Exit 3 denotes a blocked review,
+2 a refused capture, and 0 a capture or manual-review candidate only.
+This is a local, one-shot workflow, not an automated trading worker.
+Protect these private receipts and do not commit them.
+
+The mock regressions are registered in the network-forbidden offline suite.
+Actual key compatibility, broker authentication and availability of the
+required market pairs must still be validated locally.
+
+Official reference:
+https://developers.binance.com/docs/binance-spot-api-docs/rest-api/market-data-endpoints
