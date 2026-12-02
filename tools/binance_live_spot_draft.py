@@ -219,17 +219,22 @@ class LiveSpotClient:
             require(filled == "0", "unexpected_fills_for_status")
         if status == "PARTIALLY_FILLED":
             require(filled != "0", "missing_partial_fill")
+        observed = broker.integer(self.clock(), 1)
+        created = broker.timestamp(raw["time"], observed)
+        updated = broker.timestamp(raw["updateTime"], observed)
+        require(created <= updated, "regressing_order_timestamp")
         return {
             "symbol": terms["symbol"],
             "client_id": terms["client_id"],
             "order_id": broker.integer(raw["orderId"]),
+            "created_ms": created,
+            "updated_ms": updated,
             "status": status,
             "filled_qty": filled,
             "cumulative_quote_qty": quote,
             "full_ledger_reconciled": False,
             "safe_to_retry": False,
         }
-
 
     def order_trades(self, terms, order_id):
         """One bounded, order-scoped signed GET; never submit or retry."""
