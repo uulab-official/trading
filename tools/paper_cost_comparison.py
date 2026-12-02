@@ -45,6 +45,7 @@ def validate(suite, profile):
         "automatic_strategy_promotion",
         "statistical_independence_proven",
         "market_context_used_for_selection",
+        "historical_market_rules_verified",
     ):
         require(suite[field] is False, "unsafe_suite_flag")
     for field in (
@@ -85,8 +86,8 @@ def validate(suite, profile):
     expected_days = 7 if suite["mode"] == "fixed_extended_holdout_public_paper_research" else 1
     previous_end = None
     total_bars = 0
-    findings = []
-    for window, finding in zip(windows, review["findings"]):
+    studies = []
+    for window in windows:
         start = day(window["development_start"])
         holdout = day(window["holdout_date"])
         days = gate.integer(window["development_days"], 1, 366)
@@ -99,36 +100,119 @@ def validate(suite, profile):
         )
         previous_end = holdout + timedelta(days=holdout_days)
         require(86_400_000 % step == 0, "unsupported_window_interval")
+        development_bars = days * (86_400_000 // step)
         bars = holdout_days * (86_400_000 // step)
         gate.integer(bars, 2, 240)
-        total_bars += (days + holdout_days) * (86_400_000 // step)
-        for field in ("summary_sha256", *gate.STUDY_DIGESTS[1:]):
-            gate.digest(window[field])
-        calculated = gate.evaluate_study({**window, "holdout_bars": bars}, policy)
-        require(calculated == finding, "window_review_mismatch")
-        findings.append(calculated)
+        total_bars += development_bars + bars
+        gate.digest(window["summary_sha256"])
+        # Rebuild the same review input from the published window receipts.
+        # This checks internal consistency, not the authenticity of raw market data.
+        studies.append(
+            {
+                **window,
+                "mode": "fixed_public_history_paper_study",
+                "version": 1,
+                "symbol": policy["symbol"],
+                "interval": policy["interval"],
+                "development_bars": development_bars,
+                "holdout_bars": bars,
+                "holdout_days": holdout_days,
+                "total_bars": development_bars + bars,
+                "template_sha256": suite["template_sha256"],
+                "live_orders_enabled": False,
+                "safe_to_submit": False,
+                "actual_account_verified": False,
+                "real_operation_uptime_proven": False,
+                "historical_data_only": True,
+                "modeled_costs_not_broker_fills": True,
+                "market_rules_historically_verified": False,
+            }
+        )
     require(
         gate.integer(suite["total_bars"], 1, 10**9) == total_bars,
         "total_bar_count_mismatch",
     )
-    require(
-        review["descriptive_metrics"] == gate.descriptive_metrics(findings),
-        "review_totals_mismatch",
+    calculated = gate.review(policy, studies)
+    require(calculated == review, "suite_review_mismatch")
+    return calculated["findings"]
+
+
+def read_retained_suite(path, expected, profile):
+    """Check the pinned suite, its saved plan and every retained window summary."""
+    path = Path(path)
+    suite = gate.read_pinned(path, expected)
+    validate(suite, profile)
+    root = path.parent
+    plan = gate.read_pinned(root / "suite-plan.json", suite["suite_plan_sha256"])
+    plan_mode = (
+        "fixed_extended_holdout_research_plan"
+        if suite["mode"] == "fixed_extended_holdout_public_paper_research"
+        else "fixed_three_window_paper_research_plan"
     )
-    if review["decision"] == "candidate_for_further_review":
-        candidates = {item["strategy"] for item in findings}
+    require(
+        type(plan["version"]) is int
+        and plan["version"] == 1
+        and plan["mode"] == plan_mode
+        and plan["live_orders_enabled"] is False
+        and plan["safe_to_submit"] is False
+        and plan["market_context_used_for_selection"] is False,
+        "invalid_retained_plan",
+    )
+    for field in (
+        "binary_sha256",
+        "template_sha256",
+        "policy_file_sha256",
+        "cost_profile",
+        "fee_bps",
+        "slippage_bps",
+    ):
+        require(plan[field] == suite[field], "retained_plan_assumptions_mismatch")
+    policy = suite["review"]["policy"]
+    require(
+        plan["policy"] == policy
+        and plan["symbol"] == policy["symbol"]
+        and plan["interval"] == policy["interval"],
+        "retained_plan_policy_mismatch",
+    )
+    windows = suite["windows"]
+    require(
+        isinstance(plan["windows"], list) and len(plan["windows"]) == len(windows),
+        "retained_plan_window_count",
+    )
+    summaries = []
+    for index, (window, planned) in enumerate(zip(windows, plan["windows"]), 1):
+        for field in ("development_start", "development_days", "holdout_date"):
+            require(window[field] == planned[field], "retained_plan_window_mismatch")
         require(
-            not review["reasons"]
-            and all(not item["reasons"] for item in findings)
-            and len(windows) >= policy["min_studies"]
-            and len(candidates) == 1
-            and None not in candidates
-            and len({item["development_days"] for item in windows}) == 1,
-            "inconsistent_candidate_decision",
+            window.get("holdout_days", 1) == planned.get("holdout_days", 1),
+            "retained_plan_window_mismatch",
         )
-    else:
-        require(bool(review["reasons"]), "missing_block_reason")
-    return findings
+        directory = root / f"window-{index}"
+        require(directory.is_dir() and not directory.is_symlink(), "unsafe_window_directory")
+        summary = gate.read_pinned(directory / "summary.json", window["summary_sha256"])
+        for field in (
+            "development_days",
+            "holdout_date",
+            "development",
+            "holdout",
+            *gate.STUDY_DIGESTS[1:],
+        ):
+            require(summary[field] == window[field], "retained_window_receipt_mismatch")
+        require(
+            summary.get("holdout_days", 1) == window.get("holdout_days", 1)
+            and summary["holdout_bars"] == plan["holdout_bars"]
+            and summary["template_sha256"] == suite["template_sha256"]
+            and summary.get("cost_profile", "baseline") == profile
+            and summary.get("market_context") == window.get("market_context"),
+            "retained_window_assumptions_mismatch",
+        )
+        summaries.append(summary)
+    require(
+        sum(item["total_bars"] for item in summaries) == suite["total_bars"]
+        and gate.review(policy, summaries) == suite["review"],
+        "retained_suite_review_mismatch",
+    )
+    return suite
 
 
 def compare(baseline, stress):
@@ -221,11 +305,21 @@ def main(argv=None):
     for name in ("baseline", "stress"):
         parser.add_argument(f"--{name}", required=True, type=Path)
         parser.add_argument(f"--expected-{name}-sha256", required=True)
+    parser.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="diagnose summaries without checking retained plan and window files",
+    )
     args = parser.parse_args(argv)
     try:
-        baseline = gate.read_pinned(args.baseline, args.expected_baseline_sha256)
-        stress = gate.read_pinned(args.stress, args.expected_stress_sha256)
+        if args.summary_only:
+            baseline = gate.read_pinned(args.baseline, args.expected_baseline_sha256)
+            stress = gate.read_pinned(args.stress, args.expected_stress_sha256)
+        else:
+            baseline = read_retained_suite(args.baseline, args.expected_baseline_sha256, "baseline")
+            stress = read_retained_suite(args.stress, args.expected_stress_sha256, "doubled_cost")
         report = compare(baseline, stress)
+        report["retained_plan_and_window_files_verified"] = not args.summary_only
         report["baseline_sha256"] = args.expected_baseline_sha256
         report["stress_sha256"] = args.expected_stress_sha256
         print(archive.canonical(report))
