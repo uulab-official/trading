@@ -280,9 +280,7 @@ class SuiteTests(unittest.TestCase):
         with self.assertRaises(archive.ArchiveError):
             comparison.compare(baseline, altered)
         altered = copy.deepcopy(stress)
-        altered["windows"][1]["plan_file_sha256"] = altered["windows"][0][
-            "plan_file_sha256"
-        ]
+        altered["windows"][1]["plan_file_sha256"] = altered["windows"][0]["plan_file_sha256"]
         with self.assertRaises(archive.ArchiveError):
             comparison.compare(baseline, altered)
 
