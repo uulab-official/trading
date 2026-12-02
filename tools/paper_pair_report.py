@@ -50,9 +50,7 @@ def audit(directory, plan_sha, summary_sha):
             and extended == plan["extended_holdout"],
             "pair_suite_plan_mismatch",
         )
-        expected = {
-            field: suite[field] for field in ("template_sha256", "fee_bps", "slippage_bps")
-        }
+        expected = {field: suite[field] for field in ("template_sha256", "fee_bps", "slippage_bps")}
         gate.require(plan["profiles"][profile] == expected, "pair_cost_plan_mismatch")
         windows = [
             {
