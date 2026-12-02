@@ -1,0 +1,439 @@
+"""Replay a bounded, digest-pinned set of spot executions for offline FIFO review.
+
+No broker requests, credentials, journal mutation or order approval.
+Only a continuous balance chain starting with USDT cash is supported.
+"""
+
+import argparse
+import re
+import sys
+from collections import deque
+from fractions import Fraction
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tools import binance_live_balance_review as balance
+from tools import binance_live_spot_draft as live
+from tools import binance_live_spot_evidence as evidence
+from tools import binance_testnet_readonly as broker
+
+MAX_ORDERS = 64
+MAX_TRADES = 4096
+FILENAME = re.compile(r"[A-Za-z0-9_-]{1,100}\.json\Z")
+REPORT_FIELDS = {
+    "version",
+    "mode",
+    "account_ref",
+    "plan_sha256",
+    "ack_sha256",
+    "ack_correlated",
+    "started_ms",
+    "finished_ms",
+    "order",
+    "trades",
+    "trade_count",
+    "totals",
+    "order_trade_totals_match",
+    "account_reads_equal",
+    "baseline_sha256",
+    "post_account",
+    "all_symbol_open_orders_empty",
+    "balance_comparison",
+    "balance_deltas_independently_reconciled",
+    "full_ledger_reconciled",
+    "journal_updated",
+    "safe_to_retry",
+    "safe_to_submit",
+    "live_automation_approved",
+}
+ORDER_FIELDS = {
+    "symbol",
+    "client_id",
+    "order_id",
+    "created_ms",
+    "updated_ms",
+    "status",
+    "filled_qty",
+    "cumulative_quote_qty",
+    "full_ledger_reconciled",
+    "safe_to_retry",
+}
+
+
+def require(condition, reason):
+    broker.require(condition, reason)
+
+
+def pinned_json(path, sha):
+    raw = broker.read_evidence_bytes(path, broker.digest(sha))
+    value = broker.decode(raw)
+    require(isinstance(value, dict) and broker.canonical(value) == raw, "noncanonical_evidence")
+    return value
+
+
+def audit_order(report, plan, baseline, *, plan_sha, baseline_sha, ack=None, ack_sha=None):
+    """Independently reconstruct the retained order totals and account balance comparison."""
+    require(isinstance(report, dict) and set(report) == REPORT_FIELDS, "invalid_order_report")
+    require(
+        type(report["version"]) is int
+        and report["version"] == 2
+        and report["mode"] == "draft_live_spot_terminal_trade_evidence",
+        "unsupported_order_report_version",
+    )
+    for name in (
+        "order_trade_totals_match",
+        "account_reads_equal",
+        "all_symbol_open_orders_empty",
+    ):
+        require(report[name] is True, "missing_capture_observation")
+    for name in (
+        "balance_deltas_independently_reconciled",
+        "full_ledger_reconciled",
+        "journal_updated",
+        "safe_to_retry",
+        "safe_to_submit",
+        "live_automation_approved",
+    ):
+        require(report[name] is False, "unsafe_report_flag")
+    require(
+        report["account_ref"] == plan["account_ref"]
+        and report["plan_sha256"] == broker.digest(plan_sha)
+        and report["baseline_sha256"] == broker.digest(baseline_sha),
+        "order_report_binding_mismatch",
+    )
+    require(
+        (ack is None) == (ack_sha is None)
+        and report["ack_correlated"] is (ack is not None)
+        and report["ack_sha256"] == ack_sha,
+        "ack_binding_mismatch",
+    )
+    terms = live.order.normalize_terms(plan["terms"])
+    balance.validate_baseline(baseline, plan, plan_sha)
+    started = broker.integer(report["started_ms"], 1)
+    finished = broker.integer(report["finished_ms"], started)
+    require(finished - started <= broker.MAX_CAPTURE_MS, "capture_budget")
+    observed = report["order"]
+    require(isinstance(observed, dict) and set(observed) == ORDER_FIELDS, "invalid_order")
+    require(
+        observed["symbol"] == terms["symbol"]
+        and observed["client_id"] == terms["client_id"]
+        and observed["full_ledger_reconciled"] is False
+        and observed["safe_to_retry"] is False,
+        "order_identity_mismatch",
+    )
+    order_id = broker.integer(observed["order_id"])
+    created = broker.integer(observed["created_ms"], 1, finished)
+    updated = broker.integer(observed["updated_ms"], created, finished)
+    require(
+        plan["created_ms"] - broker.MAX_CLOCK_SKEW_MS
+        <= created
+        <= plan["expires_ms"] + 5000 + broker.MAX_CLOCK_SKEW_MS,
+        "order_outside_plan_time",
+    )
+    require(baseline["finished_ms"] < started, "baseline_capture_overlap")
+    if ack is not None:
+        require(
+            ack["order_id"] == order_id
+            and abs(ack["transaction_ms"] - created) <= broker.MAX_CLOCK_SKEW_MS,
+            "ack_order_mismatch",
+        )
+    status = broker.enum(observed["status"], evidence.TERMINAL)
+    filled = broker.amount(observed["filled_qty"])
+    quote = broker.amount(observed["cumulative_quote_qty"])
+    require(
+        filled == observed["filled_qty"] and quote == observed["cumulative_quote_qty"],
+        "noncanonical_order_amount",
+    )
+    requested = Fraction(terms["quantity"])
+    if status == "FILLED":
+        require(Fraction(filled) == requested, "incomplete_filled_order")
+    else:
+        require(Fraction(filled) < requested, "invalid_terminal_quantity")
+    if status == "REJECTED":
+        require(filled == "0", "rejected_order_has_fills")
+    require((filled == "0") == (quote == "0"), "inconsistent_quote")
+    trades = broker.object_list(report["trades"], 999)
+    require(broker.integer(report["trade_count"], 0, 999) == len(trades), "trade_count_mismatch")
+    normalized = broker.normalize_trades(
+        [
+            {
+                "symbol": terms["symbol"],
+                "id": row["trade_id"],
+                "orderId": row["order_id"],
+                "price": row["price"],
+                "qty": row["qty"],
+                "quoteQty": row["quote_qty"],
+                "commission": row["fee"],
+                "commissionAsset": row["fee_asset"],
+                "time": row["time_ms"],
+                "isBuyer": row["buyer"],
+                "isMaker": row["maker"],
+            }
+            for row in trades
+        ],
+        terms["symbol"],
+        finished,
+        999,
+    )
+    require(
+        broker.canonical(normalized) == broker.canonical(trades),
+        "noncanonical_trade_rows",
+    )
+    totals = evidence.totals(terms, observed, normalized)
+    require(broker.canonical(totals) == broker.canonical(report["totals"]), "trade_totals_mismatch")
+    after = balance.validate_account(report["post_account"], finished)
+    comparison = balance.compare(
+        baseline, after, observed, totals["net_asset_deltas"], observed_ms=finished
+    )
+    require(
+        broker.canonical(comparison) == broker.canonical(report["balance_comparison"]),
+        "balance_comparison_mismatch",
+    )
+    require(comparison["observed_balance_deltas_match"], "balance_deltas_mismatch")
+    require(updated <= finished, "future_order_update")
+    before = baseline["account"]
+    require(
+        all(row["locked"] == "0" for state in (before, after) for row in state["balances"]),
+        "locked_assets_unsupported",
+    )
+    return {
+        "account_ref": plan["account_ref"],
+        "terms": terms,
+        "order": observed,
+        "trades": sorted(normalized, key=lambda row: (row["time_ms"], row["trade_id"])),
+        "before": balance.amounts(before),
+        "after": balance.amounts(after),
+        "baseline_started_ms": baseline["started_ms"],
+        "finished_ms": finished,
+        "ack_correlated": ack is not None,
+    }
+
+
+def exact(value):
+    """Return an exact rational plus a truncated eight-decimal display value."""
+    value = Fraction(value)
+    require(
+        max(value.numerator.bit_length(), value.denominator.bit_length()) <= 4096,
+        "accounting_precision_budget",
+    )
+    scaled = int(value * 10**8)
+    return {
+        "numerator": str(value.numerator),
+        "denominator": str(value.denominator),
+        "display": evidence.decimal_text(Fraction(scaled, 10**8)),
+    }
+
+
+def nonzero(holdings):
+    return {asset: qty for asset, qty in holdings.items() if qty != 0}
+
+
+def consume(lots, quantity):
+    cost = Fraction(0)
+    while quantity:
+        require(bool(lots), "inventory_cost_basis_missing")
+        available, unit_cost = lots[0]
+        used = min(available, quantity)
+        cost += used * unit_cost
+        quantity -= used
+        if used == available:
+            lots.popleft()
+        else:
+            lots[0] = (available - used, unit_cost)
+    return cost
+
+
+def replay(orders, account_ref):
+    """FIFO accounting for a restricted closed set of balance-matched orders."""
+    broker.digest(account_ref)
+    require(isinstance(orders, list) and 1 <= len(orders) <= MAX_ORDERS, "invalid_order_count")
+    initial = nonzero(orders[0]["before"])
+    require(set(initial) == {"USDT"} and initial["USDT"] > 0, "cash_only_origin_required")
+    cash = initial["USDT"]
+    lots = {}
+    seen_clients, seen_orders, seen_trades = set(), set(), set()
+    previous = initial
+    previous_end = None
+    realized = Fraction(0)
+    summaries = []
+    trade_count = 0
+    all_acks = True
+    for item in orders:
+        require(item["account_ref"] == account_ref, "account_binding_mismatch")
+        require(
+            previous_end is None or item["baseline_started_ms"] >= previous_end,
+            "overlapping_or_reordered_orders",
+        )
+        require(nonzero(item["before"]) == previous, "balance_chain_discontinuity")
+        terms, observed = item["terms"], item["order"]
+        asset = terms["base"]
+        symbol = terms["symbol"]
+        client_id = terms["client_id"]
+        order_key = (symbol, observed["order_id"])
+        require(client_id not in seen_clients and order_key not in seen_orders, "duplicate_order")
+        seen_clients.add(client_id)
+        seen_orders.add(order_key)
+        all_acks = all_acks and item["ack_correlated"]
+        inventory = lots.setdefault(asset, deque())
+        order_pnl = Fraction(0)
+        for trade in item["trades"]:
+            key = (symbol, trade["trade_id"])
+            require(key not in seen_trades, "duplicate_trade")
+            seen_trades.add(key)
+            trade_count += 1
+            require(trade_count <= MAX_TRADES, "trade_budget_exceeded")
+            qty = Fraction(trade["qty"])
+            quote = Fraction(trade["quote_qty"])
+            fee = Fraction(trade["fee"])
+            fee_asset = trade["fee_asset"]
+            require(fee == 0 or fee_asset in (asset, "USDT"), "third_asset_fee_unsupported")
+            base_fee = fee if fee_asset == asset else Fraction(0)
+            quote_fee = fee if fee_asset == "USDT" else Fraction(0)
+            if trade["buyer"]:
+                acquired = qty - base_fee
+                cost = quote + quote_fee
+                require(acquired > 0 and cost <= cash, "invalid_buy_cash_or_quantity")
+                inventory.append((acquired, cost / acquired))
+                cash -= cost
+            else:
+                proceeds = quote - quote_fee
+                require(proceeds >= 0, "negative_sell_proceeds")
+                order_pnl += proceeds - consume(inventory, qty + base_fee)
+                cash += proceeds
+        realized += order_pnl
+        expected = {"USDT": cash}
+        for name, entries in lots.items():
+            expected[name] = sum((qty for qty, _ in entries), Fraction(0))
+        previous = nonzero(item["after"])
+        require(nonzero(expected) == previous, "fifo_inventory_balance_mismatch")
+        previous_end = item["finished_ms"]
+        summaries.append(
+            {
+                "symbol": symbol,
+                "client_id": client_id,
+                "order_id": observed["order_id"],
+                "side": terms["side"],
+                "fill_count": len(item["trades"]),
+                "fifo_realized_pnl_usdt": exact(order_pnl),
+            }
+        )
+    positions = []
+    for asset, entries in sorted(lots.items()):
+        if not entries:
+            continue
+        quantity = sum((qty for qty, _ in entries), Fraction(0))
+        cost = sum((qty * basis for qty, basis in entries), Fraction(0))
+        positions.append({"asset": asset, "quantity": exact(quantity), "cost_usdt": exact(cost)})
+    remaining_cost = sum(
+        (qty * basis for entries in lots.values() for qty, basis in entries), Fraction(0)
+    )
+    require(
+        cash + remaining_cost - initial["USDT"] == realized,
+        "cash_cost_pnl_identity_mismatch",
+    )
+    return {
+        "version": 1,
+        "mode": "offline_spot_fifo_review",
+        "account_ref": account_ref,
+        "order_count": len(orders),
+        "trade_count": trade_count,
+        "initial_cash_usdt": exact(initial["USDT"]),
+        "ending_cash_usdt": exact(cash),
+        "fifo_realized_pnl_usdt": exact(realized),
+        "remaining_cost_usdt": exact(remaining_cost),
+        "positions": positions,
+        "orders": summaries,
+        "all_ack_files_correlated": all_acks,
+        "balance_chain_matches": True,
+        "cash_cost_pnl_identity_matches": True,
+        "source_authentication_verified": False,
+        "complete_account_history_verified": False,
+        "funding_flows_verified": False,
+        "actual_realized_profit_verified": False,
+        "unrealized_pnl_computed": False,
+        "tax_accounting_verified": False,
+        "live_orders_enabled": False,
+        "safe_to_submit": False,
+        "automatic_strategy_promotion": False,
+    }
+
+
+def read_manifest(path, sha):
+    path = Path(path)
+    manifest = pinned_json(path, sha)
+    require(
+        set(manifest) == {"version", "mode", "account_ref", "orders"}
+        and type(manifest["version"]) is int
+        and manifest["version"] == 1
+        and manifest["mode"] == "offline_spot_fifo_manifest",
+        "invalid_fifo_manifest",
+    )
+    account_ref = broker.digest(manifest["account_ref"])
+    entries = broker.object_list(manifest["orders"], MAX_ORDERS)
+    require(bool(entries), "empty_fifo_manifest")
+    used = {path.name}
+    orders = []
+    for entry in entries:
+        require(set(entry) == {"plan", "baseline", "evidence", "ack"}, "invalid_manifest_entry")
+        refs = {}
+        for key in ("plan", "baseline", "evidence", "ack"):
+            ref = entry[key]
+            if key == "ack" and ref is None:
+                refs[key] = None
+                continue
+            require(isinstance(ref, dict) and set(ref) == {"file", "sha256"}, "invalid_reference")
+            name = ref["file"]
+            require(
+                isinstance(name, str) and FILENAME.fullmatch(name) and name not in used,
+                "unsafe_or_duplicate_file",
+            )
+            used.add(name)
+            refs[key] = (path.parent / name, broker.digest(ref["sha256"]))
+        plan_path, plan_sha = refs["plan"]
+        baseline_path, baseline_sha = refs["baseline"]
+        report_path, report_sha = refs["evidence"]
+        plan = live.read_plan(plan_path, plan_sha)
+        before = balance.read_baseline(baseline_path, baseline_sha, plan, plan_sha)
+        report = pinned_json(report_path, report_sha)
+        ack = None
+        ack_sha = None
+        if refs["ack"] is not None:
+            ack_path, ack_sha = refs["ack"]
+            ack = evidence.read_ack(ack_path, ack_sha, plan, plan_sha)
+        orders.append(
+            audit_order(
+                report,
+                plan,
+                before,
+                plan_sha=plan_sha,
+                baseline_sha=baseline_sha,
+                ack=ack,
+                ack_sha=ack_sha,
+            )
+        )
+    result = replay(orders, account_ref)
+    result["manifest_sha256"] = sha
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--expected-manifest-sha256", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        target = broker.preflight_destination(args.output)
+        result = read_manifest(args.manifest, args.expected_manifest_sha256)
+        digest = broker.publish(target, result)
+        print(broker.canonical({"review_sha256": digest, **result}).decode("ascii"))
+        return 0
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
+        print("Offline FIFO review refused incomplete or inconsistent evidence.", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
