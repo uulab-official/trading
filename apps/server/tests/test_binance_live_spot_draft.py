@@ -45,6 +45,8 @@ class LiveDraftTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        self.state_dir = self.root / "account-state"
+        self.state_dir.mkdir(mode=0o700)
         self.journal = order.OrderIntentJournal(self.root / "intent.sqlite")
         self.clock_ms = NOW
         self.account_balances = [{"asset": "USDT", "free": "100", "locked": "0"}]
@@ -132,6 +134,7 @@ class LiveDraftTests(unittest.TestCase):
                     (self.root / "intent.sqlite.STOP").touch()
                 return Response({})
             self.assertEqual(self.journal.get("fixture-001")["status"], "uncertain")
+            self.assertTrue(live.attempt_guard_path(self.state_dir, self.account_ref).is_file())
             if self.lost_ack:
                 raise OSError("fixture timeout")
             return Response(
@@ -175,6 +178,7 @@ class LiveDraftTests(unittest.TestCase):
             plan_path=self.root / "plan.json",
             plan_sha256=digest,
             journal_path=self.journal.path,
+            state_dir=self.state_dir,
             ack_output=self.root / "ack.json",
             confirm=confirm,
         )
@@ -211,6 +215,71 @@ class LiveDraftTests(unittest.TestCase):
         self.assertTrue(result["balance_comparison"]["observed_balance_deltas_match"])
         self.assertTrue(all(method == "GET" for method, _ in self.routes[before:]))
         self.assertEqual(self.count_orders(), 1)
+
+    def test_permission_schema_refuses_missing_or_unknown_fields(self):
+        for field, value, reason in (
+            ("enableFixReadOnly", True, "unsafe_or_unverified_key_permissions"),
+            ("enableFutureUnknownCapability", True, "unknown_key_permission_field"),
+            ("enableFutureUnknownCapability", False, "unknown_key_permission_field"),
+        ):
+            self.flags = dict(live.PERMISSIONS)
+            self.flags[field] = value
+            with self.subTest(field=field, value=value):
+                with self.assertRaisesRegex(broker.Refused, reason):
+                    self.prepare()
+        self.flags = dict(live.PERMISSIONS)
+        del self.flags["enableFixReadOnly"]
+        with self.assertRaisesRegex(broker.Refused, "missing_key_permissions"):
+            self.prepare()
+        self.flags = {
+            **live.PERMISSIONS,
+            "createTime": NOW - 1000,
+            "tradingAuthorityExpirationTime": NOW + 1000,
+        }
+        self.prepare()
+        self.assertEqual(self.count_orders(), 0)
+
+    def test_guard_survives_lost_ack_and_blocks_other_journal(self):
+        _, digest = self.prepare()
+        self.lost_ack = True
+        with self.assertRaises(broker.Refused):
+            self.execute(digest)
+        guard = live.attempt_guard_path(self.state_dir, self.account_ref)
+        record = broker.decode(guard.read_bytes())
+        self.assertEqual(record["plan_sha256"], digest)
+        self.assertEqual(record["client_id"], self.terms["client_id"])
+        self.assertFalse(record["matching_order_outcome_known"])
+        self.assertFalse(record["safe_to_retry"])
+        self.assertEqual(guard.stat().st_mode & 0o777, 0o600)
+        other = order.OrderIntentJournal(self.root / "other.sqlite")
+        with self.assertRaisesRegex(broker.Refused, "account_attempt_already_recorded"):
+            live.execute_once(
+                self.client,
+                plan_path=self.root / "plan.json",
+                plan_sha256=digest,
+                journal_path=other.path,
+                state_dir=self.state_dir,
+                ack_output=self.root / "another-ack.json",
+                confirm=lambda *_: True,
+            )
+        self.assertEqual(other.audit_integrity()["intent_count"], 0)
+        self.assertEqual(self.count_orders(), 1)
+
+    def test_guard_requires_private_directory_and_strict_plan_schema(self):
+        _, digest = self.prepare()
+        self.state_dir.chmod(0o755)
+        with self.assertRaisesRegex(broker.Refused, "live_state_directory_not_private"):
+            self.execute(digest)
+        self.state_dir.chmod(0o700)
+        path = self.root / "plan.json"
+        value = broker.decode(path.read_bytes())
+        value["unexpected"] = True
+        alternate = self.root / "alternate.json"
+        sha = broker.publish(alternate, value)
+        with self.assertRaisesRegex(broker.Refused, "invalid_live_plan_schema"):
+            live.read_plan(alternate, sha)
+        self.assertEqual(self.count_orders(), 0)
+        self.assertFalse(live.attempt_guard_path(self.state_dir, self.account_ref).exists())
 
     def test_prepare_only_validates_and_requires_exact_manual_approval(self):
         plan, digest = self.prepare()
