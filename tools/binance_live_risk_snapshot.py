@@ -61,7 +61,7 @@ def baseline_check(value, account_ref, now):
     return value
 
 
-class ReadOnlyClient(live.LiveSpotClient):
+class ReadOnlyClient(live.ReadOnlyEvidenceClient):
     """Hard transport boundary: even inherited submit methods cannot issue POSTs."""
 
     def _request(self, method, route, params=None):
