@@ -348,9 +348,7 @@ def attempt_guard_path(state_dir, account_ref):
     return path / (broker.digest(account_ref) + ".attempt.json")
 
 
-def execute_once(
-    client, *, plan_path, plan_sha256, journal_path, state_dir, ack_output, confirm
-):
+def execute_once(client, *, plan_path, plan_sha256, journal_path, state_dir, ack_output, confirm):
     """Draft, operator-approved single attempt. Never invoke from an automatic worker."""
     plan = read_plan(plan_path, plan_sha256)
     terms = plan["terms"]
