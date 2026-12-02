@@ -201,7 +201,14 @@ class LiveSpotClient:
         require((filled == "0") == (quote == "0"), "inconsistent_quote")
         status = broker.enum(
             raw["status"],
-            (*broker.OPEN_STATUSES, "FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"),
+            (
+                *broker.OPEN_STATUSES,
+                "FILLED",
+                "CANCELED",
+                "EXPIRED",
+                "EXPIRED_IN_MATCH",
+                "REJECTED",
+            ),
         )
         if status == "FILLED":
             require(filled == terms["quantity"], "incomplete_filled_order")
@@ -270,8 +277,14 @@ def execute_once(client, *, plan_path, plan_sha256, journal_path, ack_output, co
     stop = journal_path.with_name(journal_path.name + ".STOP")
     ack = broker.preflight_destination(ack_output)
     require(
-        ack not in (stop, journal_path, Path(str(journal_path) + "-wal"),
-                    Path(str(journal_path) + "-shm"), Path(str(journal_path) + "-journal")),
+        ack
+        not in (
+            stop,
+            journal_path,
+            Path(str(journal_path) + "-wal"),
+            Path(str(journal_path) + "-shm"),
+            Path(str(journal_path) + "-journal"),
+        ),
         "ack_path_conflict",
     )
     require(not os.path.lexists(stop), "operator_stop")
@@ -339,6 +352,10 @@ def main(argv=None):
     submit.add_argument("--plan-sha256", required=True)
     submit.add_argument("--journal", type=Path, required=True)
     submit.add_argument("--ack-output", type=Path, required=True)
+    query = sub.add_parser("query")
+    query.add_argument("--allow-live-readonly", action="store_true", required=True)
+    query.add_argument("--plan", type=Path, required=True)
+    query.add_argument("--plan-sha256", required=True)
     args = parser.parse_args(argv)
     try:
         client = LiveSpotClient(
@@ -347,20 +364,31 @@ def main(argv=None):
         if args.command == "account":
             client.check_clock()
             result = client.account()
-            print(broker.canonical({
-                "mode": "live_readonly",
-                "account_ref": result["account_ref"],
-                "account_flags": result["account_flags"],
-                "balance_count": len(result["balances"]),
-                "permissions": client.permissions(),
-                "matching_order_sent": False,
-            }).decode("ascii"))
+            print(
+                broker.canonical(
+                    {
+                        "mode": "live_readonly",
+                        "account_ref": result["account_ref"],
+                        "account_flags": result["account_flags"],
+                        "balance_count": len(result["balances"]),
+                        "permissions": client.permissions(),
+                        "matching_order_sent": False,
+                    }
+                ).decode("ascii")
+            )
         elif args.command == "prepare":
             terms = order.order_terms(
                 args.base, args.side, args.quantity, args.price, args.max_notional, args.client_id
             )
             plan, digest = prepare(client, terms, args.account_ref, args.output)
             print(broker.canonical({"plan_sha256": digest, "plan": plan}).decode("ascii"))
+        elif args.command == "query":
+            plan = read_plan(args.plan, args.plan_sha256)
+            client.check_clock()
+            require(
+                client.account()["account_ref"] == plan["account_ref"], "account_binding_mismatch"
+            )
+            print(broker.canonical(client.query_order(plan["terms"])).decode("ascii"))
         else:
             receipt = execute_once(
                 client,
@@ -375,7 +403,10 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except Exception:
-        print("Live outcome not established; inspect journal and broker. Do not retry.", file=sys.stderr)
+        print(
+            "Live outcome not established; inspect journal and broker. Do not retry.",
+            file=sys.stderr,
+        )
         return 2
 
 
