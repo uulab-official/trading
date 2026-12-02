@@ -74,6 +74,17 @@ class Experiment:
     test: int
     folds: int
     block_size: int
+    base_asset: str = "BTC"
+    buy_lots: int = 100_000
+
+    @property
+    def symbol(self):
+        return self.base_asset + "USDT"
+
+    @property
+    def source_id(self):
+        cfg = history.identity(self.symbol, self.interval)
+        return archive.digest("daily-file-research-identity-v1", cfg)
 
     @property
     def step(self):
@@ -104,10 +115,25 @@ HOURLY = Experiment(
     "original_hourly", "1h", START, DEV_DAYS, HOLDOUT_DAYS, WARMUP, TRAIN, TEST, FOLDS, 6
 )
 FOUR_HOUR = Experiment("later_four_hour", "4h", date(2025, 10, 16), 112, 14, 48, 120, 24, 21, 7)
+MATCHED_BTC = Experiment("matched_btc_hourly", "1h", date(2026, 2, 19), 56, 7, 48, 144, 48, 24, 6)
+MATCHED_ETH = Experiment(
+    "matched_eth_hourly",
+    "1h",
+    date(2026, 2, 19),
+    56,
+    7,
+    48,
+    144,
+    48,
+    24,
+    6,
+    base_asset="ETH",
+    buy_lots=3_000_000,
+)
 
 
 def validate_experiment(experiment):
-    require(experiment in (HOURLY, FOUR_HOUR), "unknown_experiment")
+    require(experiment in (HOURLY, FOUR_HOUR, MATCHED_BTC, MATCHED_ETH), "unknown_experiment")
     require(
         experiment.development_bars
         == experiment.warmup + experiment.train + experiment.test * experiment.folds
@@ -135,6 +161,8 @@ def template(experiment=HOURLY):
         warmup_bars=experiment.warmup,
         strategies=copy.deepcopy(CANDIDATES),
     )
+    cfg["market"]["base_asset"] = experiment.base_asset
+    cfg["execution"]["buy_lots"] = experiment.buy_lots
     return cfg
 
 
@@ -177,11 +205,18 @@ def assess(report, candidate, *, experiment=HOURLY):
     require(
         report["mode"] == "offline_paper_archive_research"
         and report["source"] == history.SOURCE
+        and report["source_id"] == experiment.source_id
         and report["live_orders_enabled"] is False
         and integer(report["input_bar_count"]) == experiment.development_bars,
         "unexpected_development_report",
     )
     research = report["research"]
+    require(
+        research["base_asset"] == experiment.base_asset
+        and research["quote_asset"] == "USDT"
+        and research["quote_scale"] == study.TEMPLATE["quote_scale"],
+        "wrong_research_market",
+    )
     require(
         research["config"]
         == {
@@ -479,8 +514,9 @@ def run(
         {
             "version": 1,
             **SAFETY,
-            "symbol": study.SYMBOL,
+            "symbol": experiment.symbol,
             "interval": experiment.interval,
+            "buy_lots": experiment.buy_lots,
             "experiment": experiment.name,
             "chronological_block_size": experiment.block_size,
             "start": experiment.start.isoformat(),
@@ -514,6 +550,23 @@ def run(
         result, raw = runner(binary, command, ["--input", str(path), *args], root)
         require(suite.executable_digest(binary) == pinned, "research_binary_changed")
         require(result["live_orders_enabled"] is False, "unexpected_execution_flag")
+        require(
+            envelope["source"] == result["source"] == history.SOURCE
+            and envelope["source_id"] == result["source_id"] == experiment.source_id,
+            "research_source_mismatch",
+        )
+        if command == "paper-holdout-plan":
+            require(
+                result["development_archive_head"] == envelope["archive_head_sha256"]
+                and result["development_range_end"] == envelope["range_end_sha256"],
+                "plan_source_mismatch",
+            )
+        else:
+            require(
+                result["archive_head_sha256"] == envelope["archive_head_sha256"]
+                and result["range_end_sha256"] == envelope["range_end_sha256"],
+                "report_source_mismatch",
+            )
         history.write_new(output / f"{label}.json", raw)
         return result, history.sha256(raw)
 
@@ -528,6 +581,7 @@ def run(
                 receipts,
                 downloader=downloader,
                 interval=experiment.interval,
+                symbol=experiment.symbol,
             )
             for i in range(experiment.development_days)
         ]
@@ -539,6 +593,7 @@ def run(
             start=experiment.start,
             template=cfg,
             interval=experiment.interval,
+            symbol=experiment.symbol,
         )
         require(
             len(development["scenario"]["bars"]) == experiment.development_bars,
@@ -630,7 +685,9 @@ def run(
             "version": 1,
             "mode": "fixed_dual_cost_paper_research",
             "experiment": experiment.name,
+            "symbol": experiment.symbol,
             "interval": experiment.interval,
+            "buy_lots": experiment.buy_lots,
             "experiment_sha256": experiment_sha,
             "screen_sha256": screen_sha,
             "development_bars": experiment.development_bars,
@@ -652,6 +709,7 @@ def run(
                         downloader=downloader,
                         cross_check=True,
                         interval=experiment.interval,
+                        symbol=experiment.symbol,
                     )
                 )
             full, full_sha = study.export_envelope(
@@ -662,6 +720,7 @@ def run(
                 start=experiment.start,
                 template=cfg,
                 interval=experiment.interval,
+                symbol=experiment.symbol,
             )
             require(
                 full["source_id"] == development["source_id"]
@@ -725,9 +784,14 @@ def main(argv=None):
     parser.add_argument("--allow-public-download", action="store_true", required=True)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--four-hour-followup", action="store_true")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--four-hour-followup", action="store_true")
+    profiles.add_argument("--matched-market", choices=("BTCUSDT", "ETHUSDT"))
     args = parser.parse_args(argv)
-    experiment = FOUR_HOUR if args.four_hour_followup else HOURLY
+    if args.matched_market:
+        experiment = MATCHED_BTC if args.matched_market == "BTCUSDT" else MATCHED_ETH
+    else:
+        experiment = FOUR_HOUR if args.four_hour_followup else HOURLY
     try:
         print(archive.canonical(run(args.binary, args.output, experiment=experiment)))
         return 0

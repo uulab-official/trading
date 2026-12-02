@@ -1,0 +1,50 @@
+name: Matched-date public paper market research
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/paper_consensus_research.py
+      - tools/binance_public_research_trial.py
+      - apps/server/tests/test_paper_consensus_research.py
+      - .github/workflows/paper_consensus_matched_market.yml
+
+permissions:
+  contents: read
+
+jobs:
+  matched-market-paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT]
+    steps:
+    - uses: actions/checkout@v5.1.0
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6.3.0
+      with:
+        python-version: '3.11'
+    - name: Offline profile regressions
+      run: python -m unittest discover -s apps/server/tests -p test_paper_consensus_research.py -v
+    - name: Build locked paper executable
+      run: |
+        rustup toolchain install 1.99.0 --profile minimal
+        cargo +1.99.0 build --release --locked --manifest-path apps/server/Cargo.toml
+    - name: Evaluate fixed matched-date public history
+      env:
+        MARKET: ${{ matrix.symbol }}
+      run: |
+        python tools/paper_consensus_research.py --allow-public-download --matched-market "$MARKET" --binary apps/server/target/release/trading-server --output matched-market-evidence
+        python -c 'import json, os; r=json.load(open("matched-market-evidence/result.json")); assert r["symbol"] == os.environ["MARKET"] and r["development_bars"] == 1344 and r["candidate_profile_fold_evaluations"] == 288 and r["safe_to_submit"] is False and r["profitability_proven"] is False'
+    - name: Preserve derived evidence
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: matched-market-${{ matrix.symbol }}-${{ github.run_attempt }}
+        path: matched-market-evidence/
+        if-no-files-found: warn
+        retention-days: 14

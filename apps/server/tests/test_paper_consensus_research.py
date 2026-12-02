@@ -51,9 +51,13 @@ def report(returns, experiment=research.HOURLY):
     return {
         "mode": "offline_paper_archive_research",
         "source": research.history.SOURCE,
+        "source_id": experiment.source_id,
         "live_orders_enabled": False,
         "input_bar_count": experiment.development_bars,
         "research": {
+            "base_asset": experiment.base_asset,
+            "quote_asset": "USDT",
+            "quote_scale": research.study.TEMPLATE["quote_scale"],
             "config": {
                 "train_bars": experiment.train,
                 "test_bars": experiment.test,
@@ -210,6 +214,36 @@ class ConsensusTests(unittest.TestCase):
             {"baseline": result, "stress": result}, context, experiment=exp
         )
         self.assertEqual(paired["both_evaluated"], 21)
+
+    def test_matched_market_profiles_have_same_dates_and_strict_policy(self):
+        btc, eth = research.MATCHED_BTC, research.MATCHED_ETH
+        self.assertEqual(btc.start, eth.start)
+        self.assertEqual(btc.development_bars, eth.development_bars)
+        self.assertEqual(btc.policy, eth.policy)
+        self.assertNotEqual(btc.source_id, eth.source_id)
+        for exp in (btc, eth):
+            cfg = research.template(exp)
+            self.assertEqual(cfg["market"]["base_asset"], exp.base_asset)
+            self.assertEqual(cfg["execution"]["buy_lots"], exp.buy_lots)
+            self.assertEqual(cfg["strategies"], research.CANDIDATES)
+            candidate = research.CANDIDATES[0]["id"]
+            result = research.assess(report([2] * exp.folds, exp), candidate, experiment=exp)
+            self.assertTrue(result["eligible"])
+        self.assertEqual(research.template()["market"]["base_asset"], "BTC")
+
+    def test_rejects_cross_market_or_wrong_quote_report(self):
+        btc, eth = research.MATCHED_BTC, research.MATCHED_ETH
+        candidate = research.CANDIDATES[0]["id"]
+        data = report([2] * btc.folds, btc)
+        with self.assertRaisesRegex(ValueError, "unexpected_development_report"):
+            research.assess(data, candidate, experiment=eth)
+        data["source_id"] = eth.source_id
+        with self.assertRaisesRegex(ValueError, "wrong_research_market"):
+            research.assess(data, candidate, experiment=eth)
+        data["research"]["base_asset"] = "ETH"
+        data["research"]["quote_scale"] = 2
+        with self.assertRaisesRegex(ValueError, "wrong_research_market"):
+            research.assess(data, candidate, experiment=eth)
 
     def test_pretest_label_cannot_depend_on_test_or_future_prices(self):
         for exp in (research.HOURLY, research.FOUR_HOUR):
