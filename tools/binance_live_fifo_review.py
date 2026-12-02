@@ -22,6 +22,8 @@ from tools import binance_testnet_readonly as broker
 MAX_ORDERS = 64
 MAX_TRADES = 4096
 MAX_OPENING_LOTS = 4096
+MAX_FUNDING_EVENTS = 1024
+FUNDING_ID = re.compile(r"[A-Za-z0-9_-]{1,96}\Z")
 FILENAME = re.compile(r"[A-Za-z0-9_-]{1,100}\.json\Z")
 REPORT_FIELDS = {
     "version",
@@ -296,10 +298,56 @@ def opening_inventory(value, account_ref, initial, first_ms):
     return lots, cost
 
 
-def replay(orders, account_ref, *, opening=None):
+def funding_events(value, account_ref):
+    """Validate declared USDT cash movements; do not infer missing movements."""
+    if value is None:
+        return []
+    require(
+        isinstance(value, dict)
+        and set(value) == {"version", "mode", "account_ref", "events"}
+        and type(value["version"]) is int
+        and value["version"] == 1
+        and value["mode"] == "operator_asserted_usdt_cash_flows",
+        "invalid_funding_evidence",
+    )
+    require(value["account_ref"] == account_ref, "funding_account_mismatch")
+    rows = broker.object_list(value["events"], MAX_FUNDING_EVENTS)
+    require(bool(rows), "empty_funding_events")
+    previous_ms = 0
+    seen = set()
+    for index, row in enumerate(rows, 1):
+        require(
+            set(row) == {"sequence", "event_id", "time_ms", "kind", "amount_usdt"},
+            "invalid_funding_event",
+        )
+        require(broker.integer(row["sequence"], 1) == index, "funding_event_sequence")
+        identifier = row["event_id"]
+        require(
+            isinstance(identifier, str) and FUNDING_ID.fullmatch(identifier),
+            "invalid_funding_event_id",
+        )
+        require(identifier not in seen, "duplicate_funding_event")
+        seen.add(identifier)
+        stamp = broker.integer(row["time_ms"], 1)
+        require(stamp >= previous_ms, "funding_time_regressed")
+        previous_ms = stamp
+        broker.enum(row["kind"], ("deposit", "withdrawal"))
+        require(
+            broker.amount(row["amount_usdt"], positive=True) == row["amount_usdt"],
+            "noncanonical_funding_amount",
+        )
+    return rows
+
+
+def replay(orders, account_ref, *, opening=None, funding=None):
     """FIFO accounting for a restricted closed set of balance-matched orders."""
     broker.digest(account_ref)
     require(isinstance(orders, list) and 1 <= len(orders) <= MAX_ORDERS, "invalid_order_count")
+    events = funding_events(funding, account_ref)
+    pending = deque(events)
+    deposited = Fraction(0)
+    withdrawn = Fraction(0)
+    movements = []
     initial = nonzero(orders[0]["before"])
     cash = initial.get("USDT", Fraction(0))
     require(cash >= 0, "invalid_opening_cash")
@@ -329,6 +377,25 @@ def replay(orders, account_ref, *, opening=None):
             previous_end is None or item["baseline_started_ms"] >= previous_end,
             "overlapping_or_reordered_orders",
         )
+        # A movement must be strictly between two retained observation intervals.
+        # Never assign an unexplained trade-time balance change to funding.
+        while pending and pending[0]["time_ms"] <= item["baseline_started_ms"]:
+            event = pending.popleft()
+            require(
+                previous_end is not None
+                and previous_end < event["time_ms"] < item["baseline_started_ms"],
+                "funding_outside_observation_gap",
+            )
+            amount = Fraction(event["amount_usdt"])
+            if event["kind"] == "deposit":
+                cash += amount
+                deposited += amount
+            else:
+                require(amount <= cash, "funding_withdrawal_exceeds_cash")
+                cash -= amount
+                withdrawn += amount
+            previous = nonzero({**previous, "USDT": cash})
+            movements.append({**event, "before_order_client_id": item["terms"]["client_id"]})
         require(nonzero(item["before"]) == previous, "balance_chain_discontinuity")
         terms, observed = item["terms"], item["order"]
         asset = terms["base"]
@@ -395,6 +462,8 @@ def replay(orders, account_ref, *, opening=None):
                 "fifo_realized_pnl_usdt": exact(order_pnl),
             }
         )
+    require(not pending, "funding_outside_observation_gap")
+    net_funding = deposited - withdrawn
     positions = []
     for asset, entries in sorted(lots.items()):
         if not entries:
@@ -406,7 +475,7 @@ def replay(orders, account_ref, *, opening=None):
         (qty * basis for entries in lots.values() for qty, basis in entries), Fraction(0)
     )
     require(
-        cash + remaining_cost - initial_basis == realized,
+        cash + remaining_cost - initial_basis - net_funding == realized,
         "cash_cost_pnl_identity_mismatch",
     )
     return {
@@ -429,6 +498,12 @@ def replay(orders, account_ref, *, opening=None):
             asset: exact(value) for asset, value in sorted(third_asset_fee_cost.items())
         },
         "ending_cash_usdt": exact(cash),
+        "funding_event_count": len(movements),
+        "funding_events": movements,
+        "deposited_usdt": exact(deposited),
+        "withdrawn_usdt": exact(withdrawn),
+        "net_funding_usdt": exact(net_funding),
+        "asserted_cash_flows_match_observed_gaps": funding is not None,
         "fifo_realized_pnl_usdt": exact(realized),
         "remaining_cost_usdt": exact(remaining_cost),
         "fees_by_asset": {asset: exact(value) for asset, value in sorted(fees.items())},
@@ -458,22 +533,24 @@ def read_manifest(path, sha):
     fields = {"version", "mode", "account_ref", "orders"}
     require(
         type(manifest["version"]) is int
-        and manifest["version"] in (1, 2)
+        and manifest["version"] in (1, 2, 3)
         and manifest["mode"] == "offline_spot_fifo_manifest",
         "invalid_fifo_manifest",
     )
-    extended = manifest["version"] == 2
-    require(
-        set(manifest) == (fields | {"opening"} if extended else fields),
-        "invalid_fifo_manifest",
-    )
+    extended = manifest["version"] >= 2
+    with_funding = manifest["version"] == 3
+    if extended:
+        fields.add("opening")
+    if with_funding:
+        fields.add("funding")
+    require(set(manifest) == fields, "invalid_fifo_manifest")
     account_ref = broker.digest(manifest["account_ref"])
     entries = broker.object_list(manifest["orders"], MAX_ORDERS)
     require(bool(entries), "empty_fifo_manifest")
     used = {path.name}
     opening = None
     opening_sha = None
-    if extended:
+    if extended and (not with_funding or manifest["opening"] is not None):
         ref = manifest["opening"]
         require(isinstance(ref, dict) and set(ref) == {"file", "sha256"}, "invalid_reference")
         name = ref["file"]
@@ -484,6 +561,19 @@ def read_manifest(path, sha):
         used.add(name)
         opening_sha = broker.digest(ref["sha256"])
         opening = pinned_json(path.parent / name, opening_sha)
+    funding = None
+    funding_sha = None
+    if with_funding:
+        ref = manifest["funding"]
+        require(isinstance(ref, dict) and set(ref) == {"file", "sha256"}, "invalid_reference")
+        name = ref["file"]
+        require(
+            isinstance(name, str) and FILENAME.fullmatch(name) and name not in used,
+            "unsafe_or_duplicate_file",
+        )
+        used.add(name)
+        funding_sha = broker.digest(ref["sha256"])
+        funding = pinned_json(path.parent / name, funding_sha)
     orders = []
     trade_count = 0
     for entry in entries:
@@ -526,9 +616,10 @@ def read_manifest(path, sha):
                 ack_sha=ack_sha,
             )
         )
-    result = replay(orders, account_ref, opening=opening)
+    result = replay(orders, account_ref, opening=opening, funding=funding)
     result["manifest_sha256"] = sha
     result["opening_sha256"] = opening_sha
+    result["funding_sha256"] = funding_sha
     return result
 
 
