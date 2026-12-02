@@ -248,7 +248,7 @@ def main(argv=None):
             Path(str(journal_path) + suffix) for suffix in ("", "-wal", "-shm", "-journal", ".STOP")
         }
         require(destination not in reserved, "output_path_conflict")
-        client = live.LiveSpotClient(
+        client = live.ReadOnlyEvidenceClient(
             os.environ.get("BINANCE_LIVE_API_KEY"), os.environ.get("BINANCE_LIVE_API_SECRET")
         )
         report = capture(
