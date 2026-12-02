@@ -221,7 +221,65 @@ def percent(value):
     return f"{sign}{whole}.{fraction:02d}%"
 
 
-def render(report):
+def performance_section(report, performance):
+    if performance is None:
+        return ""
+    require(
+        performance["mode"] == "offline_spot_pnl_review"
+        and performance["readonly_account_ref"] == report["account_ref"]
+        and performance["as_of_ms"] == report["as_of_ms"]
+        and performance["status"] == report["status"]
+        and performance["balance_quantities_match"] is True
+        and performance["valuation_pnl_identity_matches"] is True
+        and performance["operator_asserted_account_binding"] is True
+        and performance["same_broker_account_authenticated"] is False
+        and performance["actual_profit_verified"] is False
+        and performance["future_exit_costs_included"] is False
+        and performance["safe_to_submit"] is False
+        and performance["live_orders_enabled"] is False,
+        "unsafe_performance_report",
+    )
+    metrics = (
+        ("실현손익 (FIFO)", "fifo_realized_pnl_usdt", " USDT"),
+        ("미실현손익", "unrealized_pnl_usdt", " USDT"),
+        ("합계 손익", "total_pnl_usdt", " USDT"),
+        ("추정 누적 수익률", "indicative_total_return_pct", "%"),
+    )
+    cards = "".join(
+        f"<article><span>{escape(label)}</span><strong>"
+        f"{escape(performance[key]['display'])}{unit}</strong></article>"
+        for label, key, unit in metrics
+    )
+    rows = "".join(
+        "<tr>"
+        + f"<td>{escape(row['asset'])}</td>"
+        + "".join(
+            f"<td>{escape(row[key]['display'])}</td>"
+            for key in ("quantity", "cost_usdt", "estimated_value_usdt", "unrealized_pnl_usdt")
+        )
+        + "</tr>"
+        for row in performance["positions"]
+    )
+    fees = "".join(
+        f"<li>{escape(asset)}: {escape(value['display'])}</li>"
+        for asset, value in performance["fees_by_asset"].items()
+    )
+    return f"""<section><h2>거래 증빙 기반 손익 추정</h2>
+<p class="notice">FIFO 원장과 저장 계좌 수량 일치. 계좌 연결은 운영자 진술에 의존하며
+실제 이익, 전체 거래 이력, 외부 자금 흐름은 인증되지 않았습니다.
+미래 청산 비용 및 세금은 반영하지 않습니다.</p>
+<div class="grid">{cards}</div>
+<div class="scroll"><table><thead><tr><th>자산</th><th>보유 수량</th>
+<th>잔여 원가 (USDT)</th><th>추정 평가액 (USDT)</th><th>미실현손익 (USDT)</th>
+</tr></thead><tbody>{rows}</tbody></table></div>
+<h2>자산별 누적 수수료 (원 단위)</h2><ul>{fees or '<li>기록된 수수료 없음</li>'}</ul>
+<p>표시값은 최대 8자리까지 절삭했습니다. 파일의 해시 일치는 출처 인증을 뜻하지 않습니다.</p>
+<p>원장 목록 해시: <code>{escape(performance['manifest_sha256'])}</code></p>
+<p>계좌 관측 해시: <code>{escape(performance['capture_sha256'])}</code></p>
+</section>"""
+
+
+def render(report, *, performance=None):
     require(
         report["mode"] == "offline_live_spot_control_center"
         and report["review_recomputed"] is True
@@ -282,6 +340,7 @@ th:first-child,td:first-child{{text-align:left}}.scroll{{overflow-x:auto}}code{{
 <th>자산</th><th>가용</th><th>잠금</th><th>평가 가격 (USDT)</th><th>추정 평가액 (USDT)</th>
 </tr></thead><tbody>{rows}</tbody></table></div>
 <p>가격은 과거 체결 관측값이며 주문 가능 가격이 아닙니다. 표시 금액은 최대 8자리입니다.</p></section>
+{performance_section(report, performance)}
 <section><h2>전략 및 리스크</h2><p>전략 {escape(reviewed['signal']['strategy_id'])} ·
 신호 {escape(reviewed['signal']['side'])} · {decision}</p>
 <ul>{reasons or '<li>검토 기준 통과 · 주문 승인 아님</li>'}</ul></section>
