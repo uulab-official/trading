@@ -102,8 +102,32 @@ def value_portfolio(ledger, receipt, policy, audited, binding, *, manifest_sha, 
     )
     expected_cash = rational(ledger["ending_cash_usdt"])
     initial_cash = rational(ledger["initial_cash_usdt"])
+    opening_cost = rational(ledger["opening_inventory_cost_usdt"])
+    initial_basis = rational(ledger["initial_cost_basis_usdt"])
     realized = rational(ledger["fifo_realized_pnl_usdt"])
-    require(initial_cash > 0 and expected_cash >= 0, "invalid_cash")
+    require(
+        initial_cash >= 0
+        and expected_cash >= 0
+        and opening_cost >= 0
+        and initial_basis == initial_cash + opening_cost
+        and initial_basis > 0,
+        "invalid_initial_cost_basis",
+    )
+    origin = broker.enum(ledger["origin"], ("cash_only", "operator_supplied_opening_lots"))
+    require(ledger["opening_cost_basis_authenticated"] is False, "unsafe_opening_cost_flag")
+    if origin == "cash_only":
+        require(opening_cost == 0 and ledger["opening_sha256"] is None, "invalid_cash_only_origin")
+        require(
+            ledger["third_asset_fee_accounting"] == "unsupported"
+            and not ledger["third_asset_fee_cost_usdt"],
+            "unexpected_third_asset_fees",
+        )
+    else:
+        broker.digest(ledger["opening_sha256"])
+        require(
+            ledger["third_asset_fee_accounting"] == "fifo_carrying_cost_expense",
+            "unsupported_fee_accounting",
+        )
     expected = {"USDT": expected_cash}
     positions = []
     total_market = Fraction(0)
@@ -143,7 +167,7 @@ def value_portfolio(ledger, receipt, policy, audited, binding, *, manifest_sha, 
     unrealized = total_market - total_cost
     equity = expected_cash + total_market
     total = realized + unrealized
-    require(equity - initial_cash == total, "valuation_pnl_identity_mismatch")
+    require(equity - initial_basis == total, "valuation_pnl_identity_mismatch")
     return {
         "version": 1,
         "mode": "offline_spot_pnl_review",
@@ -155,13 +179,22 @@ def value_portfolio(ledger, receipt, policy, audited, binding, *, manifest_sha, 
         "manifest_sha256": manifest_sha,
         "capture_sha256": capture_sha,
         "initial_cash_usdt": fifo.exact(initial_cash),
+        "opening_inventory_cost_usdt": fifo.exact(opening_cost),
+        "initial_cost_basis_usdt": fifo.exact(initial_basis),
+        "origin": origin,
+        "opening_sha256": ledger["opening_sha256"],
+        "opening_cost_basis_authenticated": False,
+        "third_asset_fee_accounting": ledger["third_asset_fee_accounting"],
+        "third_asset_fee_cost_usdt": ledger["third_asset_fee_cost_usdt"],
         "ending_cash_usdt": fifo.exact(expected_cash),
         "estimated_equity_usdt": fifo.exact(equity),
         "remaining_cost_usdt": fifo.exact(total_cost),
         "fifo_realized_pnl_usdt": fifo.exact(realized),
         "unrealized_pnl_usdt": fifo.exact(unrealized),
         "total_pnl_usdt": fifo.exact(total),
-        "indicative_total_return_pct": fifo.exact(total * 100 / initial_cash),
+        "indicative_total_return_pct": fifo.exact(total * 100 / initial_basis),
+        "return_basis": "initial_cash" if origin == "cash_only" else "opening_cost_basis",
+        "period_return_verified": False,
         "positions": positions,
         "fees_by_asset": ledger["fees_by_asset"],
         "order_count": ledger["order_count"],
