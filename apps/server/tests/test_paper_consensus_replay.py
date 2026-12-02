@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 from test_binance_history_evidence import zip_day
 from test_paper_consensus_research import report
+
 from tools import paper_consensus_replay as replay
 
 C = replay.consensus
