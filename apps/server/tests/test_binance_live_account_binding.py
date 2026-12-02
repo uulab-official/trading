@@ -63,9 +63,10 @@ class Transport:
             assert url.query == ""
             return Response({"serverTime": NOW})
         unsigned, signature = url.query.rsplit("&signature=", 1)
-        assert signature == hmac.new(
-            self.secret.encode(), unsigned.encode(), hashlib.sha256
-        ).hexdigest()
+        assert (
+            signature
+            == hmac.new(self.secret.encode(), unsigned.encode(), hashlib.sha256).hexdigest()
+        )
         assert request.get_header("X-mbx-apikey") == self.key
         if url.path == "/sapi/v1/account/apiRestrictions":
             return Response(self.permissions)
