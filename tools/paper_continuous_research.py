@@ -22,6 +22,7 @@ from tools import paper_consensus_research as consensus
 
 MODE = "continuous_development_paper_comparison"
 MAX_REPORT = 8 * 1024 * 1024
+REFERENCE_ID = "fixed-entry-reference"
 
 
 def require(condition, reason):
@@ -336,7 +337,7 @@ def compare_profiles(profiles):
     return rows
 
 
-def summarize(report, envelope):
+def summarize(report, envelope, *, include_reference=False):
     require(
         report["mode"] == "offline_paper_continuous_research"
         and report["live_orders_enabled"] is False
@@ -368,8 +369,27 @@ def summarize(report, envelope):
     )
     marks = closing_marks(cfg)
     require(len(marks) == count, "wrong_mark_count")
+    reference = report.get("fixed_entry_reference")
+    require((reference is not None) is include_reference, "unexpected_reference_scope")
+    results = list(replay["results"])
+    if include_reference:
+        require(
+            reference["id"] == REFERENCE_ID
+            and all(row["id"].lower() != REFERENCE_ID for row in results)
+            and reference["buy_signals"] == 1
+            and reference["sell_signals"] == 0
+            and reference["realized_pnl_atoms"] == 0
+            and len(reference["attempts"]) <= 1,
+            "invalid_fixed_entry_reference",
+        )
+        for attempt in reference["attempts"]:
+            require(
+                attempt["side"] == "Buy" and attempt["signal_ms"] == start + consensus.STEP - 1,
+                "invalid_reference_signal",
+            )
+        results.append(reference)
     rows = []
-    for row in replay["results"]:
+    for row in results:
         metrics = consensus.metrics(row, row["id"])
         initial = row["initial_cash_atoms"]
         equity = row["final_equity_atoms"]
@@ -450,10 +470,57 @@ def summarize(report, envelope):
     return rows
 
 
+def reference_comparison(rows, reference, requested_lots):
+    """Same account and requested size; different holding/exposure durations."""
+    require(reference["id"] == REFERENCE_ID, "wrong_reference_id")
+    requested_lots = consensus.integer(requested_lots, 1)
+    lots = consensus.integer(reference["remaining_lots"], 0, requested_lots)
+    initial = consensus.integer(reference["initial_cash_atoms"], 1)
+    require(reference["fills"] == int(lots > 0), "wrong_reference_fill_count")
+    complete = lots == requested_lots
+    status = "full_fill" if complete else "partial_fill" if lots else "no_fill"
+    comparisons = []
+    for row in rows:
+        require(row["initial_cash_atoms"] == initial, "reference_cash_mismatch")
+        cash_delta = row["final_marked_equity_atoms"] - initial
+        delta = row["final_marked_equity_atoms"] - reference["final_marked_equity_atoms"]
+        comparisons.append(
+            {
+                "id": row["id"],
+                "marked_pnl_vs_cash_atoms": cash_delta,
+                "marked_return_vs_cash_bps": signed_bps(cash_delta, initial),
+                "marked_pnl_vs_reference_atoms": delta if complete else None,
+                "marked_return_vs_reference_bps": signed_bps(delta, initial) if complete else None,
+                "sampled_drawdown_delta_bps": (
+                    row["drawdown_bps"] - reference["drawdown_bps"] if complete else None
+                ),
+                "both_references_outperformed": complete and cash_delta > 0 and delta > 0,
+            }
+        )
+    return {
+        "method": "fixed_first_evaluation_close_entry_v1",
+        "reference_status": status,
+        "requested_lots": requested_lots,
+        "actual_reference_lots": lots,
+        "same_risk_and_execution_rules": True,
+        "equal_time_in_market": False,
+        "risk_adjusted_alpha_proven": False,
+        "selection_uses_reference": False,
+        "terminal_liquidation_performed": False,
+        "candidates": comparisons,
+    }
+
+
 def invoke(binary, envelope, path):
     study.publish(path, envelope)
     result = subprocess.run(
-        [str(binary), "paper-continuous-research", "--input", str(path)],
+        [
+            str(binary),
+            "paper-continuous-research",
+            "--input",
+            str(path),
+            "--include-fixed-entry-reference",
+        ],
         cwd=path.parent,
         env={},
         capture_output=True,
@@ -489,6 +556,7 @@ def run(binary, output, *, downloader=history.download_day, runner=invoke):
             "previously_observed_data": True,
             "selection_performed": False,
             "cost_profiles": consensus.COSTS,
+            "fixed_entry_reference": "fixed_first_evaluation_close_entry_v1",
             "template_sha256": template_sha,
             "binary_sha256": pinned,
         },
@@ -512,11 +580,16 @@ def run(binary, output, *, downloader=history.download_day, runner=invoke):
             require(suite.executable_digest(binary) == pinned, "research_binary_changed")
             envelope = continuous_input(development, name)
             report, content = runner(binary, envelope, root / f"{name}-input.json")
-            rows = summarize(report, envelope)
+            rows = summarize(report, envelope, include_reference=True)
+            candidates, reference = rows[:-1], rows[-1]
             history.write_new(output / f"{name}-continuous.json", content)
             profiles[name] = {
                 "report_sha256": history.sha256(content),
-                "results": rows,
+                "results": candidates,
+                "fixed_entry_reference": reference,
+                "reference_comparison": reference_comparison(
+                    candidates, reference, envelope["scenario"]["execution"]["buy_lots"]
+                ),
             }
         require(suite.executable_digest(binary) == pinned, "research_binary_changed")
         result = {

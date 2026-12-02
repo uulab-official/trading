@@ -1,0 +1,52 @@
+name: Fixed confirmed-channel paper research
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - apps/server/src/strategy/confirmed_channel.rs
+      - apps/server/tests/paper_confirmed_channel_test.rs
+      - tools/paper_consensus_research.py
+      - tools/paper_consensus_replay.py
+      - apps/server/tests/test_paper_consensus_replay.py
+      - .github/workflows/paper_confirmed_channel_research.yml
+
+permissions:
+  contents: read
+
+jobs:
+  confirmed-channel-paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v5.1.0
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6.3.0
+      with:
+        python-version: '3.11'
+    - name: Verify fixed research profiles
+      run: python -m unittest discover -s apps/server/tests -p test_paper_consensus_research.py -v
+    - name: Test and build locked Rust paper executable
+      run: |
+        rustup toolchain install 1.99.0 --profile minimal
+        cargo +1.99.0 test --locked --manifest-path apps/server/Cargo.toml --lib strategy::confirmed_channel::tests
+        cargo +1.99.0 test --locked --manifest-path apps/server/Cargo.toml --test paper_confirmed_channel_test
+        cargo +1.99.0 build --release --locked --manifest-path apps/server/Cargo.toml
+    - name: Evaluate fixed later public market history
+      run: |
+        python tools/paper_consensus_research.py --allow-public-download --confirmed-channel-study --binary apps/server/target/release/trading-server --output confirmed-channel-evidence
+        python -c 'import json; r=json.load(open("confirmed-channel-evidence/result.json")); assert r["experiment"] == "confirmed_channel_hourly" and r["development_bars"] == 1344 and r["candidate_profile_fold_evaluations"] == 96 and r["safe_to_submit"] is False and r["profitability_proven"] is False'
+    - name: Reproduce complete retained bundle offline
+      run: |
+        result_sha=$(sha256sum confirmed-channel-evidence/result.json | cut -d' ' -f1)
+        python tools/paper_consensus_replay.py --binary apps/server/target/release/trading-server --source confirmed-channel-evidence --expected-result-sha256 "$result_sha"
+    - name: Preserve research evidence
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: confirmed-channel-evidence-${{ github.run_attempt }}
+        path: confirmed-channel-evidence/
+        if-no-files-found: warn
+        retention-days: 14

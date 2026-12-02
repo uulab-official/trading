@@ -62,10 +62,9 @@ def synthetic_runner(_binary, command, args, _root):
     return value, replay.archive.canonical(value).encode("ascii")
 
 
-def qualifying_runner(*, blocked=False):
+def qualifying_runner(*, blocked=False, exp=C.HOURLY):
     """Synthetic engine fixture; explicitly exercise both reserved decisions."""
-    exp = C.HOURLY
-    chosen = C.CANDIDATES[0]["id"]
+    chosen = C.candidate_grid(exp)[0]["id"]
     start = H.midnight(exp.start) + exp.development_bars * exp.step
     end = start + exp.holdout_bars * exp.step - 1
 
@@ -88,6 +87,9 @@ def qualifying_runner(*, blocked=False):
             value.update(source, **digests)
             for fold in value["research"]["folds"]:
                 fold["training_candidates"][0]["id"] = candidate
+                if fold["test_result"] is not None:
+                    fold["selected_strategy"] = candidate
+                    fold["test_result"]["id"] = candidate
         elif command == "paper-holdout-plan":
             assert len(cfg["bars"]) == exp.development_bars
             assert candidate == chosen
@@ -110,6 +112,7 @@ def qualifying_runner(*, blocked=False):
             assert H.sha256(plan_path.read_bytes()) == plan_pin
             bps = -2 if blocked and cfg["execution"]["fee_bps"] == 20 else 2
             row = report([bps] * exp.folds, exp)["research"]["folds"][0]["test_result"]
+            row["id"] = candidate
             value = {
                 **source,
                 **digests,
@@ -204,6 +207,26 @@ class ReplayTests(unittest.TestCase):
 
 
 class ReservedReplayTests(unittest.TestCase):
+    def test_confirmation_profile_uses_its_own_candidate_grid_for_holdout(self):
+        exp = C.CONFIRMED_CHANNEL
+        engine = qualifying_runner(exp=exp)
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "confirmation"
+            result = C.run(
+                sys.executable,
+                source,
+                downloader=synthetic_download,
+                runner=engine,
+                experiment=exp,
+            )
+            self.assertEqual(result["selected_strategy"], "channel-control")
+            self.assertIn("confirmation_comparison", result)
+            pin = H.sha256((source / "result.json").read_bytes())
+            verified = replay.replay(sys.executable, source, pin, runner=engine)
+            self.assertEqual(verified["experiment"], exp.name)
+            self.assertEqual(verified["replayed_days"], 63)
+            self.assertFalse(verified["safe_to_submit"])
+
     def test_both_reserved_outcomes_reproduce_exactly(self):
         for blocked in (False, True):
             with self.subTest(blocked=blocked), tempfile.TemporaryDirectory() as temp:

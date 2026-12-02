@@ -8,6 +8,7 @@ on:
       - tools/paper_continuous_research.py
       - apps/server/tests/test_paper_continuous_research.py
       - apps/server/tests/paper_continuous_research_test.rs
+      - apps/server/src/core/paper_sim.rs
       - .github/workflows/paper_continuous_research.yml
 
 permissions:
@@ -34,7 +35,7 @@ jobs:
     - name: Run continuous paper comparison on previously examined public data
       run: |
         python tools/paper_continuous_research.py --allow-public-download --binary apps/server/target/release/trading-server --output continuous-paper-evidence
-        python -c 'import json; r=json.load(open("continuous-paper-evidence/result.json")); assert r["evaluation_bars"] == 1152 and r["selection_performed"] is False and r["safe_to_submit"] is False and len(r["profiles"]) == 2'
+        python -c 'import json; r=json.load(open("continuous-paper-evidence/result.json")); assert r["evaluation_bars"] == 1152 and r["selection_performed"] is False and r["safe_to_submit"] is False and len(r["profiles"]) == 2 and all(p["fixed_entry_reference"]["id"] == "fixed-entry-reference" and len(p["reference_comparison"]["candidates"]) == 6 for p in r["profiles"].values())'
     - name: Retain evidence
       if: always()
       uses: actions/upload-artifact@v7.0.2

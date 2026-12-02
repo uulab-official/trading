@@ -49,3 +49,54 @@ fn continuous_archive_can_exceed_short_replay_bound_but_remains_bounded() {
     input.scenario.bars.resize(paper_sim::MAX_CONTINUOUS_RESEARCH_BARS + 1, template);
     assert!(paper_sim::continuous_research(&input).is_err());
 }
+
+#[test]
+fn reference_is_separate_and_uses_same_delayed_partial_fill_rules() {
+    let input = fixture();
+    let ordinary = paper_sim::continuous_research(&input).unwrap();
+    assert!(ordinary.fixed_entry_reference.is_none());
+    let report = paper_sim::continuous_research_with_reference(&input).unwrap();
+    assert_eq!(report.replay, ordinary.replay);
+    let reference = report.fixed_entry_reference.unwrap();
+    assert_eq!(reference.id, "fixed-entry-reference");
+    assert_eq!(reference.buy_signals, 1);
+    assert_eq!(reference.sell_signals, 0);
+    assert_eq!(reference.attempts.len(), 1);
+    assert_eq!(reference.attempts[0].signal_ms, 239_999);
+    assert_eq!(reference.attempts[0].execution_ms, Some(240_000));
+    assert_eq!(reference.attempts[0].filled_lots, 3);
+    assert_eq!(reference.remaining_lots, 3);
+    assert_eq!(reference.final_cash_atoms, 9636);
+    assert_eq!(reference.final_equity_atoms, 9936);
+    assert_eq!(reference.fees_atoms, 4);
+    assert_eq!(reference.realized_pnl_atoms, 0);
+}
+
+#[test]
+fn reference_does_not_retry_a_failed_entry() {
+    let mut input = fixture();
+    input.scenario.bars[2].volume = "0".into();
+    let reference = paper_sim::continuous_research_with_reference(&input)
+        .unwrap().fixed_entry_reference.unwrap();
+    assert_eq!(reference.buy_signals, 1);
+    assert_eq!(reference.attempts.len(), 1);
+    assert_eq!(reference.fills, 0);
+    assert_eq!(reference.remaining_lots, 0);
+    assert_eq!(reference.final_equity_atoms, input.scenario.account.initial_cash);
+}
+
+#[test]
+fn reference_obeys_risk_and_refuses_a_reserved_id_collision() {
+    let mut input = fixture();
+    input.scenario.risk.max_asset_exposure_bps = 10;
+    let reference = paper_sim::continuous_research_with_reference(&input)
+        .unwrap().fixed_entry_reference.unwrap();
+    assert_eq!(reference.fills, 0);
+    assert_eq!(reference.remaining_lots, 0);
+    input.scenario.strategies[0].id = "FIXED-ENTRY-REFERENCE".into();
+    assert!(paper_sim::continuous_research_with_reference(&input).is_err());
+    // The reference is not a deserializable candidate in the ordinary grid.
+    assert!(serde_json::from_str::<paper_sim::StrategyKind>(
+        r#"{"kind":"fixed_entry_reference"}"#
+    ).is_err());
+}

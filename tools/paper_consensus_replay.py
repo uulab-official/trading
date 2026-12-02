@@ -24,15 +24,7 @@ MAX_RECEIPT = 16 * 1024
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_BUNDLE_BYTES = 256 * 1024 * 1024
 MAX_BUNDLE_ENTRIES = 5 * history.MAX_DAYS + 128
-PROFILES = {
-    profile.name: profile
-    for profile in (
-        consensus.HOURLY,
-        consensus.FOUR_HOUR,
-        consensus.MATCHED_BTC,
-        consensus.MATCHED_ETH,
-    )
-}
+PROFILES = {profile.name: profile for profile in consensus.EXPERIMENTS}
 
 
 def require(condition, reason):
@@ -229,7 +221,7 @@ def validate_decision(source, result, screen, exp):
         )
         return False
     require(
-        selected in [item["id"] for item in consensus.CANDIDATES]
+        selected in [item["id"] for item in consensus.candidate_grid(exp)]
         and screen["ranked_best"] == selected
         and set(plans) == set(consensus.COSTS)
         and set(result["holdout"]) == set(consensus.COSTS)
