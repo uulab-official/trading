@@ -21,6 +21,10 @@ from tools import spot_signal_risk_review as risk
 
 MAX_ASSETS = 16
 PUBLIC_HOST = "https://data-api.binance.vision"
+READONLY_PERMISSIONS = {**live.PERMISSIONS, "enableSpotAndMarginTrading": False}
+READONLY_ROUTES = frozenset(
+    ("/api/v3/time", "/api/v3/account", "/api/v3/openOrders", "/sapi/v1/account/apiRestrictions")
+)
 
 
 def require(condition, reason):
@@ -55,6 +59,14 @@ def baseline_check(value, account_ref, now):
     peak = risk.decimal_amount(value["peak_equity"], positive=True)
     require(peak >= day, "peak_below_day_start")
     return value
+
+
+class ReadOnlyClient(live.LiveSpotClient):
+    """Hard transport boundary: even inherited submit methods cannot issue POSTs."""
+
+    def _request(self, method, route, params=None):
+        require(method == "GET" and route in READONLY_ROUTES, "readonly_route_refused")
+        return super()._request(method, route, params)
 
 
 class PublicMarks:
@@ -102,6 +114,7 @@ def capture(client, marks, policy, baseline, *, account_ref, journal_path):
     require(not os.path.lexists(stop), "operator_stop")
     began = client.check_clock()
     baseline_check(baseline, account_ref, began)
+    require(client.permissions() == READONLY_PERMISSIONS, "readonly_permissions_required")
     max_age = policy["max_age_ms"]
 
     def clock():
@@ -129,6 +142,7 @@ def capture(client, marks, policy, baseline, *, account_ref, journal_path):
         prices.append(marks.mark(asset, now=clock, max_age_ms=max_age))
         clock()
     second = observe()
+    require(client.permissions() == READONLY_PERMISSIONS, "readonly_permissions_changed")
     finished = client.check_clock()
     require(finished >= began, "regressing_capture_clock")
     require(finished - began <= min(broker.MAX_CAPTURE_MS, max_age), "capture_budget")
@@ -157,6 +171,7 @@ def capture(client, marks, policy, baseline, *, account_ref, journal_path):
         "finished_ms": finished,
         "state": state,
         "account_reads_equal": True,
+        "readonly_key_permissions_checked": True,
         "all_symbol_open_orders_empty": True,
         "account_read_source": "signed_spot_account",
         "mark_source": "public_recent_trade_exchange_timestamp",
@@ -169,6 +184,40 @@ def capture(client, marks, policy, baseline, *, account_ref, journal_path):
     }
 
 
+def integrated_review(
+    client,
+    marks,
+    policy,
+    baseline,
+    *,
+    account_ref,
+    journal_path,
+    archive_path,
+    archive_head,
+    side,
+    quantity,
+    limit_price,
+):
+    # Inspect the archive before private account access, then re-read it afterwards.
+    window = risk.capture_window(archive_path, archive_head, policy, clock=client.clock)
+    receipt = capture(
+        client, marks, policy, baseline, account_ref=account_ref, journal_path=journal_path
+    )
+    current = risk.capture_window(archive_path, archive_head, policy, clock=client.clock)
+    require(current == window, "archive_changed_during_account_capture")
+    result = risk.review(
+        current,
+        policy,
+        receipt["state"],
+        side=side,
+        quantity=quantity,
+        limit_price=limit_price,
+        now=client.clock(),
+    )
+    receipt["review"] = result
+    return receipt
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allow-live-readonly", action="store_true", required=True)
@@ -176,8 +225,17 @@ def main(argv=None):
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ("policy-sha256", "baseline-sha256", "account-ref"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--archive", type=Path)
+    for name in ("archive-head", "side", "quantity", "limit-price"):
+        parser.add_argument("--" + name)
     args = parser.parse_args(argv)
     try:
+        review_args = (args.archive, args.archive_head, args.side, args.quantity, args.limit_price)
+        require(
+            all(value is None for value in review_args)
+            or all(value is not None for value in review_args),
+            "incomplete_integrated_review",
+        )
         target = broker.preflight_destination(args.output)
         journal = args.journal.resolve(strict=True)
         reserved = {
@@ -187,17 +245,33 @@ def main(argv=None):
         policy = risk.policy_check(risk.read_pinned(args.policy, args.policy_sha256))
         baseline = risk.read_pinned(args.baseline, args.baseline_sha256)
         baseline_check(baseline, args.account_ref, broker.now_ms())
-        client = live.LiveSpotClient(
-            os.environ.get("BINANCE_LIVE_API_KEY"), os.environ.get("BINANCE_LIVE_API_SECRET")
+        client = ReadOnlyClient(
+            os.environ.get("BINANCE_LIVE_READONLY_API_KEY"),
+            os.environ.get("BINANCE_LIVE_READONLY_API_SECRET"),
         )
-        receipt = capture(
-            client,
-            PublicMarks(),
-            policy,
-            baseline,
-            account_ref=args.account_ref,
-            journal_path=args.journal,
-        )
+        if args.archive is None:
+            receipt = capture(
+                client,
+                PublicMarks(),
+                policy,
+                baseline,
+                account_ref=args.account_ref,
+                journal_path=args.journal,
+            )
+        else:
+            receipt = integrated_review(
+                client,
+                PublicMarks(),
+                policy,
+                baseline,
+                account_ref=args.account_ref,
+                journal_path=args.journal,
+                archive_path=args.archive,
+                archive_head=args.archive_head,
+                side=args.side,
+                quantity=args.quantity,
+                limit_price=args.limit_price,
+            )
         receipt["policy_sha256"] = args.policy_sha256
         receipt["baseline_sha256"] = args.baseline_sha256
         digest = broker.publish(target, receipt)
@@ -206,11 +280,12 @@ def main(argv=None):
                 {
                     "capture_sha256": digest,
                     "asset_count": len(receipt["state"]["marks"]),
+                    "decision": receipt.get("review", {}).get("decision"),
                     "safe_to_submit": False,
                 }
             ).decode("ascii")
         )
-        return 0
+        return 3 if receipt.get("review", {}).get("decision") == "blocked" else 0
     except KeyboardInterrupt:
         return 130
     except Exception:
