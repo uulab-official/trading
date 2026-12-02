@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools import binance_live_balance_review as balance
 from tools import binance_live_spot_draft as live
 from tools import binance_testnet_readonly as broker
 
@@ -111,12 +112,20 @@ def capture(
     journal_path,
     ack_path=None,
     ack_sha256=None,
+    baseline_path=None,
+    baseline_sha256=None,
 ):
     """Match terminal order and fills twice, without altering the local intent."""
     plan = live.read_plan(plan_path, plan_sha256)
     terms = plan["terms"]
     require((ack_path is None) == (ack_sha256 is None), "incomplete_ack_reference")
     ack = None if ack_path is None else read_ack(ack_path, ack_sha256, plan, plan_sha256)
+    require((baseline_path is None) == (baseline_sha256 is None), "incomplete_baseline_reference")
+    baseline = (
+        None
+        if baseline_path is None
+        else balance.read_baseline(baseline_path, baseline_sha256, plan, plan_sha256)
+    )
     info = Path(journal_path).lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe_journal")
     journal = live.order.OrderIntentJournal.open_existing_readonly(journal_path)
@@ -145,6 +154,9 @@ def capture(
         require(account["account_ref"] == plan["account_ref"], "account_binding_mismatch")
         budget()
         observed = client.query_order(terms)
+        if baseline is not None:
+            require(client._request("GET", "/api/v3/openOrders") == [], "existing_open_orders")
+            budget()
         require(observed["status"] in TERMINAL, "order_not_terminal")
         require(
             plan["created_ms"] - broker.MAX_CLOCK_SKEW_MS
@@ -178,8 +190,17 @@ def capture(
             read_ack(ack_path, ack_sha256, plan, plan_sha256) == ack,
             "ack_changed_during_capture",
         )
-    _, observed, trades = second
+    account, observed, trades = second
     result = totals(terms, observed, trades)
+    comparison = None
+    if baseline is not None:
+        require(
+            balance.read_baseline(baseline_path, baseline_sha256, plan, plan_sha256) == baseline,
+            "baseline_changed_during_capture",
+        )
+        comparison = balance.compare(
+            baseline, account, observed, result["net_asset_deltas"], observed_ms=finished
+        )
     return {
         "version": 1,
         "mode": "draft_live_spot_terminal_trade_evidence",
@@ -195,6 +216,8 @@ def capture(
         "totals": result,
         "order_trade_totals_match": True,
         "account_reads_equal": True,
+        "baseline_sha256": baseline_sha256,
+        "balance_comparison": comparison,
         "balance_deltas_independently_reconciled": False,
         "full_ledger_reconciled": False,
         "journal_updated": False,
@@ -212,6 +235,8 @@ def main(argv=None):
     parser.add_argument("--journal", type=Path, required=True)
     parser.add_argument("--ack", type=Path)
     parser.add_argument("--ack-sha256")
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--baseline-sha256")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
@@ -231,6 +256,8 @@ def main(argv=None):
             journal_path=args.journal,
             ack_path=args.ack,
             ack_sha256=args.ack_sha256,
+            baseline_path=args.baseline,
+            baseline_sha256=args.baseline_sha256,
         )
         digest = broker.publish(destination, report)
         print(
@@ -239,11 +266,19 @@ def main(argv=None):
                     "evidence_sha256": digest,
                     "order_trade_totals_match": True,
                     "trade_count": report["trade_count"],
+                    "observed_balance_deltas_match": (
+                        None
+                        if report["balance_comparison"] is None
+                        else report["balance_comparison"]["observed_balance_deltas_match"]
+                    ),
                     "full_ledger_reconciled": False,
                     "safe_to_submit": False,
                 }
             ).decode("ascii")
         )
+        comparison = report["balance_comparison"]
+        if comparison is not None and not comparison["observed_balance_deltas_match"]:
+            return 3
         return 0
     except KeyboardInterrupt:
         return 130
