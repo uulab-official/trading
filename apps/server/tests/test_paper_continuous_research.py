@@ -16,9 +16,7 @@ C = continuous.consensus
 def fixture():
     cfg = C.template()
     start = continuous.history.midnight(C.START)
-    cfg["bars"] = [
-        {"open_ms": start + i * C.STEP, "close": "1.50"} for i in range(C.DEV_BARS)
-    ]
+    cfg["bars"] = [{"open_ms": start + i * C.STEP, "close": "1.50"} for i in range(C.DEV_BARS)]
     original = {
         "version": 1,
         "source": continuous.history.SOURCE,
