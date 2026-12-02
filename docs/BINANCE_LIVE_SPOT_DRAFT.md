@@ -87,3 +87,31 @@ and the full lifecycle remain unverified.
 
 API reference:
 https://developers.binance.com/docs/binance-spot-api-docs/rest-api/account-endpoints
+
+
+## Pre-order and post-order balance comparison
+
+Before any separately approved order, the read-only
+`tools/binance_live_balance_review.py` command can capture two equal
+account observations tied to the digest-pinned plan and the empty local
+journal. All-symbol open orders must be empty. The baseline records the
+nonzero free and locked balances and a bounded observation interval.
+Keep its digest independently; the file contains private account data.
+
+The existing terminal evidence CLI accepts optional `--baseline` and
+`--baseline-sha256` together. A successful capture checks the baseline
+identity, digest, time ordering and account update timestamp, requires no
+visible open orders during the terminal observations, and compares all
+asset totals (free plus locked) against the exact order-scoped movements.
+Unexpected movements in unrelated assets and mismatched commissions are
+visible. A consistent report with differing balances returns exit code 3;
+invalid or unverified evidence returns 2. With no baseline the comparison
+is explicitly null. Neither exit 0 nor a matching comparison proves
+complete ledger reconciliation, excludes other offsetting account events,
+or authorizes another order. The journal remains uncertain and unmodified.
+This conservative comparison may refuse a no-fill terminal order when a
+post-order account update cannot be independently established.
+
+The new regression cases use synthetic before/after balances, demonstrate
+an exact match and an unrelated asset discrepancy, and refuse a bad digest,
+incorrect temporal ordering or a baseline created after submission.
