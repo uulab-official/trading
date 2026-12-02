@@ -113,16 +113,21 @@ class LiveSpotClient:
         )
         return after
 
-    def account(self):
+    def _account_with_uid(self):
+        """Keep the raw exchange identity in memory for local cross-key review only."""
         raw = self._request("GET", "/api/v3/account")
         account = broker.normalize_account(raw, self.secret, self.clock())
+        uid = broker.integer(raw["uid"], 1)
         # Domain separation: a Testnet account reference cannot approve a live order.
         account["account_ref"] = hmac.new(
             self.secret.encode("ascii"),
-            f"live-spot-account-v1:{raw['uid']}".encode("ascii"),
+            f"live-spot-account-v1:{uid}".encode("ascii"),
             hashlib.sha256,
         ).hexdigest()
-        return account
+        return uid, account
+
+    def account(self):
+        return self._account_with_uid()[1]
 
     def permissions(self):
         raw = self._request("GET", "/sapi/v1/account/apiRestrictions")
