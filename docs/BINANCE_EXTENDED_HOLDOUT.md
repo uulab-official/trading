@@ -109,6 +109,16 @@ python tools/paper_cost_comparison.py \
   --expected-stress-sha256 "$STRESS_SHA256"
 ```
 
+Keep both original output directories, including each `suite-plan.json` and
+`window-1/summary.json` through `window-3/summary.json`. The CLI verifies
+these retained files against the digest-pinned suite summary by default.
+It independently reconstructs the complete research review (including the
+global refusal reasons and unique plan checks), and also compares each
+retained window with its receipt and the fixed suite plan. Missing or
+changed files are refused. Use `--summary-only` only for older exports
+without the original directories; the report explicitly labels this
+weaker diagnostic as not having verified the retained files.
+
 The comparison requires matching historical window dates, durations, public-data
 manifest digests, engine binary and review policy. The stress fee and slippage
 must be exactly twice their baseline counterparts. Each window's published
@@ -126,8 +136,10 @@ Exit codes: 0 = diagnostic only, eligible for further independent review;
 Both profiles must pass their existing research review, retain the same
 candidate in every matched window and show active, positive stress holdouts.
 No outcome authorizes live orders or automatic strategy promotion. File hashes
-pin summary bytes, not authenticated source data or historical trading rules;
-the underlying research artifacts still require independent review.
+pin the suite, its plan and window-summary bytes, not authenticated source
+data or historical trading rules. Raw candles, individual executions and
+underlying market-data manifests are not re-audited by this command; they
+still require independent review.
 
 The matching and refusal regressions are included in
 `apps/server/tests/test_binance_public_research_suite.py` and therefore the
