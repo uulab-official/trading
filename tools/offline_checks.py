@@ -127,7 +127,17 @@ def main():
     ):
         suite = unittest.TestSuite()
         for directory, pattern in checks:
-            suite.addTests(unittest.TestLoader().discover(str(ROOT / directory), pattern=pattern))
+            loader = unittest.TestLoader()
+            discovered = loader.discover(str(ROOT / directory), pattern=pattern)
+            if loader.errors or discovered.countTestCases() == 0:
+                print(
+                    f"Offline discovery failed: {directory}/{pattern}",
+                    file=sys.stderr,
+                )
+                for error in loader.errors:
+                    print(error, file=sys.stderr)
+                return 1
+            suite.addTests(discovered)
         result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
 
