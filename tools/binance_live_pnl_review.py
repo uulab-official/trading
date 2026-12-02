@@ -130,8 +130,7 @@ def value_portfolio(ledger, receipt, policy, audited, binding, *, manifest_sha, 
             }
         )
     observed_balances = {
-        row["asset"]: Fraction(row["free"]) + Fraction(row["locked"])
-        for row in state["balances"]
+        row["asset"]: Fraction(row["free"]) + Fraction(row["locked"]) for row in state["balances"]
     }
     require(
         fifo.nonzero(expected) == fifo.nonzero(observed_balances),
