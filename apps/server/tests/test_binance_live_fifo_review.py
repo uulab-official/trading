@@ -515,6 +515,42 @@ class FIFOReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(broker.Refused, "funding_outside_observation_gap"):
             fifo.replay(rows, ACCOUNT, funding=funding)
 
+    def test_funding_with_opening_inventory_and_third_asset_fees(self):
+        opening = self.opening_fixture()
+        self.fixtures[1] = fixture(
+            2,
+            "SELL",
+            "1.5",
+            "30",
+            "0.2",
+            "BNB",
+            {"USDT": "100", "BTC": "3", "BNB": "0.9"},
+            {"USDT": "145", "BTC": "1.5", "BNB": "0.7"},
+        )
+        funding = {
+            "version": 1,
+            "mode": "operator_asserted_usdt_cash_flows",
+            "account_ref": ACCOUNT,
+            "events": [
+                {
+                    "sequence": 1,
+                    "event_id": "funding-1",
+                    "time_ms": NOW + 13_000,
+                    "kind": "deposit",
+                    "amount_usdt": "20",
+                }
+            ],
+        }
+        manifest, path, sha = self.save_manifest(opening=opening, funding=funding)
+        result = fifo.read_manifest(path, sha)
+        self.assertEqual(result["opening_sha256"], manifest["opening"]["sha256"])
+        self.assertEqual(result["funding_sha256"], manifest["funding"]["sha256"])
+        self.assertEqual(result["ending_cash_usdt"], fifo.exact(145))
+        self.assertEqual(result["initial_cost_basis_usdt"], fifo.exact(160))
+        self.assertEqual(result["remaining_cost_usdt"], fifo.exact(54))
+        self.assertEqual(result["net_funding_usdt"], fifo.exact(20))
+        self.assertEqual(result["fifo_realized_pnl_usdt"], fifo.exact(19))
+
     def test_manifest_v3_requires_pinned_funding_file(self):
         funding = self.funding_fixture()
         manifest, path, sha = self.save_manifest(funding=funding)
