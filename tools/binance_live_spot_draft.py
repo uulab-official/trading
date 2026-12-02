@@ -251,6 +251,18 @@ class LiveSpotClient:
         return rows
 
 
+class ReadOnlyEvidenceClient(LiveSpotClient):
+    """GET-only account and execution observations, even with a trading-enabled key.
+
+    Preserves the original key-derived account reference for retained plans.
+    This is a transport restriction, not a replacement for key permissions.
+    """
+
+    def _request(self, method, route, params=None):
+        require(method == "GET", "readonly_evidence_route_refused")
+        return super()._request(method, route, params)
+
+
 def prepare(client, terms, account_ref, output):
     destination = broker.preflight_destination(output)
     terms = order.normalize_terms(terms)
@@ -385,7 +397,10 @@ def main(argv=None):
     query.add_argument("--plan-sha256", required=True)
     args = parser.parse_args(argv)
     try:
-        client = LiveSpotClient(
+        client_type = (
+            ReadOnlyEvidenceClient if args.command in ("account", "query") else LiveSpotClient
+        )
+        client = client_type(
             os.environ.get("BINANCE_LIVE_API_KEY"), os.environ.get("BINANCE_LIVE_API_SECRET")
         )
         if args.command == "account":
