@@ -77,6 +77,7 @@ def main():
         ("apps/server/tests", "test_binance_live_spot_draft.py"),
         ("apps/server/tests", "test_spot_signal_risk_review.py"),
         ("apps/server/tests", "test_binance_live_risk_snapshot.py"),
+        ("apps/server/tests", "test_binance_live_fifo_review.py"),
         ("apps/server/tests", "test_binance_testnet_order_evidence.py"),
         ("apps/server/tests", "test_binance_testnet_terminal_review.py"),
         ("apps/server/tests", "test_binance_testnet_combined_review.py"),
