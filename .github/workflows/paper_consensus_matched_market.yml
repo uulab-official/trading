@@ -8,6 +8,8 @@ on:
       - tools/paper_consensus_research.py
       - tools/binance_public_research_trial.py
       - apps/server/tests/test_paper_consensus_research.py
+      - tools/paper_consensus_replay.py
+      - apps/server/tests/test_paper_consensus_replay.py
       - .github/workflows/paper_consensus_matched_market.yml
 
 permissions:
@@ -30,6 +32,8 @@ jobs:
         python-version: '3.11'
     - name: Offline profile regressions
       run: python -m unittest discover -s apps/server/tests -p test_paper_consensus_research.py -v
+    - name: Test offline replay
+      run: python -m unittest discover -s apps/server/tests -p test_paper_consensus_replay.py -v
     - name: Build locked paper executable
       run: |
         rustup toolchain install 1.99.0 --profile minimal
@@ -40,7 +44,11 @@ jobs:
       run: |
         python tools/paper_consensus_research.py --allow-public-download --matched-market "$MARKET" --binary apps/server/target/release/trading-server --output matched-market-evidence
         python -c 'import json, os; r=json.load(open("matched-market-evidence/result.json")); assert r["symbol"] == os.environ["MARKET"] and r["development_bars"] == 1344 and r["candidate_profile_fold_evaluations"] == 288 and r["safe_to_submit"] is False and r["profitability_proven"] is False'
-    - name: Preserve derived evidence
+    - name: Recreate research from retained bytes only
+      run: |
+        result_sha=$(sha256sum matched-market-evidence/result.json | cut -d' ' -f1)
+        python tools/paper_consensus_replay.py --binary apps/server/target/release/trading-server --source matched-market-evidence --expected-result-sha256 "$result_sha"
+    - name: Preserve reproducible evidence
       if: always()
       uses: actions/upload-artifact@v7.0.2
       with:

@@ -572,7 +572,9 @@ def run(
 
     with tempfile.TemporaryDirectory(prefix="dual-cost-paper-study-") as tmp:
         root = Path(tmp)
-        raw = root / "raw"
+        # Preserve the verified compressed source days and checksum receipts
+        # so this experiment can be replayed without another network request.
+        raw = output / "public-history"
         raw.mkdir(mode=0o700)
         days = [
             study.collect_day(
@@ -772,7 +774,16 @@ def run(
                 ),
             )
         require(suite.executable_digest(binary) == pinned, "research_binary_changed")
-        study.publish(output / "result.json", result)
+        result["retained_public_history"] = True
+        result["receipt_sha256"] = {
+            day["date"]: history.sha256(
+                history.read_regular(receipts / f"{day['date']}.json", 16 * 1024)
+            )
+            for day in days
+        }
+        result_sha = study.publish(output / "result.json", result)
+        print(f"Result SHA-256: {result_sha}", flush=True)
+        history.sync_directory(raw)
         history.sync_directory(receipts)
         history.sync_directory(output)
         history.sync_directory(output.parent)
