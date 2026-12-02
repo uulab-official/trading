@@ -115,9 +115,7 @@ HOURLY = Experiment(
     "original_hourly", "1h", START, DEV_DAYS, HOLDOUT_DAYS, WARMUP, TRAIN, TEST, FOLDS, 6
 )
 FOUR_HOUR = Experiment("later_four_hour", "4h", date(2025, 10, 16), 112, 14, 48, 120, 24, 21, 7)
-MATCHED_BTC = Experiment(
-    "matched_btc_hourly", "1h", date(2026, 2, 19), 56, 7, 48, 144, 48, 24, 6
-)
+MATCHED_BTC = Experiment("matched_btc_hourly", "1h", date(2026, 2, 19), 56, 7, 48, 144, 48, 24, 6)
 MATCHED_ETH = Experiment(
     "matched_eth_hourly",
     "1h",
