@@ -134,6 +134,8 @@ def assess(report, candidate):
         "wrong_fold_configuration",
     )
     returns = []
+    fold_fills = []
+    fold_fees = []
     active = positive = raw_positive = evaluated = fills = worst = halts = 0
     for i, fold in enumerate(research["folds"]):
         first = history.midnight(START) + (WARMUP + TRAIN + i * TEST) * STEP
@@ -154,6 +156,8 @@ def assess(report, candidate):
         if chosen is None:
             require(result is None, "skipped_fold_has_result")
             returns.append(None)
+            fold_fills.append(None)
+            fold_fees.append(None)
             continue
         row = metrics(result, candidate)
         evaluated += 1
@@ -164,6 +168,8 @@ def assess(report, candidate):
         worst = max(worst, row["drawdown_bps"])
         halts += int(row["buys_halted"])
         returns.append(row["return_bps"])
+        fold_fills.append(row["fills"])
+        fold_fees.append(row["fees_atoms"])
     # Rust counts positive exact equity changes; rounded zero bps is not a
     # positive score for our more conservative screen.
     scores = [0 if value is None else value for value in returns]
@@ -202,8 +208,97 @@ def assess(report, candidate):
         "fills": fills,
         "risk_halted_folds": halts,
         "fold_returns_bps": returns,
+        "fold_fills": fold_fills,
+        "fold_fees_atoms": fold_fees,
         "compounded_return_computed": False,
     }
+
+
+def development_context(envelope):
+    """Retrospective context only; never an input to candidate selection."""
+    bars = envelope["scenario"]["bars"]
+    require(len(bars) == DEV_BARS, "wrong_development_count")
+    rows = []
+    for i in range(FOLDS):
+        offset = WARMUP + TRAIN + i * TEST
+        start = history.midnight(START) + offset * STEP
+        context = study.holdout_price_context(
+            {"scenario": {"bars": bars[offset : offset + TEST]}}, start, TEST
+        )
+        rows.append({"fold": i + 1, **context})
+    return rows
+
+
+def paired_diagnostics(profiles, context):
+    """Compare matching test windows without claiming a causal fee decomposition."""
+    require(set(profiles) == set(COSTS) and len(context) == FOLDS, "wrong_paired_scope")
+    baseline, stress = (profiles[name] for name in ("baseline", "stress"))
+    groups = {
+        regime: {
+            "folds": 0,
+            "both_evaluated": 0,
+            "baseline_score_sum_bps": 0,
+            "stress_score_sum_bps": 0,
+            "baseline_active_folds": 0,
+            "stress_active_folds": 0,
+        }
+        for regime in ("rising", "falling", "range")
+    }
+    result = {
+        "both_evaluated": 0,
+        "baseline_only_evaluated": 0,
+        "stress_only_evaluated": 0,
+        "neither_evaluated": 0,
+        "stress_minus_baseline_paired_sum_bps": 0,
+        "positive_baseline_to_nonpositive_stress_folds": 0,
+        "different_fill_count_paired_folds": 0,
+        "paired_baseline_fees_atoms": 0,
+        "paired_stress_fees_atoms": 0,
+        "quote_scale": study.TEMPLATE["quote_scale"],
+        "retrospective_context_only": True,
+        "same_execution_path_proven": False,
+        "causal_cost_attribution_proven": False,
+        "compounded_return_computed": False,
+        "regimes": groups,
+    }
+    for profile in profiles.values():
+        for field in ("fold_returns_bps", "fold_fills", "fold_fees_atoms"):
+            require(len(profile[field]) == FOLDS, "wrong_paired_count")
+    for i, row in enumerate(context):
+        require(row["fold"] == i + 1 and row["regime"] in groups, "wrong_context_scope")
+        group = groups[row["regime"]]
+        group["folds"] += 1
+        returns = [p["fold_returns_bps"][i] for p in (baseline, stress)]
+        fills = [p["fold_fills"][i] for p in (baseline, stress)]
+        fees = [p["fold_fees_atoms"][i] for p in (baseline, stress)]
+        for value, filled, fee in zip(returns, fills, fees):
+            if value is None:
+                require(filled is None and fee is None, "unexpected_skipped_cost")
+            else:
+                integer(value)
+                integer(filled, 0)
+                integer(fee, 0)
+        left, right = returns
+        group["baseline_score_sum_bps"] += 0 if left is None else left
+        group["stress_score_sum_bps"] += 0 if right is None else right
+        group["baseline_active_folds"] += int(bool(fills[0]))
+        group["stress_active_folds"] += int(bool(fills[1]))
+        if left is None or right is None:
+            if left is None and right is None:
+                result["neither_evaluated"] += 1
+            elif right is None:
+                result["baseline_only_evaluated"] += 1
+            else:
+                result["stress_only_evaluated"] += 1
+            continue
+        result["both_evaluated"] += 1
+        group["both_evaluated"] += 1
+        result["stress_minus_baseline_paired_sum_bps"] += right - left
+        result["positive_baseline_to_nonpositive_stress_folds"] += int(left > 0 >= right)
+        result["different_fill_count_paired_folds"] += int(fills[0] != fills[1])
+        result["paired_baseline_fees_atoms"] += fees[0]
+        result["paired_stress_fees_atoms"] += fees[1]
+    return result
 
 
 def select(diagnostics):
@@ -266,8 +361,12 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
     history.sync_directory(output)
     print(f"Fixed experiment SHA-256: {experiment_sha}", flush=True)
     selection = [
-        "--train-bars", str(TRAIN), "--min-train-fills", "1",
-        "--max-train-drawdown-bps", str(POLICY["max_drawdown_bps"]),
+        "--train-bars",
+        str(TRAIN),
+        "--min-train-fills",
+        "1",
+        "--max-train-drawdown-bps",
+        str(POLICY["max_drawdown_bps"]),
     ]
 
     def invoke(command, envelope, args, label, root):
@@ -292,6 +391,8 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
             output, raw, days, "development", start=START, template=cfg
         )
         require(len(development["scenario"]["bars"]) == DEV_BARS, "wrong_development_count")
+        context = development_context(development)
+        context_sha = study.publish(output / "development-market-context.json", context)
         diagnostics = []
         for candidate in CANDIDATES:
             profiles = {}
@@ -305,7 +406,13 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
                     root,
                 )
                 profiles[profile] = {**assess(walk, candidate["id"]), "report_sha256": sha}
-            diagnostics.append({"id": candidate["id"], "profiles": profiles})
+            diagnostics.append(
+                {
+                    "id": candidate["id"],
+                    "profiles": profiles,
+                    "paired_diagnostics": paired_diagnostics(profiles, context),
+                }
+            )
         best = select(diagnostics)
         plans = {}
         if best is not None:
@@ -337,6 +444,7 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
             "version": 1,
             "experiment_sha256": experiment_sha,
             "development_manifest_sha256": dev_sha,
+            "development_market_context_sha256": context_sha,
             "development_bars": DEV_BARS,
             "cash_reference_return_bps": 0,
             "candidates": diagnostics,
@@ -364,8 +472,11 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
             for i in range(DEV_DAYS, DEV_DAYS + HOLDOUT_DAYS):
                 days.append(
                     study.collect_day(
-                        START + timedelta(days=i), raw, receipts,
-                        downloader=downloader, cross_check=True,
+                        START + timedelta(days=i),
+                        raw,
+                        receipts,
+                        downloader=downloader,
+                        cross_check=True,
                     )
                 )
             full, full_sha = study.export_envelope(
@@ -383,8 +494,10 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
                     "paper-holdout-evaluate",
                     variant(full, candidate, profile),
                     [
-                        "--plan", str(output / f"plan-{profile}.json"),
-                        "--expected-plan-sha256", sha,
+                        "--plan",
+                        str(output / f"plan-{profile}.json"),
+                        "--expected-plan-sha256",
+                        sha,
                     ],
                     f"holdout-{profile}",
                     root,
@@ -398,7 +511,9 @@ def run(binary, output, *, downloader=history.download_day, runner=study.run_res
                 )
                 row = metrics(holdout["holdout_result"], frozen)
                 tested[profile] = {
-                    **row, "report_sha256": report_sha, "thresholds_met": holdout_pass(row)
+                    **row,
+                    "report_sha256": report_sha,
+                    "thresholds_met": holdout_pass(row),
                 }
             result.update(
                 reserved_data_requested=True,

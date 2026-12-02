@@ -14,9 +14,10 @@ from tools import paper_consensus_research as research
 def report(returns):
     candidate = research.CANDIDATES[0]["id"]
     initial = research.study.TEMPLATE["account"]["initial_cash"]
-    first = research.history.midnight(research.START) + (
-        research.WARMUP + research.TRAIN
-    ) * research.STEP
+    first = (
+        research.history.midnight(research.START)
+        + (research.WARMUP + research.TRAIN) * research.STEP
+    )
     folds = []
     evaluated = [x for x in returns if x is not None]
     for i, bps in enumerate(returns):
@@ -134,6 +135,43 @@ class ConsensusTests(unittest.TestCase):
         self.assertEqual(research.select(rows), rows[0]["id"])
         rows[1]["profiles"]["stress"] = good
         self.assertEqual(research.select(rows), min(rows[0]["id"], rows[1]["id"]))
+
+    def test_paired_diagnostics_do_not_treat_skips_as_evaluated_returns(self):
+        baseline = self.assess([2, None, 4, None] + [1] * 20)
+        stress = self.assess([-1, 3, None, None] + [1] * 20)
+        context = [
+            {"fold": i + 1, "regime": ("rising", "falling", "range")[i % 3]}
+            for i in range(24)
+        ]
+        result = research.paired_diagnostics({"baseline": baseline, "stress": stress}, context)
+        self.assertEqual(result["both_evaluated"], 21)
+        self.assertEqual(result["baseline_only_evaluated"], 1)
+        self.assertEqual(result["stress_only_evaluated"], 1)
+        self.assertEqual(result["neither_evaluated"], 1)
+        self.assertEqual(result["stress_minus_baseline_paired_sum_bps"], -3)
+        self.assertEqual(result["positive_baseline_to_nonpositive_stress_folds"], 1)
+        self.assertEqual(result["paired_baseline_fees_atoms"], 21)
+        self.assertEqual(result["paired_stress_fees_atoms"], 21)
+        self.assertEqual(sum(g["folds"] for g in result["regimes"].values()), 24)
+        self.assertFalse(result["causal_cost_attribution_proven"])
+
+    def test_paired_diagnostics_detect_changed_fills_and_refuse_misaligned_data(self):
+        baseline = self.assess([2] * 24)
+        stress = self.assess([1] * 24)
+        stress["fold_fills"][0] = 3
+        profiles = {"baseline": baseline, "stress": stress}
+        context = [{"fold": i + 1, "regime": "range"} for i in range(24)]
+        result = research.paired_diagnostics(profiles, context)
+        self.assertEqual(result["different_fill_count_paired_folds"], 1)
+        self.assertEqual(result["regimes"]["range"]["baseline_score_sum_bps"], 48)
+        self.assertEqual(result["regimes"]["range"]["stress_score_sum_bps"], 24)
+        context[0]["fold"] = 2
+        with self.assertRaises(ValueError):
+            research.paired_diagnostics(profiles, context)
+        context[0]["fold"] = 1
+        stress["fold_fees_atoms"].pop()
+        with self.assertRaises(ValueError):
+            research.paired_diagnostics(profiles, context)
 
     def test_holdout_requires_profit_fills_and_risk(self):
         good = {"return_bps": 1, "fills": 2, "drawdown_bps": 20, "buys_halted": False}

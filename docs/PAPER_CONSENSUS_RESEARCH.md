@@ -47,3 +47,35 @@ holdout plans and final result. The isolated CI workflow runs the same
 locked executable on actual public data; the ordinary regression suite
 does not access the network. Actual operational and financial validation
 remain outstanding.
+
+## Actual first development result and diagnostics
+
+The first public research run
+[46780205419](https://github.com/uulab-official/trading/actions/runs/46780205419)
+completed the 1,344 hourly bars and 288 candidate/profile/fold slots.
+Independent fold-score sums, in basis points (baseline / doubled costs):
+
+| Candidate | Baseline | Doubled |
+| --- | ---: | ---: |
+| MA 5/20 | -118 | -214 |
+| RSI 14 | -43 | -87 |
+| MA 12/36 | 35 | -9 |
+| RSI 21 | -45 | -56 |
+| Channel 20/10 | -96 | -163 |
+| Channel 48/24 | -66 | -104 |
+
+No candidate qualified; no reserved data was requested. These are not
+cumulative returns, and the modeled cost difference alone does not prove
+the cause of losses. The subsequent diagnostics retain each fold's fill
+count and modeled fees, common-evaluated versus differently skipped
+windows, paired score differences, positive-to-nonpositive transitions
+and changed fill counts. Retrospective market context groups the same
+development test periods by open-to-close price change (rising >=1%,
+falling <=-1%, otherwise range). Those labels use the completed period's
+prices and are NOT information known at entry, a live regime classifier
+or a trading rule. Regime scores retain skipped-as-zero scoring while
+paired differences use only mutually evaluated periods. Neither identical
+fill counts nor shared data prove identical execution paths. The new
+diagnostics do not alter the fixed candidate grid, selection thresholds,
+dates or cost assumptions. Replaying this already observed development
+set is not independent confirmation.
