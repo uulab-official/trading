@@ -245,6 +245,37 @@ class ConsensusTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong_research_market"):
             research.assess(data, candidate, experiment=eth)
 
+    def test_confirmation_profile_freezes_two_hypotheses_and_preserves_existing_grid(self):
+        exp = research.CONFIRMED_CHANNEL
+        grid = research.candidate_grid(exp)
+        self.assertEqual([item["id"] for item in grid], ["channel-control", "channel-confirmed"])
+        self.assertEqual(research.template(exp)["strategies"], grid)
+        self.assertEqual(exp.policy, research.HOURLY.policy)
+        self.assertEqual(exp.development_bars, 1344)
+        self.assertEqual(exp.holdout_bars, 168)
+        self.assertGreaterEqual(
+            exp.start,
+            research.MATCHED_BTC.start
+            + research.timedelta(days=research.MATCHED_BTC.development_days + 7),
+        )
+        grid[0]["strategy"]["entry_period"] = 3
+        self.assertEqual(research.candidate_grid(exp)[0]["strategy"]["entry_period"], 20)
+        self.assertEqual(len(research.candidate_grid()), 6)
+
+    def test_confirmation_screen_does_not_admit_failed_cost_profile(self):
+        exp = research.CONFIRMED_CHANNEL
+        good = self.assess([3] * 24)
+        bad = self.assess([-2] * 24)
+        rows = [
+            {"id": item["id"], "profiles": {"baseline": good, "stress": bad}}
+            for item in research.candidate_grid(exp)
+        ]
+        self.assertIsNone(research.select(rows, experiment=exp))
+        rows[1]["profiles"]["stress"] = good
+        self.assertEqual(research.select(rows, experiment=exp), "channel-confirmed")
+        with self.assertRaises(ValueError):
+            research.select(rows)
+
     def test_pretest_label_cannot_depend_on_test_or_future_prices(self):
         for exp in (research.HOURLY, research.FOUR_HOUR):
             with self.subTest(experiment=exp.name):

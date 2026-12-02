@@ -52,6 +52,22 @@ CANDIDATES = [
         "strategy": {"kind": "donchian_breakout", "entry_period": 48, "exit_period": 24},
     },
 ]
+CONFIRMATION_CANDIDATES = [
+    {
+        "id": "channel-control",
+        "strategy": {"kind": "donchian_breakout", "entry_period": 20, "exit_period": 10},
+    },
+    {
+        "id": "channel-confirmed",
+        "strategy": {
+            "kind": "confirmed_channel",
+            "entry_period": 20,
+            "exit_period": 10,
+            "min_volume_ratio_bps": 12_000,
+            "max_signal_range_bps": 200,
+        },
+    },
+]
 SAFETY = {
     "live_orders_enabled": False,
     "safe_to_submit": False,
@@ -132,8 +148,14 @@ MATCHED_ETH = Experiment(
 )
 
 
+CONFIRMED_CHANNEL = Experiment(
+    "confirmed_channel_hourly", "1h", date(2026, 4, 23), 56, 7, 48, 144, 48, 24, 6
+)
+EXPERIMENTS = (HOURLY, FOUR_HOUR, MATCHED_BTC, MATCHED_ETH, CONFIRMED_CHANNEL)
+
+
 def validate_experiment(experiment):
-    require(experiment in (HOURLY, FOUR_HOUR, MATCHED_BTC, MATCHED_ETH), "unknown_experiment")
+    require(experiment in EXPERIMENTS, "unknown_experiment")
     require(
         experiment.development_bars
         == experiment.warmup + experiment.train + experiment.test * experiment.folds
@@ -153,13 +175,19 @@ def integer(value, minimum=None, maximum=None):
     return value
 
 
+def candidate_grid(experiment=HOURLY):
+    validate_experiment(experiment)
+    grid = CONFIRMATION_CANDIDATES if experiment == CONFIRMED_CHANNEL else CANDIDATES
+    return copy.deepcopy(grid)
+
+
 def template(experiment=HOURLY):
     validate_experiment(experiment)
     cfg = copy.deepcopy(study.TEMPLATE)
     cfg.update(
         timeframe=experiment.interval,
         warmup_bars=experiment.warmup,
-        strategies=copy.deepcopy(CANDIDATES),
+        strategies=candidate_grid(experiment),
     )
     cfg["market"]["base_asset"] = experiment.base_asset
     cfg["execution"]["buy_lots"] = experiment.buy_lots
@@ -463,8 +491,9 @@ def paired_diagnostics(profiles, context, *, experiment=HOURLY):
     return result
 
 
-def select(diagnostics):
-    require([row["id"] for row in diagnostics] == [c["id"] for c in CANDIDATES], "wrong_candidates")
+def select(diagnostics, *, experiment=HOURLY):
+    expected = [candidate["id"] for candidate in candidate_grid(experiment)]
+    require([row["id"] for row in diagnostics] == expected, "wrong_candidates")
     ranked = []
     for row in diagnostics:
         profiles = row["profiles"]
@@ -505,6 +534,7 @@ def run(
     receipts = output / "receipts"
     receipts.mkdir(mode=0o700)
     cfg = template(experiment)
+    candidates = cfg["strategies"]
     template_sha = study.publish(output / "template.json", cfg)
     start_ms = history.midnight(experiment.start)
     holdout_start = start_ms + experiment.development_bars * experiment.step
@@ -606,7 +636,7 @@ def run(
         transitions = regime_transitions(prior, context, experiment=experiment)
         transition_sha = study.publish(output / "regime-transitions.json", transitions)
         diagnostics = []
-        for candidate in CANDIDATES:
+        for candidate in candidates:
             profiles = {}
             for profile in COSTS:
                 label = f"walk-{candidate['id']}-{profile}"
@@ -635,10 +665,10 @@ def run(
                     },
                 }
             )
-        best = select(diagnostics)
+        best = select(diagnostics, experiment=experiment)
         plans = {}
         if best is not None:
-            candidate = next(c for c in CANDIDATES if c["id"] == best)
+            candidate = next(c for c in candidates if c["id"] == best)
             for profile in COSTS:
                 plan, sha = invoke(
                     "paper-holdout-plan",
@@ -691,7 +721,7 @@ def run(
             "experiment_sha256": experiment_sha,
             "screen_sha256": screen_sha,
             "development_bars": experiment.development_bars,
-            "candidate_profile_fold_evaluations": len(CANDIDATES) * len(COSTS) * experiment.folds,
+            "candidate_profile_fold_evaluations": len(candidates) * len(COSTS) * experiment.folds,
             "selected_strategy": frozen,
             "reserved_data_requested": False,
             "decision": "cash_reference_no_candidate",
@@ -787,8 +817,11 @@ def main(argv=None):
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--four-hour-followup", action="store_true")
     profiles.add_argument("--matched-market", choices=("BTCUSDT", "ETHUSDT"))
+    profiles.add_argument("--confirmed-channel-study", action="store_true")
     args = parser.parse_args(argv)
-    if args.matched_market:
+    if args.confirmed_channel_study:
+        experiment = CONFIRMED_CHANNEL
+    elif args.matched_market:
         experiment = MATCHED_BTC if args.matched_market == "BTCUSDT" else MATCHED_ETH
     else:
         experiment = FOUR_HOUR if args.four_hour_followup else HOURLY
