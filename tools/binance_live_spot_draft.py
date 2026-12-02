@@ -42,6 +42,7 @@ ROUTES = frozenset(
         ("GET", "/api/v3/account"),
         ("GET", "/api/v3/openOrders"),
         ("GET", "/api/v3/order"),
+        ("GET", "/api/v3/myTrades"),
         ("GET", "/sapi/v1/account/apiRestrictions"),
         ("POST", "/api/v3/order/test"),
         ("POST", "/api/v3/order"),
@@ -212,6 +213,12 @@ class LiveSpotClient:
         )
         if status == "FILLED":
             require(filled == terms["quantity"], "incomplete_filled_order")
+        else:
+            require(Fraction(filled) < Fraction(terms["quantity"]), "invalid_order_status")
+        if status in ("NEW", "REJECTED"):
+            require(filled == "0", "unexpected_fills_for_status")
+        if status == "PARTIALLY_FILLED":
+            require(filled != "0", "missing_partial_fill")
         return {
             "symbol": terms["symbol"],
             "client_id": terms["client_id"],
@@ -222,6 +229,21 @@ class LiveSpotClient:
             "full_ledger_reconciled": False,
             "safe_to_retry": False,
         }
+
+
+    def order_trades(self, terms, order_id):
+        """One bounded, order-scoped signed GET; never submit or retry."""
+        terms = order.normalize_terms(terms)
+        order_id = broker.integer(order_id)
+        raw = self._request(
+            "GET",
+            "/api/v3/myTrades",
+            {"symbol": terms["symbol"], "orderId": order_id, "limit": 1000},
+        )
+        rows = broker.normalize_trades(raw, terms["symbol"], self.clock(), 1000)
+        require(len(rows) < 1000, "trade_page_may_be_truncated")
+        require(all(row["order_id"] == order_id for row in rows), "trade_order_mismatch")
+        return rows
 
 
 def prepare(client, terms, account_ref, output):
