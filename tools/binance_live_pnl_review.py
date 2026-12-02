@@ -128,6 +128,29 @@ def value_portfolio(ledger, receipt, policy, audited, binding, *, manifest_sha, 
             ledger["third_asset_fee_accounting"] == "fifo_carrying_cost_expense",
             "unsupported_fee_accounting",
         )
+    deposited = rational(ledger["deposited_usdt"])
+    withdrawn = rational(ledger["withdrawn_usdt"])
+    net_funding = rational(ledger["net_funding_usdt"])
+    funding_count = broker.integer(ledger["funding_event_count"], 0, fifo.MAX_FUNDING_EVENTS)
+    require(
+        deposited >= 0 and withdrawn >= 0 and net_funding == deposited - withdrawn,
+        "invalid_funding_totals",
+    )
+    require(ledger["funding_flows_verified"] is False, "unsafe_funding_flag")
+    if funding_count:
+        broker.digest(ledger["funding_sha256"])
+        require(
+            ledger["asserted_cash_flows_match_observed_gaps"] is True
+            and deposited + withdrawn > 0,
+            "unreviewed_funding",
+        )
+    else:
+        require(
+            ledger["funding_sha256"] is None
+            and ledger["asserted_cash_flows_match_observed_gaps"] is False
+            and deposited == withdrawn == 0,
+            "unexpected_funding",
+        )
     expected = {"USDT": expected_cash}
     positions = []
     total_market = Fraction(0)
@@ -167,7 +190,14 @@ def value_portfolio(ledger, receipt, policy, audited, binding, *, manifest_sha, 
     unrealized = total_market - total_cost
     equity = expected_cash + total_market
     total = realized + unrealized
-    require(equity - initial_basis == total, "valuation_pnl_identity_mismatch")
+    require(equity - initial_basis - net_funding == total, "valuation_pnl_identity_mismatch")
+    return_basis = "initial_cash" if origin == "cash_only" else "opening_cost_basis"
+    return_pct = None
+    if funding_count:
+        # Without marked equity at the time of each flow, no period return is defensible.
+        return_basis = "unavailable_external_cash_flows"
+    else:
+        return_pct = fifo.exact(total * 100 / initial_basis)
     return {
         "version": 1,
         "mode": "offline_spot_pnl_review",
@@ -187,13 +217,19 @@ def value_portfolio(ledger, receipt, policy, audited, binding, *, manifest_sha, 
         "third_asset_fee_accounting": ledger["third_asset_fee_accounting"],
         "third_asset_fee_cost_usdt": ledger["third_asset_fee_cost_usdt"],
         "ending_cash_usdt": fifo.exact(expected_cash),
+        "funding_event_count": funding_count,
+        "funding_sha256": ledger["funding_sha256"],
+        "deposited_usdt": fifo.exact(deposited),
+        "withdrawn_usdt": fifo.exact(withdrawn),
+        "net_funding_usdt": fifo.exact(net_funding),
+        "asserted_cash_flows_match_observed_gaps": funding_count > 0,
         "estimated_equity_usdt": fifo.exact(equity),
         "remaining_cost_usdt": fifo.exact(total_cost),
         "fifo_realized_pnl_usdt": fifo.exact(realized),
         "unrealized_pnl_usdt": fifo.exact(unrealized),
         "total_pnl_usdt": fifo.exact(total),
-        "indicative_total_return_pct": fifo.exact(total * 100 / initial_basis),
-        "return_basis": "initial_cash" if origin == "cash_only" else "opening_cost_basis",
+        "indicative_total_return_pct": return_pct,
+        "return_basis": return_basis,
         "period_return_verified": False,
         "positions": positions,
         "fees_by_asset": ledger["fees_by_asset"],
