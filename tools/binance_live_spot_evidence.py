@@ -95,8 +95,7 @@ def read_ack(path, digest, plan, plan_sha):
     )
     ack = receipt["ack"]
     require(
-        ack["symbol"] == plan["terms"]["symbol"]
-        and ack["client_id"] == plan["terms"]["client_id"],
+        ack["symbol"] == plan["terms"]["symbol"] and ack["client_id"] == plan["terms"]["client_id"],
         "invalid_ack_identity",
     )
     broker.integer(ack["order_id"])
@@ -156,8 +155,7 @@ def capture(
         if ack is not None:
             require(ack["order_id"] == observed["order_id"], "ack_order_mismatch")
             require(
-                abs(ack["transaction_ms"] - observed["created_ms"])
-                <= broker.MAX_CLOCK_SKEW_MS,
+                abs(ack["transaction_ms"] - observed["created_ms"]) <= broker.MAX_CLOCK_SKEW_MS,
                 "ack_time_mismatch",
             )
         budget()
