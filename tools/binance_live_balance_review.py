@@ -142,8 +142,7 @@ def capture_baseline(client, *, plan_path, plan_sha256, journal_path):
 
 def amounts(account):
     return {
-        row["asset"]: Fraction(row["free"]) + Fraction(row["locked"])
-        for row in account["balances"]
+        row["asset"]: Fraction(row["free"]) + Fraction(row["locked"]) for row in account["balances"]
     }
 
 
