@@ -111,15 +111,11 @@ class RetainedDays:
         expected = self.days[self.index][1]
         name = history.filename(symbol, interval, day)
         key = day.isoformat()
-        receipt = read_object(
-            self.receipts / f"{key}.json", self.pins[key], limit=MAX_RECEIPT
-        )
+        receipt = read_object(self.receipts / f"{key}.json", self.pins[key], limit=MAX_RECEIPT)
         capture = directory(self.raw / f"capture-{key}")
         duplicate = read_object(capture / "receipt.json", self.pins[key], limit=MAX_RECEIPT)
         require(duplicate == receipt, "bundle_receipt_mismatch")
-        checksum = read_file(
-            capture / f"{name}.CHECKSUM", receipt["checksum_sha256"], limit=1024
-        )
+        checksum = read_file(capture / f"{name}.CHECKSUM", receipt["checksum_sha256"], limit=1024)
         require(history.checksum(checksum, name) == expected, "bundle_checksum_mismatch")
         raw = read_file(self.raw / name, expected, limit=history.MAX_ZIP)
         self.total_bytes += len(raw)
@@ -150,9 +146,7 @@ class RetainedDays:
         destination.mkdir(mode=0o700)
         history.write_new(destination / name, raw)
         history.write_new(destination / f"{name}.CHECKSUM", checksum)
-        history.write_new(
-            destination / "receipt.json", archive.canonical(receipt).encode("ascii")
-        )
+        history.write_new(destination / "receipt.json", archive.canonical(receipt).encode("ascii"))
         history.sync_directory(destination)
         self.index += 1
         return receipt

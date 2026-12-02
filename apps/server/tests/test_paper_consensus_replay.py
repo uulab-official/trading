@@ -65,9 +65,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_recreates_full_no_candidate_bundle_without_network(self):
         with patch.object(H, "public_file", side_effect=AssertionError("network forbidden")):
-            result = replay.replay(
-                self.binary, self.source, self.sha, runner=synthetic_runner
-            )
+            result = replay.replay(self.binary, self.source, self.sha, runner=synthetic_runner)
         self.assertTrue(result["identical_result_bytes"])
         self.assertEqual(result["replayed_days"], 56)
         self.assertFalse(result["public_data_redownloaded"])
