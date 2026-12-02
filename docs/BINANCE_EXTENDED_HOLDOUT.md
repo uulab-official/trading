@@ -94,3 +94,42 @@ the review threshold, or promote a strategy. Reusing known historical
 windows does not create additional independent out-of-sample evidence.
 The stress assumptions are hypothetical, not current exchange fees or
 a recommendation to trade.
+
+
+## Matched cost comparison (offline)
+
+Compare the two retained `suite-summary.json` files using their independently
+retained SHA-256 digests:
+
+```sh
+python tools/paper_cost_comparison.py \
+  --baseline /path/to/baseline/suite-summary.json \
+  --expected-baseline-sha256 "$BASELINE_SHA256" \
+  --stress /path/to/stress/suite-summary.json \
+  --expected-stress-sha256 "$STRESS_SHA256"
+```
+
+The comparison requires matching historical window dates, durations, public-data
+manifest digests, engine binary and review policy. The stress fee and slippage
+must be exactly twice their baseline counterparts. Each window's published
+review findings and descriptive totals are independently recomputed from the
+retained summary receipts. No public download, credential or order is required.
+
+The output separates both selected candidates, modeled fees, fills, drawdown,
+net return and threshold failures. The return difference is a **pipeline
+difference**, not an estimate of the causal effect of transaction costs on
+identical trades: independently selected candidates and fill paths can differ.
+Missing holdouts stay missing rather than being scored as flat returns.
+
+Exit codes: 0 = diagnostic only, eligible for further independent review;
+2 = completed comparison, blocked; 3 = invalid or inconsistent evidence.
+Both profiles must pass their existing research review, retain the same
+candidate in every matched window and show active, positive stress holdouts.
+No outcome authorizes live orders or automatic strategy promotion. File hashes
+pin summary bytes, not authenticated source data or historical trading rules;
+the underlying research artifacts still require independent review.
+
+The matching and refusal regressions are included in
+`apps/server/tests/test_binance_public_research_suite.py` and therefore the
+existing `python tools/offline_checks.py` discovery list. No new network
+permission is introduced.
