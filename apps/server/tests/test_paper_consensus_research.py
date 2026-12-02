@@ -1,0 +1,188 @@
+"""Fixed research selection regressions, entirely offline."""
+
+import copy
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+
+from tools import paper_consensus_research as research
+
+
+def report(returns):
+    candidate = research.CANDIDATES[0]["id"]
+    initial = research.study.TEMPLATE["account"]["initial_cash"]
+    first = (
+        research.history.midnight(research.START)
+        + (research.WARMUP + research.TRAIN) * research.STEP
+    )
+    folds = []
+    evaluated = [x for x in returns if x is not None]
+    for i, bps in enumerate(returns):
+        start = first + i * research.TEST * research.STEP
+        result = None
+        if bps is not None:
+            result = {
+                "id": candidate,
+                "initial_cash_atoms": initial,
+                "final_equity_atoms": initial + bps * initial // 10000,
+                "return_bps": bps,
+                "fills": 2,
+                "fees_atoms": 1,
+                "max_sampled_drawdown_bps": 20,
+                "buys_halted": False,
+            }
+        folds.append(
+            {
+                "fold": i + 1,
+                "train_start_ms": start - research.TRAIN * research.STEP,
+                "train_end_ms": start - 1,
+                "test_start_ms": start,
+                "test_end_ms": start + research.TEST * research.STEP - 1,
+                "training_candidates": [{"id": candidate, "eligible": bps is not None}],
+                "selected_strategy": candidate if bps is not None else None,
+                "test_result": result,
+            }
+        )
+    total = sum(evaluated)
+    mean = None if not evaluated else (abs(total) // len(evaluated)) * (-1 if total < 0 else 1)
+    return {
+        "mode": "offline_paper_archive_research",
+        "source": research.history.SOURCE,
+        "live_orders_enabled": False,
+        "input_bar_count": research.DEV_BARS,
+        "research": {
+            "config": {
+                "train_bars": research.TRAIN,
+                "test_bars": research.TEST,
+                "min_train_fills": 1,
+                "max_train_drawdown_bps": research.POLICY["max_drawdown_bps"],
+            },
+            "warmup_bars": research.WARMUP,
+            "unused_trailing_bars": 0,
+            "evaluated_folds": len(evaluated),
+            "skipped_folds": len(returns) - len(evaluated),
+            "positive_test_folds": sum(x > 0 for x in evaluated),
+            "mean_test_return_bps": mean,
+            "worst_test_drawdown_bps": 20 if evaluated else None,
+            "folds": folds,
+        },
+    }
+
+
+class ConsensusTests(unittest.TestCase):
+    def assess(self, returns):
+        return research.assess(report(returns), research.CANDIDATES[0]["id"])
+
+    def test_fixed_grid_and_two_costs(self):
+        cfg = research.template()
+        self.assertEqual(len(cfg["strategies"]), 6)
+        original = {"scenario": cfg}
+        snapshot = copy.deepcopy(original)
+        changed = research.variant(original, research.CANDIDATES[0], "stress")
+        self.assertEqual(changed["scenario"]["execution"]["fee_bps"], 20)
+        self.assertEqual(changed["scenario"]["execution"]["slippage_bps"], 10)
+        self.assertEqual(len(changed["scenario"]["strategies"]), 1)
+        self.assertEqual(original, snapshot)
+
+    def test_positive_and_skipped_folds(self):
+        good = self.assess([2] * 24)
+        self.assertTrue(good["eligible"])
+        self.assertEqual(good["independent_fold_sum_bps"], 48)
+        sparse = self.assess([10] * 12 + [None] * 12)
+        self.assertFalse(sparse["eligible"])
+        self.assertEqual(sparse["evaluated_folds"], 12)
+        self.assertIn("insufficient_active_folds", sparse["reasons"])
+        self.assertFalse(sparse["compounded_return_computed"])
+
+    def test_negative_chronological_block_and_no_candidate(self):
+        result = self.assess([20] * 18 + [-1] * 6)
+        self.assertFalse(result["eligible"])
+        self.assertIn("negative_chronological_block", result["reasons"])
+        self.assertFalse(self.assess([None] * 24)["eligible"])
+
+    def test_fractional_positive_equity_is_not_positive_bps(self):
+        data = report([0] * 24)
+        data["research"]["folds"][0]["test_result"]["final_equity_atoms"] += 1
+        data["research"]["positive_test_folds"] = 1
+        result = research.assess(data, research.CANDIDATES[0]["id"])
+        self.assertEqual(result["positive_folds_exact_equity"], 1)
+        self.assertEqual(result["positive_folds_bps"], 0)
+        self.assertFalse(result["eligible"])
+
+    def test_reject_changed_fold_date_or_profit(self):
+        for field in ("test_start_ms", "return_bps"):
+            data = report([2] * 24)
+            fold = data["research"]["folds"][0]
+            if field == "test_start_ms":
+                fold[field] += 1
+            else:
+                fold["test_result"][field] += 1
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                research.assess(data, research.CANDIDATES[0]["id"])
+
+    def test_stress_failure_cannot_be_overridden_by_baseline_profit(self):
+        good = self.assess([5] * 24)
+        bad = self.assess([-1] * 24)
+        rows = [
+            {"id": c["id"], "profiles": {"baseline": good, "stress": bad}}
+            for c in research.CANDIDATES
+        ]
+        self.assertIsNone(research.select(rows))
+        rows[0]["profiles"]["stress"] = good
+        self.assertEqual(research.select(rows), rows[0]["id"])
+        rows[1]["profiles"]["stress"] = good
+        self.assertEqual(research.select(rows), min(rows[0]["id"], rows[1]["id"]))
+
+    def test_paired_diagnostics_do_not_treat_skips_as_evaluated_returns(self):
+        baseline = self.assess([2, None, 4, None] + [1] * 20)
+        stress = self.assess([-1, 3, None, None] + [1] * 20)
+        context = [
+            {"fold": i + 1, "regime": ("rising", "falling", "range")[i % 3]} for i in range(24)
+        ]
+        result = research.paired_diagnostics({"baseline": baseline, "stress": stress}, context)
+        self.assertEqual(result["both_evaluated"], 21)
+        self.assertEqual(result["baseline_only_evaluated"], 1)
+        self.assertEqual(result["stress_only_evaluated"], 1)
+        self.assertEqual(result["neither_evaluated"], 1)
+        self.assertEqual(result["stress_minus_baseline_paired_sum_bps"], -3)
+        self.assertEqual(result["positive_baseline_to_nonpositive_stress_folds"], 1)
+        self.assertEqual(result["paired_baseline_fees_atoms"], 21)
+        self.assertEqual(result["paired_stress_fees_atoms"], 21)
+        self.assertEqual(sum(g["folds"] for g in result["regimes"].values()), 24)
+        self.assertFalse(result["causal_cost_attribution_proven"])
+
+    def test_paired_diagnostics_detect_changed_fills_and_refuse_misaligned_data(self):
+        baseline = self.assess([2] * 24)
+        stress = self.assess([1] * 24)
+        stress["fold_fills"][0] = 3
+        profiles = {"baseline": baseline, "stress": stress}
+        context = [{"fold": i + 1, "regime": "range"} for i in range(24)]
+        result = research.paired_diagnostics(profiles, context)
+        self.assertEqual(result["different_fill_count_paired_folds"], 1)
+        self.assertEqual(result["regimes"]["range"]["baseline_score_sum_bps"], 48)
+        self.assertEqual(result["regimes"]["range"]["stress_score_sum_bps"], 24)
+        context[0]["fold"] = 2
+        with self.assertRaises(ValueError):
+            research.paired_diagnostics(profiles, context)
+        context[0]["fold"] = 1
+        stress["fold_fees_atoms"].pop()
+        with self.assertRaises(ValueError):
+            research.paired_diagnostics(profiles, context)
+
+    def test_holdout_requires_profit_fills_and_risk(self):
+        good = {"return_bps": 1, "fills": 2, "drawdown_bps": 20, "buys_halted": False}
+        self.assertTrue(research.holdout_pass(good))
+        for key, value in (
+            ("return_bps", 0),
+            ("fills", 1),
+            ("drawdown_bps", 1001),
+            ("buys_halted", True),
+        ):
+            self.assertFalse(research.holdout_pass({**good, key: value}))
+
+
+if __name__ == "__main__":
+    unittest.main()
