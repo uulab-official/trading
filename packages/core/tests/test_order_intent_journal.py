@@ -29,6 +29,15 @@ class OrderIntentJournalTests(unittest.TestCase):
         self.assertEqual(original, repeated)
         self.assertEqual(1, len(reopened.unresolved()))
 
+    def test_new_only_refuses_replay_even_after_reconciliation(self):
+        self.store.reserve("client-001", "BTC/USDT", "buy", "1", new_only=True)
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.store.reserve("client-001", "BTC/USDT", "buy", "1", new_only=True)
+        self.store.reconcile("client-001", outcome="rejected", evidence_ref="fixture")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.store.reserve("client-001", "BTC/USDT", "buy", "1", new_only=True)
+        self.assertEqual(self.store.audit_integrity()["intent_count"], 1)
+
     def test_quantity_keeps_all_digits_under_low_decimal_precision(self):
         quantity = "0.123456789012345678901234567890123456789"
         with localcontext() as context:
