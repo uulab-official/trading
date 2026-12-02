@@ -260,7 +260,7 @@ new accounting review and is refused, rather than silently migrated.
 
 `tools/binance_live_fifo_review.py` performs a bounded, offline replay.
 It requires an independently pinned, canonical JSON manifest with mode
-`offline_spot_fifo_manifest`, version 1, account_ref and a chronological
+`offline_spot_fifo_manifest`, version 1 or 2, account_ref and a chronological
 orders array. Each entry contains plan, baseline, evidence and ack. Each
 non-null reference is an object with file (a unique simple JSON filename
 in the manifest directory) and sha256. Ack may be null when the original
@@ -271,11 +271,12 @@ The CLI requires --manifest, --expected-manifest-sha256 and --output.
 
 The review independently recalculates terminal order totals and the
 pre/post account comparison before accounting. It requires a continuous,
-nonoverlapping, single-account balance chain beginning with positive
-USDT cash and no existing nonquote inventory. Missing cost basis,
-locked balances, inconsistent account identity, duplicate order or
-trade IDs, unexplained asset changes and nonzero commissions in a third
-asset are refused. The scope is at most 64 orders and 4,096 executions;
+nonoverlapping, single-account balance chain. Version 1 requires positive
+USDT cash and no existing nonquote inventory, and refuses nonzero third-asset
+commissions. Version 2 optionally carries existing inventory as described
+below. Both refuse missing cost basis, locked balances, inconsistent account
+identity, duplicate order or trade IDs and unexplained asset changes.
+The scope is at most 64 orders and 4,096 executions;
 it is not a complete broker trade-history importer.
 
 FIFO lots are based on actual quantities and quote amounts in the retained
@@ -285,8 +286,9 @@ consume additional inventory cost. Exact rational arithmetic preserves
 nonterminating proportional cost allocations. The JSON includes exact
 numerators and denominators, eight-decimal truncated display values,
 per-asset commissions, remaining inventory cost and indicative FIFO
-realized P&L. Cash plus remaining cost minus initial cash must equal
-the sum of the realized P&L. No current price or unrealized P&L is inferred.
+realized P&L. Cash plus remaining cost minus initial cost basis (initial
+cash plus opening inventory cost) must equal the sum of realized P&L.
+No current price or unrealized P&L is inferred.
 
 These calculations assume the supplied execution and balance sequence is
 complete for the reviewed scope. Matching balances do not prove that
@@ -318,10 +320,12 @@ binding; the output permanently records that limitation.
 The calculation uses exact rational amounts from the FIFO replay, not
 rounded dashboard values. Unrealized P&L is the marked inventory value
 less remaining FIFO cost; total indicative P&L is realized plus unrealized.
-The cash plus marked inventory minus initial cash identity must also agree.
-The output provides exact values and up to eight decimals of truncated
-display values. Returns are conditional on the supplied cash-only origin
-and balance chain. Historical/stale observations remain labeled as such.
+The cash plus marked inventory minus initial cost basis identity must
+also agree. The output provides exact values and up to eight decimals of
+truncated display values. Returns are conditional on the supplied origin
+and balance chain. With opening inventory, the displayed ratio is a
+cost-basis return, not a return over the review period. Historical/stale
+observations remain labeled as such.
 No current market value, complete funding history, actual profit,
 future exit costs or tax treatment is independently established.
 
@@ -333,3 +337,50 @@ calculation and --format html adds a private performance section to
 the offline Control Center. Neither mode accesses the network or
 enables orders. Never publish the private files or use the report as
 authorization to trade.
+
+
+## Existing holdings and nonquote commission assets (manifest v2)
+
+The version 1 manifest remains compatible and retains its cash-only origin
+and commission-asset restrictions. Version 2 adds exactly one required
+`opening` reference, with a unique simple JSON filename and independently
+retained SHA-256 in the same private directory as the order evidence.
+The opening file must be canonical JSON with the following structure:
+
+- version: 1
+- mode: operator_supplied_opening_lots
+- account_ref: the same account reference as the order manifest
+- as_of_ms: exactly the first order baseline's started_ms
+- lots: a chronological list (at most 4,096) of acquisition lots, each with
+  sequence (consecutive integers beginning at 1), asset (non-USDT),
+  acquired_ms (positive UTC milliseconds no later than as_of_ms),
+  quantity and cost_usdt (canonical positive decimal strings).
+  The latter is total historical acquisition cost, not per-unit price.
+
+The declared quantities must reproduce every nonquote asset in the first
+pre-order balance snapshot exactly. No missing basis is substituted with
+zero or a market price. Zero starting cash is allowed if the total positive
+cost basis is established by the supplied lots. The sequence establishes
+FIFO ordering even for equal acquisition timestamps. These inputs are
+operator assertions; digest verification does not authenticate acquisition
+history, cost basis or external funding.
+
+Version 2 also allows a nonzero commission in a third asset only when
+sufficient FIFO lots of that asset are present. It consumes the corresponding
+carrying cost and recognizes that amount as an expense attributed to the
+traded asset's indicative realized P&L, including on purchases. The separate
+third_asset_fee_cost_usdt field reports this book-cost expense by fee asset.
+This convention is not contemporaneous market valuation, tax accounting,
+or evidence of the actual fee's USDT value. It is intentionally explicit
+and never selected automatically for a legacy manifest.
+
+The total initial cost basis is initial cash plus the opening inventory
+cost. In the valuation report the denominator is that cost basis, not
+the marked equity at the beginning of the observation interval. Thus the
+ratio can include price changes before the interval and is labeled
+accordingly in the HTML. No period return, tax result, actual profit,
+complete funding history or opening cost basis is authenticated.
+
+Tests exercise ordered opening lots, zero-cash holdings, third-asset fee
+consumption, exact cost identities, mismatches, pinned v2 inputs and the
+integrated JSON/HTML valuation. Actual account data and orders are not used.
