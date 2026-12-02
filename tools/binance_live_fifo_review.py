@@ -1,7 +1,7 @@
 """Replay a bounded, digest-pinned set of spot executions for offline FIFO review.
 
 No broker requests, credentials, journal mutation or order approval.
-Only a continuous balance chain starting with USDT cash is supported.
+A continuous balance chain is required; version 2 may supply opening lots.
 """
 
 import argparse
@@ -21,6 +21,7 @@ from tools import binance_testnet_readonly as broker
 
 MAX_ORDERS = 64
 MAX_TRADES = 4096
+MAX_OPENING_LOTS = 4096
 FILENAME = re.compile(r"[A-Za-z0-9_-]{1,100}\.json\Z")
 REPORT_FIELDS = {
     "version",
@@ -246,14 +247,72 @@ def consume(lots, quantity):
     return cost
 
 
-def replay(orders, account_ref):
+def opening_inventory(value, account_ref, initial, first_ms):
+    """Check operator-supplied FIFO cost lots against the first observed holdings."""
+    require(
+        isinstance(value, dict)
+        and set(value) == {"version", "mode", "account_ref", "as_of_ms", "lots"}
+        and type(value["version"]) is int
+        and value["version"] == 1
+        and value["mode"] == "operator_supplied_opening_lots",
+        "invalid_opening_inventory",
+    )
+    require(value["account_ref"] == account_ref, "opening_account_mismatch")
+    require(
+        broker.integer(value["as_of_ms"], 1) == first_ms,
+        "opening_time_mismatch",
+    )
+    rows = broker.object_list(value["lots"], MAX_OPENING_LOTS)
+    lots = {}
+    quantities = {}
+    cost = Fraction(0)
+    previous_time = 0
+    for index, row in enumerate(rows, 1):
+        require(
+            set(row) == {"sequence", "asset", "acquired_ms", "quantity", "cost_usdt"},
+            "invalid_opening_lot",
+        )
+        require(broker.integer(row["sequence"], 1) == index, "opening_lot_sequence")
+        stamp = broker.integer(row["acquired_ms"], 1, first_ms)
+        require(stamp >= previous_time, "opening_lot_time_regressed")
+        previous_time = stamp
+        asset = broker.asset(row["asset"])
+        require(asset != "USDT", "opening_quote_lot")
+        for name in ("quantity", "cost_usdt"):
+            require(
+                broker.amount(row[name], positive=True) == row[name],
+                "noncanonical_opening_amount",
+            )
+        quantity = Fraction(row["quantity"])
+        lot_cost = Fraction(row["cost_usdt"])
+        lots.setdefault(asset, deque()).append((quantity, lot_cost / quantity))
+        quantities[asset] = quantities.get(asset, Fraction(0)) + quantity
+        cost += lot_cost
+    require(
+        quantities == {asset: qty for asset, qty in initial.items() if asset != "USDT"},
+        "opening_inventory_balance_mismatch",
+    )
+    exact(cost)
+    return lots, cost
+
+
+def replay(orders, account_ref, *, opening=None):
     """FIFO accounting for a restricted closed set of balance-matched orders."""
     broker.digest(account_ref)
     require(isinstance(orders, list) and 1 <= len(orders) <= MAX_ORDERS, "invalid_order_count")
     initial = nonzero(orders[0]["before"])
-    require(set(initial) == {"USDT"} and initial["USDT"] > 0, "cash_only_origin_required")
-    cash = initial["USDT"]
-    lots = {}
+    cash = initial.get("USDT", Fraction(0))
+    require(cash >= 0, "invalid_opening_cash")
+    if opening is None:
+        require(set(initial) == {"USDT"} and cash > 0, "cash_only_origin_required")
+        lots, opening_cost = {}, Fraction(0)
+    else:
+        lots, opening_cost = opening_inventory(
+            opening, account_ref, initial, orders[0]["baseline_started_ms"]
+        )
+    initial_cash = cash
+    initial_basis = initial_cash + opening_cost
+    require(initial_basis > 0, "nonpositive_initial_cost_basis")
     seen_clients, seen_orders, seen_trades = set(), set(), set()
     previous = initial
     previous_end = None
@@ -263,6 +322,7 @@ def replay(orders, account_ref):
     all_acks = True
     fees = {}
     realized_by_asset = {}
+    third_asset_fee_cost = {}
     for item in orders:
         require(item["account_ref"] == account_ref, "account_binding_mismatch")
         require(
@@ -291,7 +351,16 @@ def replay(orders, account_ref):
             quote = Fraction(trade["quote_qty"])
             fee = Fraction(trade["fee"])
             fee_asset = trade["fee_asset"]
-            require(fee == 0 or fee_asset in (asset, "USDT"), "third_asset_fee_unsupported")
+            if fee and fee_asset not in (asset, "USDT"):
+                require(opening is not None, "third_asset_fee_unsupported")
+                # Carrying-cost expense, not market valuation or tax accounting.
+                fee_inventory = lots.get(fee_asset)
+                require(bool(fee_inventory), "third_asset_fee_cost_basis_missing")
+                carrying_cost = consume(fee_inventory, fee)
+                order_pnl -= carrying_cost
+                third_asset_fee_cost[fee_asset] = (
+                    third_asset_fee_cost.get(fee_asset, Fraction(0)) + carrying_cost
+                )
             if fee:
                 fees[fee_asset] = fees.get(fee_asset, Fraction(0)) + fee
             base_fee = fee if fee_asset == asset else Fraction(0)
@@ -337,7 +406,7 @@ def replay(orders, account_ref):
         (qty * basis for entries in lots.values() for qty, basis in entries), Fraction(0)
     )
     require(
-        cash + remaining_cost - initial["USDT"] == realized,
+        cash + remaining_cost - initial_basis == realized,
         "cash_cost_pnl_identity_mismatch",
     )
     return {
@@ -348,7 +417,17 @@ def replay(orders, account_ref):
         "trade_count": trade_count,
         "first_baseline_started_ms": orders[0]["baseline_started_ms"],
         "last_evidence_finished_ms": previous_end,
-        "initial_cash_usdt": exact(initial["USDT"]),
+        "initial_cash_usdt": exact(initial_cash),
+        "opening_inventory_cost_usdt": exact(opening_cost),
+        "initial_cost_basis_usdt": exact(initial_basis),
+        "origin": "cash_only" if opening is None else "operator_supplied_opening_lots",
+        "opening_cost_basis_authenticated": False,
+        "third_asset_fee_accounting": (
+            "unsupported" if opening is None else "fifo_carrying_cost_expense"
+        ),
+        "third_asset_fee_cost_usdt": {
+            asset: exact(value) for asset, value in sorted(third_asset_fee_cost.items())
+        },
         "ending_cash_usdt": exact(cash),
         "fifo_realized_pnl_usdt": exact(realized),
         "remaining_cost_usdt": exact(remaining_cost),
@@ -376,17 +455,35 @@ def replay(orders, account_ref):
 def read_manifest(path, sha):
     path = Path(path)
     manifest = pinned_json(path, sha)
+    fields = {"version", "mode", "account_ref", "orders"}
     require(
-        set(manifest) == {"version", "mode", "account_ref", "orders"}
-        and type(manifest["version"]) is int
-        and manifest["version"] == 1
+        type(manifest["version"]) is int
+        and manifest["version"] in (1, 2)
         and manifest["mode"] == "offline_spot_fifo_manifest",
+        "invalid_fifo_manifest",
+    )
+    extended = manifest["version"] == 2
+    require(
+        set(manifest) == (fields | {"opening"} if extended else fields),
         "invalid_fifo_manifest",
     )
     account_ref = broker.digest(manifest["account_ref"])
     entries = broker.object_list(manifest["orders"], MAX_ORDERS)
     require(bool(entries), "empty_fifo_manifest")
     used = {path.name}
+    opening = None
+    opening_sha = None
+    if extended:
+        ref = manifest["opening"]
+        require(isinstance(ref, dict) and set(ref) == {"file", "sha256"}, "invalid_reference")
+        name = ref["file"]
+        require(
+            isinstance(name, str) and FILENAME.fullmatch(name) and name not in used,
+            "unsafe_or_duplicate_file",
+        )
+        used.add(name)
+        opening_sha = broker.digest(ref["sha256"])
+        opening = pinned_json(path.parent / name, opening_sha)
     orders = []
     trade_count = 0
     for entry in entries:
@@ -429,8 +526,9 @@ def read_manifest(path, sha):
                 ack_sha=ack_sha,
             )
         )
-    result = replay(orders, account_ref)
+    result = replay(orders, account_ref, opening=opening)
     result["manifest_sha256"] = sha
+    result["opening_sha256"] = opening_sha
     return result
 
 
