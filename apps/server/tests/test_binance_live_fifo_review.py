@@ -241,7 +241,165 @@ class FIFOReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(broker.Refused, "third_asset_fee_unsupported"):
             fifo.replay(changed, ACCOUNT)
 
-    def save_manifest(self):
+    def opening_fixture(self):
+        self.fixtures = [
+            fixture(
+                1,
+                "BUY",
+                "1",
+                "20",
+                "0.1",
+                "BNB",
+                {"USDT": "100", "BTC": "2", "BNB": "1"},
+                {"USDT": "80", "BTC": "3", "BNB": "0.9"},
+            ),
+            fixture(
+                2,
+                "SELL",
+                "1.5",
+                "30",
+                "0.2",
+                "BNB",
+                {"USDT": "80", "BTC": "3", "BNB": "0.9"},
+                {"USDT": "125", "BTC": "1.5", "BNB": "0.7"},
+            ),
+        ]
+        first_ms = self.fixtures[0][1]["started_ms"]
+        return {
+            "version": 1,
+            "mode": "operator_supplied_opening_lots",
+            "account_ref": ACCOUNT,
+            "as_of_ms": first_ms,
+            "lots": [
+                {
+                    "sequence": 1,
+                    "asset": "BTC",
+                    "acquired_ms": first_ms - 3000,
+                    "quantity": "1",
+                    "cost_usdt": "8",
+                },
+                {
+                    "sequence": 2,
+                    "asset": "BTC",
+                    "acquired_ms": first_ms - 2000,
+                    "quantity": "1",
+                    "cost_usdt": "12",
+                },
+                {
+                    "sequence": 3,
+                    "asset": "BNB",
+                    "acquired_ms": first_ms - 1000,
+                    "quantity": "1",
+                    "cost_usdt": "40",
+                },
+            ],
+        }
+
+    def test_opening_lots_and_third_asset_fees_preserve_cost_identity(self):
+        opening = self.opening_fixture()
+        result = fifo.replay([audited(item) for item in self.fixtures], ACCOUNT, opening=opening)
+        self.assertEqual(result["initial_cash_usdt"], fifo.exact(100))
+        self.assertEqual(result["opening_inventory_cost_usdt"], fifo.exact(60))
+        self.assertEqual(result["initial_cost_basis_usdt"], fifo.exact(160))
+        self.assertEqual(result["ending_cash_usdt"], fifo.exact(125))
+        self.assertEqual(result["remaining_cost_usdt"], fifo.exact(54))
+        self.assertEqual(result["fifo_realized_pnl_usdt"], fifo.exact(19))
+        self.assertEqual(result["third_asset_fee_cost_usdt"], {"BNB": fifo.exact(12)})
+        self.assertEqual(result["fees_by_asset"]["BNB"], fifo.exact(Fraction("0.3")))
+        self.assertEqual(result["orders"][0]["fifo_realized_pnl_usdt"], fifo.exact(-4))
+        self.assertFalse(result["opening_cost_basis_authenticated"])
+        self.assertFalse(result["actual_realized_profit_verified"])
+
+    def test_opening_lots_reject_wrong_account_quantity_time_and_order(self):
+        opening = self.opening_fixture()
+        rows = [audited(item) for item in self.fixtures]
+        for field, value, message in (
+            ("account_ref", "b" * 64, "opening_account_mismatch"),
+            ("as_of_ms", opening["as_of_ms"] + 1, "opening_time_mismatch"),
+        ):
+            changed = copy.deepcopy(opening)
+            changed[field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(broker.Refused, message):
+                fifo.replay(rows, ACCOUNT, opening=changed)
+        for field, value, message in (
+            ("quantity", "2", "opening_inventory_balance_mismatch"),
+            ("cost_usdt", "0", "nonpositive_decimal"),
+            ("sequence", 2, "opening_lot_sequence"),
+            ("acquired_ms", opening["as_of_ms"] - 4000, "opening_lot_time_regressed"),
+        ):
+            changed = copy.deepcopy(opening)
+            changed["lots"][1][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(broker.Refused, message):
+                fifo.replay(rows, ACCOUNT, opening=changed)
+
+    def test_opening_lots_allow_zero_cash_but_refuse_untracked_fee_inventory(self):
+        opening = self.opening_fixture()
+        sell = fixture(
+            2,
+            "SELL",
+            "1",
+            "30",
+            "0",
+            "USDT",
+            {"BTC": "1"},
+            {"USDT": "30"},
+        )
+        opening = {
+            **opening,
+            "as_of_ms": sell[1]["started_ms"],
+            "lots": [
+                {
+                    "sequence": 1,
+                    "asset": "BTC",
+                    "acquired_ms": NOW,
+                    "quantity": "1",
+                    "cost_usdt": "10",
+                }
+            ],
+        }
+        result = fifo.replay([audited(sell)], ACCOUNT, opening=opening)
+        self.assertEqual(result["initial_cash_usdt"], fifo.exact(0))
+        self.assertEqual(result["initial_cost_basis_usdt"], fifo.exact(10))
+        self.assertEqual(result["fifo_realized_pnl_usdt"], fifo.exact(20))
+        row = audited(sell)
+        row["trades"][0].update(fee="0.1", fee_asset="BNB")
+        with self.assertRaisesRegex(broker.Refused, "third_asset_fee_cost_basis_missing"):
+            fifo.replay([row], ACCOUNT, opening=opening)
+
+    def test_manifest_v2_requires_pinned_unique_opening_file(self):
+        opening = self.opening_fixture()
+        manifest, path, sha = self.save_manifest(opening=opening)
+        result = fifo.read_manifest(path, sha)
+        self.assertEqual(result["opening_sha256"], manifest["opening"]["sha256"])
+        self.assertEqual(result["fifo_realized_pnl_usdt"], fifo.exact(19))
+        manifest["opening"]["sha256"] = "0" * 64
+        bad_path = self.root / "bad-opening-manifest.json"
+        bad_sha = broker.publish(bad_path, manifest)
+        with self.assertRaises(broker.Refused):
+            fifo.read_manifest(bad_path, bad_sha)
+
+    def test_opening_cost_based_pnl_and_dashboard_are_not_period_returns(self):
+        opening = self.opening_fixture()
+        self.valuation_fixture(opening=opening, marks_by_asset={"BNB": "50", "BTC": "20"})
+        result = pnl.value_portfolio(**self.valuation_inputs)
+        self.assertEqual(result["estimated_equity_usdt"], fifo.exact(190))
+        self.assertEqual(result["fifo_realized_pnl_usdt"], fifo.exact(19))
+        self.assertEqual(result["unrealized_pnl_usdt"], fifo.exact(11))
+        self.assertEqual(result["total_pnl_usdt"], fifo.exact(30))
+        self.assertEqual(result["indicative_total_return_pct"], fifo.exact(Fraction("18.75")))
+        self.assertEqual(result["return_basis"], "opening_cost_basis")
+        self.assertFalse(result["period_return_verified"])
+        self.assertFalse(result["actual_profit_verified"])
+        with patch.object(broker, "now_ms", return_value=self.valuation_inputs["now"]):
+            page = self.root / "opening-pnl.html"
+            args = self.valuation_args + ["--output", str(page), "--format", "html"]
+            self.assertEqual(pnl.main(args), 0)
+        content = page.read_text()
+        self.assertIn("추정 원가 기준 수익률", content)
+        self.assertIn("제3 자산 수수료 장부 비용", content)
+        self.assertIn("기간 수익률이 아닙니다", content)
+
+    def save_manifest(self, *, opening=None):
         entries = []
         for index, (plan, baseline, report) in enumerate(self.fixtures):
             paths = {}
@@ -263,6 +421,10 @@ class FIFOReviewTests(unittest.TestCase):
             "account_ref": ACCOUNT,
             "orders": entries,
         }
+        if opening is not None:
+            manifest["version"] = 2
+            opening_sha = broker.publish(self.root / "opening.json", opening)
+            manifest["opening"] = {"file": "opening.json", "sha256": opening_sha}
         path = self.root / "manifest.json"
         sha = broker.publish(path, manifest)
         return manifest, path, sha
@@ -290,8 +452,8 @@ class FIFOReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(broker.Refused, "unsafe_or_duplicate_file"):
             fifo.read_manifest(bad, bad_sha)
 
-    def valuation_fixture(self):
-        _, manifest, manifest_sha = self.save_manifest()
+    def valuation_fixture(self, *, opening=None, marks_by_asset=None):
+        _, manifest, manifest_sha = self.save_manifest(opening=opening)
         ledger = fifo.read_manifest(manifest, manifest_sha)
         readonly_ref = "b" * 64
         step = 60_000
@@ -361,11 +523,11 @@ class FIFOReviewTests(unittest.TestCase):
             "utc_day": risk.utc_day(now),
             "day_start_equity": baseline["day_start_equity"],
             "peak_equity": baseline["peak_equity"],
-            "balances": [
-                {"asset": "BTC", "free": "0.9", "locked": "0"},
-                {"asset": "USDT", "free": "119.5", "locked": "0"},
+            "balances": copy.deepcopy(self.fixtures[-1][2]["post_account"]["balances"]),
+            "marks": [
+                {"asset": asset, "price": price, "observed_ms": now - 500}
+                for asset, price in sorted((marks_by_asset or {"BTC": "20"}).items())
             ],
-            "marks": [{"asset": "BTC", "price": "20", "observed_ms": now - 500}],
             "unresolved_orders": 0,
             "operator_stop": False,
         }
