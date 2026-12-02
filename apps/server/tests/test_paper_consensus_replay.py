@@ -1,6 +1,7 @@
 """Synthetic full-run offline reproducibility and tamper regressions."""
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -142,6 +143,7 @@ class ReplayTests(unittest.TestCase):
         self.assertTrue(result["identical_result_bytes"])
         self.assertEqual(result["replayed_days"], 56)
         self.assertFalse(result["public_data_redownloaded"])
+        self.assertTrue(result["exact_bundle_inventory_verified"])
         self.assertFalse(result["safe_to_submit"])
 
     def test_reserved_data_cannot_be_requested_without_a_frozen_candidate(self):
@@ -152,6 +154,26 @@ class ReplayTests(unittest.TestCase):
         result_path.write_bytes(raw)
         with self.assertRaisesRegex(ValueError, "bundle_selection_mismatch"):
             replay.replay(self.binary, self.source, H.sha256(raw), runner=synthetic_runner)
+
+    def test_refuses_unexpected_file_even_when_all_expected_files_match(self):
+        (self.source / "unexpected.json").write_text("{}", encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "bundle_inventory_mismatch"):
+            replay.replay(self.binary, self.source, self.sha, runner=synthetic_runner)
+
+    def test_refuses_special_file_before_engine_runs(self):
+        os.mkfifo(self.source / "unexpected.fifo")
+        with self.assertRaisesRegex(ValueError, "unsafe_bundle_entry"):
+            replay.replay(
+                self.binary,
+                self.source,
+                self.sha,
+                runner=lambda *_: self.fail("engine must not run"),
+            )
+
+    def test_refuses_symlink_directory_before_engine_runs(self):
+        (self.source / "linked").symlink_to(self.source / "receipts", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "unsafe_bundle_entry"):
+            replay.replay(self.binary, self.source, self.sha, runner=synthetic_runner)
 
     def test_refuses_wrong_external_result_digest(self):
         with self.assertRaises(ValueError):

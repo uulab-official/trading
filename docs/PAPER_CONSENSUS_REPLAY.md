@@ -23,10 +23,14 @@ supplied only if requested by the frozen development decision, in
 the original sequence. Prior REST cross-check receipts are retained,
 not claimed to have been repeated. The replay requires byte-identical
 final result and all recreated files, including the raw reports.
-Missing, altered or linked files fail closed; unrelated extra source
-files are not audited. The operator must use a stable private artifact
-directory and a trusted executable, not one downloaded from the
-artifact itself. Matching a digest does not establish who produced it.
+Missing, altered, linked, special or unexpected files and directories
+fail closed. Inventory traversal has explicit entry, depth, individual
+file and aggregate byte bounds. It checks the entire recreated path
+inventory as well as file digests. This is not a race-free filesystem
+snapshot; the operator must use a stable private artifact directory
+and a trusted executable outside it. Matching a digest does not
+establish who produced it. Keep log digests and other unrelated files
+outside the bundle directory.
 
 The matched-market public workflow performs a second, local replay
 after the original research, with the same built binary. The hash

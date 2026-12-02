@@ -117,6 +117,11 @@ enum Cli {
         #[arg(long)]
         expected_plan_sha256: String,
     },
+    /// Continuous bounded archive paper research; no orders or databases.
+    PaperContinuousResearch {
+        #[arg(long)]
+        input: std::path::PathBuf,
+    },
     /// Rolling out-of-sample strategy research; no orders or databases.
     PaperWalkForward {
         #[arg(long)]
@@ -259,6 +264,11 @@ async fn main() -> Result<()> {
             let plan = core::paper_sim::read_holdout_plan(&plan, &expected_plan_sha256)?;
             let input = core::paper_sim::read_archive_research_input(&input)?;
             let report = core::paper_sim::evaluate_holdout(&input, &plan)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Cli::PaperContinuousResearch { input } => {
+            let input = core::paper_sim::read_archive_research_input(&input)?;
+            let report = core::paper_sim::continuous_research(&input)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Cli::PaperWalkForward {
@@ -434,6 +444,7 @@ mod tests {
             Some("paper-holdout-plan"),
             Some("paper-holdout-evaluate"),
             Some("paper-walk-forward"),
+            Some("paper-continuous-research"),
         ] {
             let mut arguments = vec!["trading-server"];
             if let Some(command) = command {
