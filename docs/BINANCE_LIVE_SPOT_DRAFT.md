@@ -247,3 +247,52 @@ origin or the accuracy of operator-supplied funding baselines.
 Regression coverage is included in `test_binance_live_risk_snapshot.py`:
 review replay, inconsistent metrics, unsafe flags, stale/stopped observations,
 advanced archive prefix verification, bad digests and no-overwrite behavior.
+
+
+## Offline fee-adjusted FIFO execution accounting
+
+The terminal evidence writer now emits schema version 2. When a pre-order
+baseline is supplied it also retains the normalized post-order account
+and the empty all-symbol open-order observation. These private balances
+allow independent recomputation of the reported balance comparison.
+Version 1 evidence does not contain enough post-account detail for the
+new accounting review and is refused, rather than silently migrated.
+
+`tools/binance_live_fifo_review.py` performs a bounded, offline replay.
+It requires an independently pinned, canonical JSON manifest with mode
+`offline_spot_fifo_manifest`, version 1, account_ref and a chronological
+orders array. Each entry contains plan, baseline, evidence and ack. Each
+non-null reference is an object with file (a unique simple JSON filename
+in the manifest directory) and sha256. Ack may be null when the original
+acknowledgment is missing; the report explicitly records whether all
+acknowledgments were correlated. Retain the original file bytes and their
+independent digests, and keep the manifest and receipts in private storage.
+The CLI requires --manifest, --expected-manifest-sha256 and --output.
+
+The review independently recalculates terminal order totals and the
+pre/post account comparison before accounting. It requires a continuous,
+nonoverlapping, single-account balance chain beginning with positive
+USDT cash and no existing nonquote inventory. Missing cost basis,
+locked balances, inconsistent account identity, duplicate order or
+trade IDs, unexplained asset changes and nonzero commissions in a third
+asset are refused. The scope is at most 64 orders and 4,096 executions;
+it is not a complete broker trade-history importer.
+
+FIFO lots are based on actual quantities and quote amounts in the retained
+evidence. For buys, base-asset fees reduce acquired inventory and quote
+fees increase cost. For sells, quote fees reduce proceeds and base fees
+consume additional inventory cost. Exact rational arithmetic preserves
+nonterminating proportional cost allocations. The JSON includes exact
+numerators and denominators, eight-decimal truncated display values,
+per-asset commissions, remaining inventory cost and indicative FIFO
+realized P&L. Cash plus remaining cost minus initial cash must equal
+the sum of the realized P&L. No current price or unrealized P&L is inferred.
+
+These calculations assume the supplied execution and balance sequence is
+complete for the reviewed scope. Matching balances do not prove that
+offsetting external activity did not occur. The tool does not independently
+authenticate the source, establish funding flows, reconcile the entire
+broker account, calculate taxable profit or authorize another order.
+It never imports credentials or requests network access, and publishes
+only a new private output file. Do not use a new journal to bypass any
+unresolved order. The tests use synthetic fixtures only.
