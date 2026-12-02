@@ -6,7 +6,9 @@ import json
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -264,6 +266,81 @@ class LiveDraftTests(unittest.TestCase):
             )
         self.assertEqual(other.audit_integrity()["intent_count"], 0)
         self.assertEqual(self.count_orders(), 1)
+
+    def test_concurrent_approved_plans_share_one_durable_attempt_slot(self):
+        plan, digest = self.prepare()
+        second = {
+            **plan,
+            "terms": order.order_terms("BTC", "BUY", "1", "20", "20", "fixture-002"),
+        }
+        other_path = self.root / "second-plan.json"
+        other_digest = broker.publish(other_path, second)
+        other = order.OrderIntentJournal(self.root / "second.sqlite")
+        barrier = Barrier(2)
+        calls = []
+        guard = live.attempt_guard_path(self.state_dir, self.account_ref)
+
+        class FixtureClient:
+            def clock(self):
+                return NOW
+
+            def preflight(self, terms, account_ref):
+                return NOW
+
+            def validate_order(self, terms):
+                pass
+
+            def check_clock(self):
+                return NOW
+
+            def _submit_once(self, terms):
+                calls.append(terms["client_id"])
+                if not guard.is_file():
+                    raise AssertionError("missing durable attempt guard")
+                return {
+                    "symbol": terms["symbol"],
+                    "client_id": terms["client_id"],
+                    "order_id": 17,
+                    "transaction_ms": NOW,
+                }
+
+        def confirm(*_):
+            barrier.wait(timeout=5)
+            return True
+
+        def attempt(plan_path, sha, journal_path, ack_path):
+            try:
+                live.execute_once(
+                    FixtureClient(),
+                    plan_path=plan_path,
+                    plan_sha256=sha,
+                    journal_path=journal_path,
+                    state_dir=self.state_dir,
+                    ack_output=ack_path,
+                    confirm=confirm,
+                )
+            except (broker.Refused, FileExistsError):
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(
+                attempt,
+                self.root / "plan.json",
+                digest,
+                self.journal.path,
+                self.root / "ack.json",
+            )
+            second = pool.submit(
+                attempt, other_path, other_digest, other.path, self.root / "second-ack.json"
+            )
+            self.assertEqual(sorted([first.result(), second.result()]), [False, True])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(broker.decode(guard.read_bytes())["client_id"], calls[0])
+        self.assertEqual(
+            self.journal.audit_integrity()["intent_count"] + other.audit_integrity()["intent_count"],
+            1,
+        )
 
     def test_guard_requires_private_directory_and_strict_plan_schema(self):
         _, digest = self.prepare()
