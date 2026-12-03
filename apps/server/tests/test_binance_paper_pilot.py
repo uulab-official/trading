@@ -149,14 +149,14 @@ class PilotTests(unittest.TestCase):
         state = {"status": "paper_current", "last_report": {"retained": True}}
         with (
             patch.object(pilot, "inspect_start", return_value=(state, None, None, {})),
-            patch.object(
-                pilot.storage_guard, "check", return_value={"headroom_sufficient": False}
-            ),
+            patch.object(pilot.storage_guard, "check", return_value={"headroom_sufficient": False}),
             patch.object(supervisor, "read_state", return_value=state),
             patch.object(supervisor, "publish") as publish,
             patch.object(archive, "sync_once") as fetch,
             patch.object(supervisor, "cycle") as cycle,
-            self.assertRaisesRegex(supervisor.SupervisorError, "insufficient_paper_storage_headroom"),
+            self.assertRaisesRegex(
+                supervisor.SupervisorError, "insufficient_paper_storage_headroom"
+            ),
         ):
             pilot.run_locked(
                 self.session,
@@ -194,7 +194,9 @@ class PilotTests(unittest.TestCase):
             patch.object(supervisor, "publish") as publish,
             patch.object(recovery, "daily_backup_locked") as backup,
             patch.object(pilot, "new_evidence") as evidence,
-            self.assertRaisesRegex(supervisor.SupervisorError, "insufficient_paper_storage_headroom"),
+            self.assertRaisesRegex(
+                supervisor.SupervisorError, "insufficient_paper_storage_headroom"
+            ),
         ):
             pilot.run_locked(
                 self.session,
