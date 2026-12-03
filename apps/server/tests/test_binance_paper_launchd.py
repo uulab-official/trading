@@ -1,5 +1,6 @@
 """Network-free configuration export and manual-start launchd safety checks."""
 
+import hashlib
 import json
 import plistlib
 import sys
@@ -55,7 +56,7 @@ class LaunchdTests(unittest.TestCase):
         self.state = {"last_report": {}, "status": "paper_current"}
         self.prior = {"last_sample_ms": None, "historical_sampled_window_complete": False}
 
-    def config(self):
+    def config(self, **kwargs):
         with (
             patch.object(supervisor, "read_state", return_value=self.state),
             patch.object(launchd.pilot, "latest_anchor", return_value=self.prior) as audit,
@@ -68,6 +69,7 @@ class LaunchdTests(unittest.TestCase):
                 self.backups,
                 self.checkpoints,
                 self.logs,
+                **kwargs,
             )
         audit.assert_called_once()
         sync.assert_not_called()
@@ -91,6 +93,50 @@ class LaunchdTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             launchd.publish(output, {"RunAtLoad": True})
         self.assertEqual(plistlib.loads(output.read_bytes()), config)
+
+    def storage_policy(self):
+        path = self.root / "storage-policy.json"
+        value = {
+            "version": 1,
+            "mode": "paper_storage_budget",
+            "roles": {
+                role: {"free_mib": 1, "free_inodes": 1} for role in launchd.storage_guard.ROLES
+            },
+        }
+        raw = archive.canonical(value).encode("ascii")
+        path.write_bytes(raw)
+        return path, hashlib.sha256(raw).hexdigest()
+
+    def test_export_passes_pinned_storage_policy_to_foreground_process(self):
+        path, digest = self.storage_policy()
+        with patch.object(
+            launchd.storage_guard, "check", return_value={"headroom_sufficient": True}
+        ) as check:
+            config = self.config(storage_policy_path=path, storage_policy_sha256=digest)
+        check.assert_called_once()
+        args = config["ProgramArguments"]
+        self.assertEqual(args[args.index("--storage-policy") + 1], str(path.resolve()))
+        self.assertEqual(args[args.index("--storage-policy-sha256") + 1], digest)
+        self.assertFalse(config["RunAtLoad"])
+        self.assertFalse(config["KeepAlive"])
+
+    def test_storage_export_refuses_missing_digest_mismatch_and_insufficient_space(self):
+        path, digest = self.storage_policy()
+        for kwargs in (
+            {"storage_policy_path": path},
+            {"storage_policy_sha256": digest},
+            {"storage_policy_path": path, "storage_policy_sha256": "0" * 64},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    self.config(**kwargs)
+        with (
+            patch.object(
+                launchd.storage_guard, "check", return_value={"headroom_sufficient": False}
+            ),
+            self.assertRaisesRegex(ValueError, "insufficient_paper_storage_headroom"),
+        ):
+            self.config(storage_policy_path=path, storage_policy_sha256=digest)
 
     def test_refuses_existing_logs_and_nonprivate_directory(self):
         config = self.config()

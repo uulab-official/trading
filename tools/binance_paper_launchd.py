@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 from tools import binance_paper_forward_supervisor as supervisor
 from tools import binance_paper_pilot as pilot
 from tools import binance_paper_recovery as recovery
+from tools import binance_paper_storage_guard as storage_guard
 from tools import binance_public_archive as archive
 
 
@@ -44,7 +45,13 @@ def build_config(
     log_dir,
     *,
     poll_seconds=300,
+    storage_policy_path=None,
+    storage_policy_sha256=None,
 ):
+    require(
+        (storage_policy_path is None) == (storage_policy_sha256 is None),
+        "storage_policy_and_digest_required_together",
+    )
     require(type(poll_seconds) is int and 60 <= poll_seconds <= 300, "invalid_poll")
     template_path = supervisor.regular(template_path)
     require(archive.read_template(template_path) == session.template, "template_changed")
@@ -112,6 +119,20 @@ def build_config(
     ]
     if supervisor.is_partitioned(session):
         args.append("--partitioned")
+    if storage_policy_path is not None:
+        policy_path = supervisor.regular(storage_policy_path)
+        for directory in (session.directory, backups, checkpoints, logs):
+            require(not policy_path.is_relative_to(directory), "storage_policy_overlaps_state")
+        require(
+            policy_path not in (session.archive_path, session.binary, template_path, evidence),
+            "storage_policy_overlaps_input",
+        )
+        policy = storage_guard.load_policy(policy_path, storage_policy_sha256)
+        report = storage_guard.check(session, evidence, backups, checkpoints, policy)
+        require(report["headroom_sufficient"], "insufficient_paper_storage_headroom")
+        args.extend(
+            ["--storage-policy", str(policy_path), "--storage-policy-sha256", storage_policy_sha256]
+        )
     return {
         "Label": label,
         "ProgramArguments": args,
@@ -149,6 +170,8 @@ def main(argv=None):
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
     parser.add_argument("--log-dir", type=Path, required=True)
     parser.add_argument("--poll-seconds", type=int, default=300)
+    parser.add_argument("--storage-policy", type=Path)
+    parser.add_argument("--storage-policy-sha256")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
@@ -161,6 +184,8 @@ def main(argv=None):
             args.checkpoint_dir,
             args.log_dir,
             poll_seconds=args.poll_seconds,
+            storage_policy_path=args.storage_policy,
+            storage_policy_sha256=args.storage_policy_sha256,
         )
         output = args.output.parent.resolve(strict=True) / args.output.name
         for directory in (
@@ -178,6 +203,7 @@ def main(argv=None):
                     "label": config["Label"],
                     "service_installed": False,
                     "service_started": False,
+                    "storage_policy_pinned": args.storage_policy is not None,
                     "live_orders_enabled": False,
                     "safe_to_submit": False,
                 }

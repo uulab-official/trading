@@ -120,6 +120,101 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(list(self.accounts.iterdir()), [])
         self.assertEqual(list(self.checkpoints.iterdir()), [])
 
+    def test_storage_preflight_reports_insufficiency_without_writing_state(self):
+        report = {"headroom_sufficient": False, "filesystem_groups": []}
+        with (
+            patch.object(pilot.storage_guard, "check", return_value=report) as storage,
+            patch.object(archive, "sync_once") as fetch,
+            patch.object(supervisor, "publish") as publish,
+        ):
+            result = pilot.preflight(
+                self.session,
+                self.evidence,
+                self.backups,
+                self.checkpoints,
+                initialize=True,
+                storage_policy={"fixture": True},
+                clock=self.clock,
+            )
+        storage.assert_called_once()
+        fetch.assert_not_called()
+        publish.assert_not_called()
+        self.assertFalse(result["configuration_checks_pass"])
+        self.assertEqual(result["storage_headroom"], report)
+        self.assertFalse(self.evidence.exists())
+        self.assertFalse(self.session.state_path.exists())
+
+    def test_storage_guard_halts_before_public_fetch_or_ledger_write(self):
+        paths = pilot.validate_paths(self.session, self.evidence, self.backups, self.checkpoints)
+        state = {"status": "paper_current", "last_report": {"retained": True}}
+        with (
+            patch.object(pilot, "inspect_start", return_value=(state, None, None, {})),
+            patch.object(pilot.storage_guard, "check", return_value={"headroom_sufficient": False}),
+            patch.object(supervisor, "read_state", return_value=state),
+            patch.object(supervisor, "publish") as publish,
+            patch.object(archive, "sync_once") as fetch,
+            patch.object(supervisor, "cycle") as cycle,
+            self.assertRaisesRegex(
+                supervisor.SupervisorError, "insufficient_paper_storage_headroom"
+            ),
+        ):
+            pilot.run_locked(
+                self.session,
+                *paths,
+                None,
+                initialize=False,
+                begin_evidence=True,
+                loop=False,
+                poll_seconds=300,
+                clock=self.clock,
+                storage_policy={"fixture": True},
+            )
+        fetch.assert_not_called()
+        cycle.assert_not_called()
+        publish.assert_called_once_with(
+            self.session, state, "halted", "pilot_storage_refused", self.clock
+        )
+
+    def test_storage_guard_refuses_backup_if_space_drops_after_cycle(self):
+        paths = pilot.validate_paths(self.session, self.evidence, self.backups, self.checkpoints)
+        state = {
+            "status": "paper_current",
+            "last_success_ms": self.now,
+            "last_report": {"retained": True},
+        }
+        with (
+            patch.object(pilot, "inspect_start", return_value=(state, None, None, {})),
+            patch.object(
+                pilot.storage_guard,
+                "check",
+                side_effect=[{"headroom_sufficient": True}, {"headroom_sufficient": False}],
+            ),
+            patch.object(archive, "sync_once", return_value="caught_up"),
+            patch.object(supervisor, "cycle", return_value=state),
+            patch.object(supervisor, "publish") as publish,
+            patch.object(recovery, "daily_backup_locked") as backup,
+            patch.object(pilot, "new_evidence") as evidence,
+            self.assertRaisesRegex(
+                supervisor.SupervisorError, "insufficient_paper_storage_headroom"
+            ),
+        ):
+            pilot.run_locked(
+                self.session,
+                *paths,
+                None,
+                initialize=False,
+                begin_evidence=True,
+                loop=False,
+                poll_seconds=300,
+                clock=self.clock,
+                storage_policy={"fixture": True},
+            )
+        backup.assert_not_called()
+        evidence.assert_not_called()
+        publish.assert_called_once_with(
+            self.session, state, "halted", "pilot_evidence_or_backup_refused", self.clock
+        )
+
     def test_preflight_refuses_reserved_paths_and_conflicting_start_flags(self):
         for evidence, flags in (
             (Path(f"{self.path}.STOP"), {"initialize": True}),
