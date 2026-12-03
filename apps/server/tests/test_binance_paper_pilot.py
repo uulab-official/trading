@@ -331,6 +331,7 @@ class PilotTests(unittest.TestCase):
             "head_sha256": "a" * 64,
             "last_sample_ms": self.now - 1000,
             "historical_sampled_window_complete": False,
+            "independent_head_verified": True,
         }
         recovery.publish_json_exclusive(
             pilot.anchor_path(anchors, 1), pilot.anchor_record(self.session, prior)
@@ -357,12 +358,11 @@ class PilotTests(unittest.TestCase):
             with (
                 self.subTest(corrupt=corrupt, current_at_recheck=current_at_recheck),
                 patch.object(pilot, "inspect_start", return_value=(state, prior, None, {})),
-                patch.object(soak, "report", return_value=prior),
                 patch.object(archive, "sync_once", return_value="caught_up"),
                 patch.object(supervisor, "cycle", return_value=state),
                 patch.object(recovery, "daily_backup_locked"),
                 patch.object(pilot, "sample_and_anchor", return_value=current),
-                patch.object(pilot, "latest_anchor", return_value=checked) as final_audit,
+                patch.object(pilot, "latest_anchor", side_effect=[prior, checked]) as final_audit,
                 patch.object(supervisor, "publish") as publish,
                 patch.object(pilot, "outcome", wraps=pilot.outcome) as outcome,
             ):
@@ -392,9 +392,104 @@ class PilotTests(unittest.TestCase):
                     self.assertTrue(result["evidence"]["historical_sampled_window_complete"])
                     self.assertTrue(result["evidence"]["independent_head_verified"])
                     publish.assert_not_called()
-                final_audit.assert_called_once_with(
+                self.assertEqual(final_audit.call_count, 2)
+                final_audit.assert_called_with(
                     self.session, self.evidence, anchors, clock=self.clock
                 )
+
+    def test_older_receipt_damage_halts_running_pilot_before_next_collection(self):
+        paths = pilot.validate_paths(self.session, self.evidence, self.backups, self.checkpoints)
+        anchors = paths[2]
+        anchors.mkdir()
+        genesis = {"samples": 0, "head_sha256": "a" * 64}
+        prior = {
+            "samples": 1,
+            "head_sha256": "b" * 64,
+            "last_sample_ms": self.now - 1000,
+            "historical_sampled_window_complete": False,
+            "independent_head_verified": True,
+        }
+        for row in (genesis, prior):
+            recovery.publish_json_exclusive(
+                pilot.anchor_path(anchors, row["samples"]),
+                pilot.anchor_record(self.session, row),
+            )
+        older = pilot.anchor_path(anchors, 0)
+        newest = pilot.anchor_path(anchors, 1).read_bytes()
+        original = older.read_bytes()
+        state = {"status": "paper_current", "last_report": {"retained": True}}
+        for missing in (False, True):
+            if missing:
+                older.unlink()
+            else:
+                older.write_bytes(b"{}")
+            with (
+                self.subTest(missing=missing),
+                patch.object(pilot, "inspect_start", return_value=(state, prior, None, {})),
+                patch.object(supervisor, "read_state", return_value=state),
+                patch.object(supervisor, "publish") as publish,
+                patch.object(archive, "sync_once") as fetch,
+                patch.object(supervisor, "cycle") as cycle,
+                patch.object(pilot, "sample_and_anchor") as sample,
+                self.assertRaises(supervisor.SupervisorError),
+            ):
+                pilot.run_locked(
+                    self.session,
+                    *paths,
+                    None,
+                    initialize=False,
+                    begin_evidence=False,
+                    loop=False,
+                    poll_seconds=300,
+                    clock=self.clock,
+                )
+            fetch.assert_not_called()
+            cycle.assert_not_called()
+            sample.assert_not_called()
+            publish.assert_called_once_with(
+                self.session, state, "halted", "pilot_precycle_refused", self.clock
+            )
+            self.assertEqual(pilot.anchor_path(anchors, 1).read_bytes(), newest)
+            older.write_bytes(original)
+
+    def test_stop_during_full_receipt_replay_prevents_market_request(self):
+        paths = pilot.validate_paths(self.session, self.evidence, self.backups, self.checkpoints)
+        prior = {
+            "samples": 1,
+            "head_sha256": "a" * 64,
+            "last_sample_ms": self.now - 1000,
+            "historical_sampled_window_complete": False,
+            "independent_head_verified": True,
+        }
+        state = {"status": "paper_current", "reason": None, "last_report": {}}
+        halted = {**state, "status": "halted", "reason": "operator_stop"}
+
+        def stop_during_audit(*args, **kwargs):
+            self.session.stop_path.touch()
+            return prior
+
+        with (
+            patch.object(pilot, "inspect_start", return_value=(state, prior, None, {})),
+            patch.object(pilot, "latest_anchor", side_effect=stop_during_audit),
+            patch.object(supervisor, "publish", return_value=halted) as publish,
+            patch.object(archive, "sync_once") as fetch,
+            patch.object(supervisor, "cycle") as cycle,
+        ):
+            result = pilot.run_locked(
+                self.session,
+                *paths,
+                None,
+                initialize=False,
+                begin_evidence=False,
+                loop=True,
+                poll_seconds=300,
+                clock=self.clock,
+            )
+        fetch.assert_not_called()
+        cycle.assert_not_called()
+        publish.assert_called_once_with(self.session, state, "halted", "operator_stop", self.clock)
+        self.assertEqual(result["paper_status"], "halted")
+        self.assertEqual(result["archive_status"], "not_collected")
 
     def test_precycle_integrity_failure_latches_halted_before_collection(self):
         state = {"status": "paper_current", "last_report": {}}
