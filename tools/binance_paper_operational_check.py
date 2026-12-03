@@ -192,6 +192,7 @@ def inspect(session, evidence, backups, checkpoints, *, expected_head=None, cloc
         "current_observation_verified": False,
         "operator_attention_required": True,
         "market_request_performed": False,
+        "atomic_observation": False,
         "continuous_uptime_proven": False,
         "profitability_proven": False,
         "actual_broker_authentication_verified": False,
@@ -223,6 +224,17 @@ def inspect(session, evidence, backups, checkpoints, *, expected_head=None, cloc
         result["phase"] = "daily_backup"
         result["backup"] = backup_observation(session, backups, checkpoints, first)
 
+        result["phase"] = "receipt_recheck"
+        checked = result["evidence"]
+        latest = pilot.latest_anchor(session, evidence, anchors, clock=clock)
+        require(
+            latest["independent_head_verified"] is True
+            and latest["head_sha256"] == checked["head_sha256"]
+            and latest["samples"] == checked["samples"]
+            and latest["historical_sampled_window_complete"]
+            is checked["historical_sampled_window_complete"],
+            "evidence_changed_during_review",
+        )
         result["phase"] = "final_observation"
         final = ops.collect(session, clock=clock, max_age_ms=MAX_AGE_MS)
         finished = clock()
@@ -236,40 +248,34 @@ def inspect(session, evidence, backups, checkpoints, *, expected_head=None, cloc
             "unsafe_final_observation",
         )
         require(observed_key(first) == observed_key(final), "paper_observation_changed")
-        checked = result["evidence"]
+        # No second long full-chain audit after the final market-state read.
+        # Check the observed evidence tail once more; a concurrent writer can
+        # still move any of these files after the point-in-time check.
+        with archive.connection(evidence, readonly=True) as db:
+            rows = db.execute("SELECT count, head FROM soak_meta LIMIT 2").fetchall()
         require(
-            0 <= finished - checked["last_sample_ms"] <= soak.MAX_GAP_MS
-            and checked["last_deep_ms"] is not None
-            and 0 <= finished - checked["last_deep_ms"] <= soak.MAX_DEEP_GAP_MS
-            and 0 <= finished - final["supervisor"]["last_success_ms"] <= MAX_AGE_MS
-            and 0 <= finished - final["archive"]["last_success_ms"] <= MAX_AGE_MS,
-            "operations_observation_stale",
+            len(rows) == 1
+            and rows[0]["count"] == checked["samples"]
+            and rows[0]["head"] == checked["head_sha256"],
+            "evidence_changed_during_review",
         )
-        # Refuse a new STOP or appended sample during this bounded observation.
-        require(
-            not os.path.lexists(session.stop_path)
-            and not archive.stop_requested(session.archive_path),
-            "operator_stop",
-        )
-        latest = soak.report(session, evidence, expected_head=checked["head_sha256"], clock=clock)
-        require(latest["samples"] == checked["samples"], "evidence_changed_during_review")
         finished = clock()
         require(
             latest["evidence_current"] is True
-            and 0 <= finished - final["archive"]["last_success_ms"] <= MAX_AGE_MS
-            and 0 <= finished - final["supervisor"]["last_success_ms"] <= MAX_AGE_MS
             and 0 <= finished - checked["last_sample_ms"] <= soak.MAX_GAP_MS
-            and 0 <= finished - checked["last_deep_ms"] <= soak.MAX_DEEP_GAP_MS,
+            and checked["last_deep_ms"] is not None
+            and 0 <= finished - checked["last_deep_ms"] <= soak.MAX_DEEP_GAP_MS
+            and 0 <= finished - final["archive"]["last_success_ms"] <= MAX_AGE_MS
+            and 0 <= finished - final["supervisor"]["last_success_ms"] <= MAX_AGE_MS,
             "operations_observation_stale",
         )
         step = archive.INTERVALS[final["archive"]["interval"]]
         target = (finished - archive.CLOSE_GRACE_MS) // step * step - step
         require(target == final["archive"]["last_open_ms"], "new_closed_bar_not_observed")
-        require(
-            not os.path.lexists(session.stop_path)
-            and not archive.stop_requested(session.archive_path),
-            "operator_stop",
-        )
+        if os.path.lexists(session.stop_path) or archive.stop_requested(session.archive_path):
+            result["status"] = "halted"
+            result["as_of_ms"] = finished
+            return result
         result["as_of_ms"] = finished
         result["phase"] = "complete"
         if checked["historical_sampled_window_complete"]:
