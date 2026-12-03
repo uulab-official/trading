@@ -119,6 +119,26 @@ jobs:
       run: |
         isort --check-only --diff packages/ apps/ tools/
 
+  macos-paper-host:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v5.1.0
+      with:
+        persist-credentials: false
+
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v6.3.0
+      with:
+        python-version: '3.11'
+
+    - name: Verify native macOS paper host contracts
+      run: |
+        test "$(uname -s)" = Darwin
+        python tools/offline_checks.py --paper-host
+
   docker:
     runs-on: ubuntu-latest
     needs: [test, lint]
@@ -172,7 +192,7 @@ jobs:
 
   build-and-push:
     runs-on: ubuntu-latest
-    needs: [test, lint, docker]
+    needs: [test, lint, docker, macos-paper-host]
     if: github.event_name == 'workflow_dispatch' && inputs.publish_image == true
     permissions:
       contents: read
@@ -219,7 +239,7 @@ jobs:
 
   create-release:
     runs-on: ubuntu-latest
-    needs: [test, lint, docker]
+    needs: [test, lint, docker, macos-paper-host]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
