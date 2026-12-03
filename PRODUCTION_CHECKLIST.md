@@ -284,3 +284,29 @@ paper-only candidate require their own exact-head tests.
 The paper-only candidate does not establish profitability or continuous
 uptime, and no release, merge, image publication or live execution is
 authorized solely by a successful code test.
+
+
+## December 3 — paper-only release consolidation
+
+PR #54 (operational recovery), PR #55 (customer setup) and PR #56
+(operational check) passed their individual Python 3.10/3.11/3.12, lint
+and Docker workflows and were merged into main. PR #54 also passed its
+actual public-data smoke. References: [#54 CI](https://github.com/uulab-official/trading/actions/runs/47016777742),
+[#54 public smoke](https://github.com/uulab-official/trading/actions/runs/47016777794),
+[#55 CI](https://github.com/uulab-official/trading/actions/runs/47017154525),
+[#56 CI](https://github.com/uulab-official/trading/actions/runs/47018117585).
+The consolidated main commit is `8d85020d9a1164ba9b700ac69bba04ed1efe4c94`;
+its own push CI is [47020274278](https://github.com/uulab-official/trading/actions/runs/47020274278).
+
+The integrated public-data smoke now also checks the local operational
+review and independently portable evidence archive from the same
+temporary, Rust-backed paper session. It correlates the evidence head,
+the actual backup digest and the historical archive manifest. This
+extends bounded acceptance coverage; the new candidate must pass its
+own exact-head CI and public smoke before merge. No independent host
+acceptance or 14-day elapsed run is implied.
+
+PR #53 remains a separate draft. Actual broker lifecycle validation,
+real elapsed 14-day operation, independent cost-adjusted research and
+release approval remain outstanding. No live trading or deployment
+is authorized by these merges.

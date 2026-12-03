@@ -88,6 +88,95 @@ class SmokeTests(unittest.TestCase):
         with self.assertRaises(supervisor.SupervisorError):
             self.verify()
 
+    def integrated_receipts(self):
+        observed = {
+            "mode": "local_paper_operations_check",
+            "phase": "complete",
+            "status": "reported_current",
+            "paper_status": "reported_current",
+            "current_observation_verified": True,
+            "operator_attention_required": False,
+            "market_request_performed": False,
+            "atomic_observation": False,
+            "continuous_uptime_proven": False,
+            "profitability_proven": False,
+            "actual_broker_authentication_verified": False,
+            "live_orders_enabled": False,
+            "safe_to_submit": False,
+            "evidence": {
+                "head_sha256": self.anchored["head_sha256"],
+                "samples": 1,
+                "local_receipt_chain_verified": True,
+                "external_head_matched": True,
+                "historical_sampled_window_complete": False,
+            },
+            "backup": {
+                "bundle_sha256": "d" * 64,
+                "digest_matches_local_receipt": True,
+                "economic_replay_performed": False,
+            },
+        }
+        archived = {
+            "mode": smoke.retained.MODE,
+            "head_sha256": self.anchored["head_sha256"],
+            "manifest_sha256": "e" * 64,
+            "samples": 1,
+            "receipt_sequence_verified": True,
+            "historical_sampled_window_complete": False,
+            "first_qualifying_window": None,
+            "current_health_verified": False,
+            "continuous_uptime_proven": False,
+            "profitability_proven": False,
+            "active_session_restore_supported": False,
+            "live_orders_enabled": False,
+            "safe_to_submit": False,
+        }
+        return observed, archived, self.anchored, {"bundle_sha256": "d" * 64}
+
+    def test_integrated_receipts_agree_without_authorizing_orders(self):
+        observed, archived, anchored, verified = self.integrated_receipts()
+        result = smoke.verify_operational_receipts(observed, archived, anchored, verified)
+        self.assertTrue(result["historical_evidence_archive_verified"])
+        self.assertTrue(result["operational_evidence_and_backup_verified"])
+        self.assertEqual(result["historical_evidence_manifest_sha256"], "e" * 64)
+        observed.update(
+            status="risk_blocked", paper_status="risk_blocked", operator_attention_required=True
+        )
+        anchored["last_status"] = "risk_blocked"
+        result = smoke.verify_operational_receipts(observed, archived, anchored, verified)
+        self.assertEqual(result["operational_check_status"], "risk_blocked")
+
+    def test_integrated_receipts_refuse_inconsistent_heads_and_unsafe_claims(self):
+        for index, field, value in (
+            (0, "current_observation_verified", False),
+            (0, "operator_attention_required", True),
+            (0, "safe_to_submit", True),
+            (0, "profitability_proven", True),
+            (1, "head_sha256", "f" * 64),
+            (1, "active_session_restore_supported", True),
+            (1, "receipt_sequence_verified", False),
+            (1, "manifest_sha256", "invalid"),
+            (3, "bundle_sha256", "f" * 64),
+        ):
+            inputs = self.integrated_receipts()
+            inputs[index][field] = value
+            with self.subTest(index=index, field=field):
+                with self.assertRaises(supervisor.SupervisorError):
+                    smoke.verify_operational_receipts(*inputs)
+
+    def test_integrated_receipts_require_pinned_evidence_and_backup(self):
+        for section, field, value in (
+            ("evidence", "external_head_matched", False),
+            ("evidence", "samples", 2),
+            ("backup", "digest_matches_local_receipt", False),
+            ("backup", "economic_replay_performed", True),
+        ):
+            inputs = self.integrated_receipts()
+            inputs[0][section][field] = value
+            with self.subTest(section=section, field=field):
+                with self.assertRaises(supervisor.SupervisorError):
+                    smoke.verify_operational_receipts(*inputs)
+
 
 if __name__ == "__main__":
     unittest.main()

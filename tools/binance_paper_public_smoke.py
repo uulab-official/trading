@@ -10,7 +10,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools import binance_paper_evidence_archive as retained
 from tools import binance_paper_forward_supervisor as supervisor
+from tools import binance_paper_operational_check as health
 from tools import binance_paper_ops as ops
 from tools import binance_paper_pilot as pilot
 from tools import binance_paper_recovery as recovery
@@ -71,6 +73,72 @@ def verify_observation(result, anchored, state, audit):
         "pilot_smoke_audit_refused",
     )
     return report
+
+
+def verify_operational_receipts(observed, archived, anchored, verified):
+    """Bind the independently reviewed current state and historical archive."""
+    head = soak.digest_text(anchored["head_sha256"])
+    status = anchored["last_status"]
+    require(
+        status in soak.GOOD
+        and observed["mode"] == "local_paper_operations_check"
+        and observed["phase"] == "complete"
+        and observed["status"] == status
+        and observed["paper_status"] == status
+        and observed["current_observation_verified"] is True
+        and observed["operator_attention_required"] is (status != "reported_current"),
+        "integrated_paper_health_refused",
+    )
+    for name in (
+        "market_request_performed",
+        "atomic_observation",
+        "continuous_uptime_proven",
+        "profitability_proven",
+        "actual_broker_authentication_verified",
+        "live_orders_enabled",
+        "safe_to_submit",
+    ):
+        require(observed[name] is False, "unsafe_operational_receipt")
+    evidence = observed["evidence"]
+    backup = observed["backup"]
+    require(
+        evidence["head_sha256"] == head
+        and evidence["samples"] == anchored["samples"] == 1
+        and evidence["local_receipt_chain_verified"] is True
+        and evidence["external_head_matched"] is True
+        and evidence["historical_sampled_window_complete"] is False,
+        "integrated_evidence_mismatch",
+    )
+    require(
+        backup["bundle_sha256"] == soak.digest_text(verified["bundle_sha256"])
+        and backup["digest_matches_local_receipt"] is True
+        and backup["economic_replay_performed"] is False,
+        "integrated_backup_mismatch",
+    )
+    require(
+        archived["mode"] == retained.MODE
+        and archived["head_sha256"] == head
+        and archived["samples"] == 1
+        and archived["receipt_sequence_verified"] is True
+        and archived["historical_sampled_window_complete"] is False
+        and archived["first_qualifying_window"] is None,
+        "integrated_historical_archive_refused",
+    )
+    for name in (
+        "current_health_verified",
+        "continuous_uptime_proven",
+        "profitability_proven",
+        "active_session_restore_supported",
+        "live_orders_enabled",
+        "safe_to_submit",
+    ):
+        require(archived[name] is False, "unsafe_historical_archive")
+    return {
+        "operational_check_status": status,
+        "operational_evidence_and_backup_verified": True,
+        "historical_evidence_archive_verified": True,
+        "historical_evidence_manifest_sha256": soak.digest_text(archived["manifest_sha256"]),
+    }
 
 
 def run(binary, output):
@@ -139,9 +207,18 @@ def run(binary, output):
             and archive.stop_requested(recovered.archive_path),
             "pilot_smoke_restore_mismatch",
         )
+        # Exercise the merged local health and portable evidence paths on
+        # the actual public-data paper session, not opaque test backup bytes.
+        retained_path = root / "historical-evidence"
+        head = anchored["head_sha256"]
+        manifest_sha = retained.capture(session, evidence, checkpoints, retained_path, head)
+        archived = retained.verify(retained_path, manifest_sha, head)
+        observed = health.inspect(session, evidence, backups, checkpoints, expected_head=head)
+        integrated = verify_operational_receipts(observed, archived, anchored, verified)
         summary = {
             "version": 1,
             "mode": "actual_public_market_paper_smoke",
+            **integrated,
             "live_orders_enabled": False,
             "safe_to_submit": False,
             "operational_approval": False,
