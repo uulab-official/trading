@@ -11,6 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from tools import binance_paper_evidence_archive as retained
 from tools import binance_paper_forward_supervisor as supervisor
 from tools import binance_paper_ops as ops
 from tools import binance_paper_pilot as pilot
@@ -312,6 +313,18 @@ def run(binary, *, partitioned=False):
             ]
             == second_pilot["evidence"]["head_sha256"]
         )
+        retained_path = root / "historical-evidence"
+        retained_head = second_pilot["evidence"]["head_sha256"]
+        retained_sha = retained.capture(
+            pilot_session, evidence, checkpoints, retained_path, retained_head, clock=feed.clock
+        )
+        reviewed_evidence = retained.verify(
+            retained_path, retained_sha, retained_head, clock=feed.clock
+        )
+        assert reviewed_evidence["samples"] == 2
+        assert reviewed_evidence["receipt_sequence_verified"] is True
+        assert reviewed_evidence["safe_to_submit"] is False
+        assert reviewed_evidence["active_session_restore_supported"] is False
         interrupted_pilot_checked = verify_interrupted_pilot(
             pilot_session,
             evidence,
@@ -320,6 +333,11 @@ def run(binary, *, partitioned=False):
             feed,
             second_pilot["evidence"],
         )
+        # The unanchored observation in the crashed source must not affect
+        # the previously completed portable evidence archive.
+        assert retained.verify(
+            retained_path, retained_sha, retained_head, clock=feed.clock
+        ) == reviewed_evidence
         return {
             "mode": "synthetic_paper_recovery_lab",
             "live_orders_enabled": False,
@@ -328,6 +346,7 @@ def run(binary, *, partitioned=False):
             "whole_session_migration_checked": migration_checked,
             "foreground_pilot_checked": True,
             "interrupted_evidence_restart_checked": interrupted_pilot_checked,
+            "portable_historical_evidence_checked": True,
             "simulated_interval": "1h",
             "session_sha256": previous["session_sha256"],
             "accounts": previous["accounts"],
@@ -344,6 +363,7 @@ def run(binary, *, partitioned=False):
                 "abrupt_exit_after_sample_commit",
                 "unanchored_evidence_restart_halt",
                 "prior_evidence_and_account_report_preserved",
+                "portable_evidence_archive_replay_after_source_crash",
             ],
             "elapsed_seconds": round(time.monotonic() - started, 3),
         }
