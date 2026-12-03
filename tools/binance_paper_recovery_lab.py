@@ -335,9 +335,10 @@ def run(binary, *, partitioned=False):
         )
         # The unanchored observation in the crashed source must not affect
         # the previously completed portable evidence archive.
-        assert retained.verify(
-            retained_path, retained_sha, retained_head, clock=feed.clock
-        ) == reviewed_evidence
+        assert (
+            retained.verify(retained_path, retained_sha, retained_head, clock=feed.clock)
+            == reviewed_evidence
+        )
         return {
             "mode": "synthetic_paper_recovery_lab",
             "live_orders_enabled": False,
