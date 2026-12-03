@@ -71,3 +71,19 @@ sample. Use the existing soak report to review completed evidence instead
 of restarting its collection. A STOP marker detected between cycles prevents
 the next public request; this does not imply instant interruption of an
 already in-flight request.
+
+
+## Optional storage headroom checks
+
+To preserve the same explicit storage budget across manual starts, pass
+`--storage-policy /private/storage-policy.json --storage-policy-sha256 DIGEST`
+to the exporter. Use the policy contract described in
+[BINANCE_PAPER_PILOT.md](BINANCE_PAPER_PILOT.md). Both arguments are required
+together. The exporter refuses an invalid or insufficient budget and
+includes the absolute path and exact digest in the generated argument
+vector. On manual launch the pilot independently reloads the pinned policy
+and measures its own runtime filesystem capacity, including its temporary
+staging directory. The exporter cannot establish the future launch
+environment's capacity. Log growth and other processes still require
+separate operator monitoring. Without the optional flags no physical
+storage policy is enforced. RunAtLoad and KeepAlive remain false.
