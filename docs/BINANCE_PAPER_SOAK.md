@@ -110,7 +110,11 @@ Before reporting a qualifying sampled window the foreground operator now
 replays the full evidence chain against every independent receipt and checks
 the resulting head and sample count. A corrupt, incomplete or unverified
 receipt sequence latches a halt rather than producing a successful
-completion. These checks do not prove continuous uptime or profitability.
+completion. A qualifying historical window ends the loop even if the
+full recheck takes long enough that its most recent sample is no longer
+current. The current-completion flag and CLI health exit status remain
+freshness-dependent; an old qualifying window is not current health.
+These checks do not prove continuous uptime or profitability.
 
 The Docker builder's existing network-disabled Rust recovery lab now also
 creates a separate child process that commits a synthetic observation to the
