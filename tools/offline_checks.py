@@ -67,6 +67,7 @@ def main():
         ("apps/server/tests", "test_paper_continuous_research.py"),
         ("apps/server/tests", "test_binance_paper_forward_supervisor.py"),
         ("apps/server/tests", "test_binance_paper_ops.py"),
+        ("apps/server/tests", "test_binance_paper_operational_check.py"),
         ("apps/server/tests", "test_binance_paper_soak.py"),
         ("apps/server/tests", "test_binance_paper_pilot.py"),
         ("apps/server/tests", "test_binance_paper_launchd.py"),
