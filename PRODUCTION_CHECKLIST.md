@@ -252,3 +252,35 @@ file digest is not proof of authenticated broker origin.
   [CI](https://github.com/uulab-official/trading/actions/runs/46662025023).
   The combined balance/visible-order review is a stricter offline screen;
   actual authenticated order lifecycle evidence is still outstanding.
+
+
+## December 3 — paper-only operational recovery release candidate
+
+This change set is deliberately separated from draft PR #53. It does not
+introduce a production order transport or change the existing execution
+policy. The previously reviewed source revision `9d19ffd` passed Python
+3.10/3.11/3.12, lint and Docker ([CI 47011728254](https://github.com/uulab-official/trading/actions/runs/47011728254)).
+A real public BTCUSDT one-hour data smoke recorded 48 closed candles,
+two simulated strategies, one deep-audited observation and a verified
+stopped restore ([47013692149](https://github.com/uulab-official/trading/actions/runs/47013692149)).
+That later source revision passed Python tests but its Docker job was
+skipped after a formatting failure. The formatting fix and extracted
+paper-only candidate require their own exact-head tests.
+
+- [x] Fail-closed pilot startup and complete independent receipt-chain
+  replay before historical sample-window acceptance (implementation).
+- [x] Portable, digest-pinned pilot evidence archive, standalone SQLite
+  snapshot and retained receipt-byte chain; separate from account restore.
+- [x] Archive verifier rejects unsafe files, malformed or modified receipts,
+  unexpected SQLite sidecars and observed mutations during audit
+  (implementation and regression coverage).
+- [ ] Confirm exact-head CI, including both Rust-backed Docker recovery-lab
+  storage modes, and the bounded actual public data smoke.
+- [ ] Exercise the actual operator host, retained backup/restore procedures,
+  measured recovery times and the real elapsed 14-day sampled paper window.
+- [ ] Independent research acceptance after costs; prior studies were blocked.
+- [ ] Actual broker sandbox authentication and lifecycle reconciliation.
+
+The paper-only candidate does not establish profitability or continuous
+uptime, and no release, merge, image publication or live execution is
+authorized solely by a successful code test.
