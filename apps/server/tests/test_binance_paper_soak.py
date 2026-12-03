@@ -1,17 +1,22 @@
 """Synthetic clock and local SQLite evidence tests; no market or broker request."""
 
 import copy
+import shutil
 import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
+from tools import binance_paper_evidence_archive as retained
 from tools import binance_paper_forward_supervisor as supervisor
+from tools import binance_paper_pilot as pilot
+from tools import binance_paper_recovery as recovery
 from tools import binance_paper_soak as soak
 from tools import binance_public_archive as archive
 
@@ -88,6 +93,137 @@ class SoakTests(unittest.TestCase):
         return soak.sample(
             self.session, self.path, collector=collector or self.collect, clock=self.clock
         )
+
+    def retained_fixture(self):
+        self.init()
+        root = self.path.parent
+        archive.create(self.session.archive_path, "DEMOUSDT", "15m", START)
+        checkpoints = root / "checkpoints"
+        checkpoints.mkdir()
+        anchors = pilot.anchor_directory(self.session, checkpoints)
+        anchors.mkdir()
+        genesis = soak.report(self.session, self.path, clock=self.clock)
+        first = self.sample()
+        self.now += 300_000
+        second = self.sample()
+        for row in (genesis, first, second):
+            recovery.publish_json_exclusive(
+                pilot.anchor_path(anchors, row["samples"]), pilot.anchor_record(self.session, row)
+            )
+        return checkpoints, anchors, second["head_sha256"]
+
+    def test_retained_archive_preserves_wal_and_receipts_and_is_portable(self):
+        checkpoints, anchors, head = self.retained_fixture()
+        destination = self.path.parent / "retained"
+        with archive.connection(self.path, readonly=True) as db:
+            db.execute("BEGIN")
+            db.execute("SELECT COUNT(*) FROM soak_samples").fetchone()
+            digest = retained.capture(
+                self.session, self.path, checkpoints, destination, head, clock=self.clock
+            )
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(
+            (destination / "receipts" / "sample-000001.json").read_bytes(),
+            pilot.anchor_path(anchors, 1).read_bytes(),
+        )
+        self.assertEqual(
+            (destination / "evidence.sqlite").stat().st_mode & 0o777,
+            0o600,
+        )
+        relocated = self.path.parent / "relocated"
+        shutil.copytree(destination, relocated)
+        self.session.binary.unlink()
+        self.path.unlink()
+        result = retained.verify(relocated, digest, head, clock=self.clock)
+        self.assertEqual(result["samples"], 2)
+        self.assertTrue(result["receipt_sequence_verified"])
+        self.assertFalse(result["active_session_restore_supported"])
+        self.assertFalse(result["current_health_verified"])
+        self.assertFalse(result["safe_to_submit"])
+
+    def test_retained_archive_rejects_wrong_head_existing_path_and_active_owner(self):
+        checkpoints, _, head = self.retained_fixture()
+        destination = self.path.parent / "retained"
+        with self.assertRaisesRegex(supervisor.SupervisorError, "external_evidence_head_mismatch"):
+            retained.capture(
+                self.session, self.path, checkpoints, destination, "0" * 64, clock=self.clock
+            )
+        self.assertFalse(destination.exists())
+        with supervisor.owner(self.session):
+            with self.assertRaisesRegex(supervisor.SupervisorError, "forward_owner_active"):
+                retained.capture(
+                    self.session, self.path, checkpoints, destination, head, clock=self.clock
+                )
+        self.assertFalse(destination.exists())
+        for path in (checkpoints / "child", Path(str(self.session.archive_path) + ".STOP")):
+            with self.assertRaisesRegex(supervisor.SupervisorError, "evidence_archive_path_overlap"):
+                retained.capture(
+                    self.session, self.path, checkpoints, path, head, clock=self.clock
+                )
+            self.assertFalse(path.exists())
+        digest = retained.capture(
+            self.session, self.path, checkpoints, destination, head, clock=self.clock
+        )
+        with self.assertRaisesRegex(
+            supervisor.SupervisorError, "evidence_archive_destination_exists"
+        ):
+            retained.capture(
+                self.session, self.path, checkpoints, destination, head, clock=self.clock
+            )
+        self.assertEqual(retained.verify(destination, digest, head, clock=self.clock)["samples"], 2)
+
+    def test_retained_archive_detects_missing_extra_and_modified_receipts(self):
+        checkpoints, _, head = self.retained_fixture()
+        destination = self.path.parent / "retained"
+        digest = retained.capture(
+            self.session, self.path, checkpoints, destination, head, clock=self.clock
+        )
+        path = destination / "receipts" / "sample-000001.json"
+        original = path.read_bytes()
+        path.write_bytes(original + b" ")
+        with self.assertRaisesRegex(supervisor.SupervisorError, "archived_receipt_digest_mismatch"):
+            retained.verify(destination, digest, head, clock=self.clock)
+        path.unlink()
+        with self.assertRaisesRegex(
+            supervisor.SupervisorError, "archive_receipt_count_mismatch"
+        ):
+            retained.verify(destination, digest, head, clock=self.clock)
+        path.write_bytes(original)
+        (destination / "extra").touch()
+        with self.assertRaisesRegex(
+            supervisor.SupervisorError, "incomplete_or_unexpected_archive_members"
+        ):
+            retained.verify(destination, digest, head, clock=self.clock)
+
+    def test_retained_archive_refuses_unanchored_sample_and_partial_destination(self):
+        checkpoints, anchors, head = self.retained_fixture()
+        self.now += 300_000
+        current = self.sample()
+        destination = self.path.parent / "retained"
+        with self.assertRaises(supervisor.SupervisorError):
+            retained.capture(
+                self.session, self.path, checkpoints, destination, head, clock=self.clock
+            )
+        self.assertFalse(destination.exists())
+        recovery.publish_json_exclusive(
+            pilot.anchor_path(anchors, current["samples"]), pilot.anchor_record(self.session, current)
+        )
+        with (
+            patch.object(retained, "snapshot_database", side_effect=OSError("fixture failure")),
+            self.assertRaises(OSError),
+        ):
+            retained.capture(
+                self.session,
+                self.path,
+                checkpoints,
+                destination,
+                current["head_sha256"],
+                clock=self.clock,
+            )
+        self.assertTrue(destination.is_dir())
+        self.assertFalse((destination / "MANIFEST.json").exists())
+        with self.assertRaises(supervisor.SupervisorError):
+            retained.verify(destination, "0" * 64, current["head_sha256"], clock=self.clock)
 
     def test_capacity_plan_refuses_one_minute_pilot_without_changing_configuration(self):
         self.assertTrue(
