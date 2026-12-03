@@ -1,6 +1,7 @@
 """Synthetic clock and local SQLite evidence tests; no market or broker request."""
 
 import copy
+import os
 import shutil
 import sqlite3
 import sys
@@ -192,6 +193,73 @@ class SoakTests(unittest.TestCase):
             supervisor.SupervisorError, "incomplete_or_unexpected_archive_members"
         ):
             retained.verify(destination, digest, head, clock=self.clock)
+
+    def test_retained_archive_detects_tampered_database_and_sidecar(self):
+        checkpoints, _, head = self.retained_fixture()
+        destination = self.path.parent / "retained"
+        digest = retained.capture(
+            self.session, self.path, checkpoints, destination, head, clock=self.clock
+        )
+        database = destination / "evidence.sqlite"
+        original = database.read_bytes()
+        database.write_bytes(original + b"changed")
+        with self.assertRaisesRegex(supervisor.SupervisorError, "archived_database_digest_mismatch"):
+            retained.verify(destination, digest, head, clock=self.clock)
+        database.write_bytes(original)
+        sidecar = destination / "evidence.sqlite-wal"
+        sidecar.touch()
+        with self.assertRaisesRegex(
+            supervisor.SupervisorError, "incomplete_or_unexpected_archive_members"
+        ):
+            retained.verify(destination, digest, head, clock=self.clock)
+        sidecar.unlink()
+        self.assertEqual(retained.verify(destination, digest, head, clock=self.clock)["samples"], 2)
+
+    def test_retained_archive_rejects_receipt_change_during_replay(self):
+        checkpoints, _, head = self.retained_fixture()
+        destination = self.path.parent / "retained"
+        digest = retained.capture(
+            self.session, self.path, checkpoints, destination, head, clock=self.clock
+        )
+        target = destination / "receipts" / "sample-000001.json"
+        original = target.read_bytes()
+        actual = retained.audit_snapshot
+
+        def change_after_audit(*args, **kwargs):
+            result = actual(*args, **kwargs)
+            target.write_bytes(original + b" ")
+            return result
+
+        with (
+            patch.object(retained, "audit_snapshot", side_effect=change_after_audit),
+            self.assertRaisesRegex(
+                supervisor.SupervisorError, "archive_changed_during_verification"
+            ),
+        ):
+            retained.verify(destination, digest, head, clock=self.clock)
+
+    def test_archived_json_refuses_links_oversize_and_duplicate_keys(self):
+        root = self.path.parent
+        path = root / "bounded.json"
+        path.write_bytes(b'{"a":1}')
+        value, info = retained.read_small_json(path)
+        self.assertEqual(value, {"a": 1})
+        self.assertEqual(info, recovery.sha_file(path, retained.MAX_RECEIPT))
+        alias = root / "alias.json"
+        alias.symlink_to(path)
+        with self.assertRaises(OSError):
+            retained.read_small_json(alias)
+        alias.unlink()
+        os.link(path, alias)
+        with self.assertRaisesRegex(supervisor.SupervisorError, "unsafe_archived_json_file"):
+            retained.read_small_json(path)
+        alias.unlink()
+        path.write_bytes(b" " * (retained.MAX_RECEIPT + 1))
+        with self.assertRaisesRegex(supervisor.SupervisorError, "unsafe_archived_json_file"):
+            retained.read_small_json(path)
+        path.write_bytes(b'{"a":1,"a":2}')
+        with self.assertRaises(ValueError):
+            retained.read_small_json(path)
 
     def test_retained_archive_refuses_unanchored_sample_and_partial_destination(self):
         checkpoints, anchors, head = self.retained_fixture()
