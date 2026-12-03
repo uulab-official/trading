@@ -27,7 +27,8 @@ class ObservationContainerTests(unittest.TestCase):
         self.assertEqual(service["tmpfs"], ["/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777"])
         self.assertNotIn("healthcheck", service)
         self.assertEqual(
-            service["volumes"], ["trading-data:/app/data", "../../apps/server/config:/app/config:ro"]
+            service["volumes"],
+            ["trading-data:/app/data", "../../apps/server/config:/app/config:ro"],
         )
 
     def test_image_requires_nonroot_user_and_actual_health_probe(self):
