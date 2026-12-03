@@ -156,10 +156,10 @@ class SoakTests(unittest.TestCase):
                 )
         self.assertFalse(destination.exists())
         for path in (checkpoints / "child", Path(str(self.session.archive_path) + ".STOP")):
-            with self.assertRaisesRegex(supervisor.SupervisorError, "evidence_archive_path_overlap"):
-                retained.capture(
-                    self.session, self.path, checkpoints, path, head, clock=self.clock
-                )
+            with self.assertRaisesRegex(
+                supervisor.SupervisorError, "evidence_archive_path_overlap"
+            ):
+                retained.capture(self.session, self.path, checkpoints, path, head, clock=self.clock)
             self.assertFalse(path.exists())
         digest = retained.capture(
             self.session, self.path, checkpoints, destination, head, clock=self.clock
@@ -184,9 +184,7 @@ class SoakTests(unittest.TestCase):
         with self.assertRaisesRegex(supervisor.SupervisorError, "archived_receipt_digest_mismatch"):
             retained.verify(destination, digest, head, clock=self.clock)
         path.unlink()
-        with self.assertRaisesRegex(
-            supervisor.SupervisorError, "archive_receipt_count_mismatch"
-        ):
+        with self.assertRaisesRegex(supervisor.SupervisorError, "archive_receipt_count_mismatch"):
             retained.verify(destination, digest, head, clock=self.clock)
         path.write_bytes(original)
         (destination / "extra").touch()
@@ -206,7 +204,8 @@ class SoakTests(unittest.TestCase):
             )
         self.assertFalse(destination.exists())
         recovery.publish_json_exclusive(
-            pilot.anchor_path(anchors, current["samples"]), pilot.anchor_record(self.session, current)
+            pilot.anchor_path(anchors, current["samples"]),
+            pilot.anchor_record(self.session, current),
         )
         with (
             patch.object(retained, "snapshot_database", side_effect=OSError("fixture failure")),
