@@ -5,8 +5,11 @@ an authorization to trade. Original path-bound configuration is preserved.
 """
 
 import argparse
+import hashlib
+import json
 import os
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -74,6 +77,42 @@ def check_config(cfg):
     return cfg
 
 
+def file_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def read_small_json(path):
+    """Parse and hash the same bounded bytes from a single private-file descriptor."""
+    path = Path(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        before = os.fstat(handle.fileno())
+        require(
+            stat.S_ISREG(before.st_mode)
+            and before.st_nlink == 1
+            and 0 < before.st_size <= MAX_RECEIPT,
+            "unsafe_archived_json_file",
+        )
+        raw = handle.read(MAX_RECEIPT + 1)
+        require(len(raw) == before.st_size, "archived_json_size_changed")
+        require(
+            file_identity(before)
+            == file_identity(os.fstat(handle.fileno()))
+            == file_identity(path.lstat()),
+            "archived_json_changed_during_read",
+        )
+    value = json.loads(raw, object_pairs_hook=archive.unique_object)
+    return value, {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def receipts(directory, cfg, count):
     """Validate every original receipt and commit to its exact retained bytes."""
     directory = Path(directory)
@@ -92,8 +131,7 @@ def receipts(directory, cfg, count):
     for seq in range(count + 1):
         path = pilot.anchor_path(directory, seq)
         require(path.name in names, "archive_receipt_sequence_gap")
-        file_digest = recovery.sha_file(path, MAX_RECEIPT)
-        value = supervisor.load_json(supervisor.regular(path))
+        value, file_digest = read_small_json(path)
         require(isinstance(value, dict), "invalid_archived_receipt")
         head = soak.digest_text(value.get("head_sha256"))
         require(
@@ -110,10 +148,6 @@ def receipts(directory, cfg, count):
                 "head_sha256": head,
             },
             "archived_receipt_mismatch",
-        )
-        require(
-            recovery.sha_file(path, MAX_RECEIPT) == file_digest,
-            "receipt_changed_during_read",
         )
         chain = archive.digest("paper-evidence-receipt-file-v1", chain, seq, file_digest)
         heads.append(head)
@@ -263,21 +297,25 @@ def capture(session, evidence, checkpoint_dir, destination, expected_head, *, cl
         return recovery.sha_file(destination / "MANIFEST.json", MAX_RECEIPT)["sha256"]
 
 
+def check_archive_members(directory):
+    require(directory.is_dir() and not directory.is_symlink(), "invalid_evidence_archive")
+    expected = {"MANIFEST.json", "evidence.sqlite", "receipts"}
+    found = set()
+    for path in directory.iterdir():
+        require(path.name in expected, "incomplete_or_unexpected_archive_members")
+        found.add(path.name)
+    require(found == expected, "incomplete_or_unexpected_archive_members")
+
+
 def verify(directory, expected_manifest, expected_head, *, clock=archive.now_ms):
     """Recheck a portable archive without the original host, keys or executable."""
     directory = Path(directory)
-    require(directory.is_dir() and not directory.is_symlink(), "invalid_evidence_archive")
-    require(
-        {path.name for path in directory.iterdir()}
-        == {"MANIFEST.json", "evidence.sqlite", "receipts"},
-        "incomplete_or_unexpected_archive_members",
-    )
+    check_archive_members(directory)
     manifest_path = directory / "MANIFEST.json"
-    info = recovery.sha_file(manifest_path, MAX_RECEIPT)
+    manifest, info = read_small_json(manifest_path)
     require(
         info["sha256"] == soak.digest_text(expected_manifest), "archive_manifest_digest_mismatch"
     )
-    manifest = supervisor.load_json(supervisor.regular(manifest_path))
     require(
         isinstance(manifest, dict)
         and set(manifest)
@@ -333,11 +371,16 @@ def verify(directory, expected_manifest, expected_head, *, clock=archive.now_ms)
         is manifest["historical_sampled_window_complete"],
         "archive_completion_mismatch",
     )
+    # Catch changes during the independent SQLite replay, including new
+    # SQLite sidecars. Readers still require trusted, immutable storage.
+    _, final_chain = receipts(directory / "receipts", manifest["configuration"], count)
+    require(final_chain == chain, "archive_changed_during_verification")
     require(
         recovery.sha_file(database, MAX_DATABASE) == manifest["database"]
-        and recovery.sha_file(manifest_path, MAX_RECEIPT) == info,
+        and read_small_json(manifest_path)[1] == info,
         "archive_changed_during_verification",
     )
+    check_archive_members(directory)
     return {
         "version": 1,
         "mode": MODE,
