@@ -253,10 +253,14 @@ class PilotTests(unittest.TestCase):
             "last_success_ms": self.now,
             "last_report": {"retained": True},
         }
-        for corrupt in (True, False):
-            checked = {**current, "independent_head_verified": not corrupt}
+        for corrupt, current_at_recheck in ((True, True), (False, True), (False, False)):
+            checked = {
+                **current,
+                "independent_head_verified": not corrupt,
+                "sampled_window_complete": current_at_recheck,
+            }
             with (
-                self.subTest(corrupt=corrupt),
+                self.subTest(corrupt=corrupt, current_at_recheck=current_at_recheck),
                 patch.object(pilot, "inspect_start", return_value=(state, prior, None, {})),
                 patch.object(soak, "report", return_value=prior),
                 patch.object(archive, "sync_once", return_value="caught_up"),
@@ -270,7 +274,7 @@ class PilotTests(unittest.TestCase):
                 options = {
                     "initialize": False,
                     "begin_evidence": False,
-                    "loop": False,
+                    "loop": True,
                     "poll_seconds": 300,
                     "clock": self.clock,
                 }
@@ -280,12 +284,17 @@ class PilotTests(unittest.TestCase):
                     ):
                         pilot.run_locked(self.session, *paths, None, **options)
                     publish.assert_called_once_with(
-                        self.session, state, "halted", "pilot_evidence_or_backup_refused", self.clock
+                        self.session,
+                        state,
+                        "halted",
+                        "pilot_evidence_or_backup_refused",
+                        self.clock,
                     )
                     outcome.assert_not_called()
                 else:
                     result = pilot.run_locked(self.session, *paths, None, **options)
-                    self.assertTrue(result["sampled_window_complete"])
+                    self.assertEqual(result["sampled_window_complete"], current_at_recheck)
+                    self.assertTrue(result["evidence"]["historical_sampled_window_complete"])
                     self.assertTrue(result["evidence"]["independent_head_verified"])
                     publish.assert_not_called()
                 final_audit.assert_called_once_with(
