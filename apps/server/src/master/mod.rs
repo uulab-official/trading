@@ -8,7 +8,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::RwLock;
-use tracing::{error, info};
+use tokio::time::{timeout, Duration};
+use tracing::{error, info, warn};
 
 pub mod deploy;
 mod ownership;
@@ -123,18 +124,36 @@ impl MasterProcess {
     async fn handle_unix_socket(&self, listener: UnixListener) -> Result<()> {
         info!("Unix socket handler started");
 
-        loop {
+        let stream = loop {
             let (stream, _) = listener.accept().await?;
-            let dashboard = self.web_dashboard.clone();
-            // Reserve a generation at accept time, before scheduling the task.
-            // A previous worker's delayed message or EOF cannot replace it.
-            let generation = dashboard.begin_worker_connection().await?;
-            tokio::spawn(async move {
-                if let Err(error) = handle_worker_connection(stream, dashboard, generation).await {
-                    error!("Worker observation connection stopped: {}", error);
+            // Bind IPC to the actual live child process using kernel peer
+            // credentials. A local unrelated peer cannot change the dashboard
+            // generation, including after the intended worker has exited.
+            let allowed = {
+                let mut current = self.current_worker.write().await;
+                match current.as_mut() {
+                    Some(child) => {
+                        child.try_wait()?.is_none() && peer_matches(&stream, child.id())
+                    }
+                    _ => false,
                 }
-            });
+            };
+            if allowed {
+                break stream;
+            }
+            warn!("Unexpected observation IPC peer refused");
+        };
+        // The supported lifecycle has exactly one worker connection. Close
+        // the listener before reading frames; there is no hot swap/reconnect.
+        drop(listener);
+        let dashboard = self.web_dashboard.clone();
+        let generation = dashboard.begin_worker_connection().await?;
+        if let Err(error) = handle_worker_connection(stream, dashboard, generation).await {
+            error!("Worker observation connection stopped: {}", error);
         }
+        // Preserve the terminal dashboard status until the operator stops the
+        // master. Never accept a replacement connection or spawn a new child.
+        std::future::pending::<Result<()>>().await
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -151,6 +170,15 @@ impl MasterProcess {
         // deployment requests. Concurrent old/new workers are not supported.
         anyhow::bail!("Hot swap is unavailable; stop and review the observation service first")
     }
+}
+
+fn peer_matches(stream: &UnixStream, expected_pid: Option<u32>) -> bool {
+    let actual = stream
+        .peer_cred()
+        .ok()
+        .and_then(|credentials| credentials.pid())
+        .and_then(|pid| u32::try_from(pid).ok());
+    expected_pid.is_some_and(|pid| pid > 0 && actual == Some(pid))
 }
 
 async fn stop_child(child: &mut Child) -> Result<()> {
@@ -173,14 +201,25 @@ async fn handle_worker_connection(
     result
 }
 
+const IPC_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn read_worker_messages(
     stream: &mut UnixStream,
     dashboard: &WebDashboard,
     generation: u64,
 ) -> Result<()> {
+    read_worker_messages_with_deadline(stream, dashboard, generation, IPC_FRAME_TIMEOUT).await
+}
+
+async fn read_worker_messages_with_deadline(
+    stream: &mut UnixStream,
+    dashboard: &WebDashboard,
+    generation: u64,
+    frame_timeout: Duration,
+) -> Result<()> {
     loop {
-        // Read the first byte separately to distinguish an orderly EOF from a
-        // truncated length prefix. Bound allocation before trusting IPC input.
+        // Read the first byte separately to distinguish orderly EOF from
+        // a truncated frame. The rest of the frame shares one deadline.
         let mut length = [0_u8; 4];
         let count = stream
             .read(&mut length[..1])
@@ -189,22 +228,26 @@ async fn read_worker_messages(
         if count == 0 {
             return Ok(());
         }
-        stream
-            .read_exact(&mut length[1..])
-            .await
-            .map_err(|_| anyhow::anyhow!("Worker IPC header is truncated"))?;
-        let length = u32::from_be_bytes(length) as usize;
-        anyhow::ensure!(
-            (1..=65_536).contains(&length),
-            "Worker IPC frame length is invalid"
-        );
-        let mut buffer = vec![0_u8; length];
-        stream
-            .read_exact(&mut buffer)
-            .await
-            .map_err(|_| anyhow::anyhow!("Worker IPC frame is truncated"))?;
-        let message: WorkerMessage = serde_json::from_slice(&buffer)
-            .map_err(|_| anyhow::anyhow!("Worker IPC message is invalid"))?;
+        let message: WorkerMessage = timeout(frame_timeout, async {
+            stream
+                .read_exact(&mut length[1..])
+                .await
+                .map_err(|_| anyhow::anyhow!("Worker IPC header is truncated"))?;
+            let length = u32::from_be_bytes(length) as usize;
+            anyhow::ensure!(
+                (1..=65_536).contains(&length),
+                "Worker IPC frame length is invalid"
+            );
+            let mut buffer = vec![0_u8; length];
+            stream
+                .read_exact(&mut buffer)
+                .await
+                .map_err(|_| anyhow::anyhow!("Worker IPC frame is truncated"))?;
+            serde_json::from_slice(&buffer)
+                .map_err(|_| anyhow::anyhow!("Worker IPC message is invalid"))
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Worker IPC frame deadline exceeded"))??;
         dashboard.record_worker_message(generation, message).await?;
     }
 }
