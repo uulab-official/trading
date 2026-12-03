@@ -343,23 +343,39 @@ def run_locked(
                 anchors == anchor_directory(session, checkpoint_dir), "pilot_configuration_changed"
             )
             if prior is not None:
-                checked = soak.report(
-                    session, evidence, expected_head=prior["head_sha256"], clock=clock
-                )
+                # Revalidate every separately retained receipt, not just the
+                # latest one. Older missing or altered receipts must halt an
+                # already-running pilot before its next public request.
+                checked = latest_anchor(session, evidence, anchors, clock=clock)
                 require(
                     checked["samples"] == prior["samples"]
-                    and supervisor.load_json(
-                        supervisor.regular(anchor_path(anchors, prior["samples"]))
-                    )
-                    == anchor_record(session, checked),
+                    and checked["head_sha256"] == prior["head_sha256"]
+                    and checked["independent_head_verified"] is True,
                     "pilot_anchor_mismatch",
                 )
                 require_unfinished_evidence(checked, clock=clock)
-        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+        except (
+            OSError,
+            ValueError,
+            sqlite3.Error,
+            KeyError,
+            TypeError,
+            RuntimeError,
+            IndexError,
+            AttributeError,
+        ):
             state = supervisor.read_state(session)
             if state["status"] != "halted":
                 supervisor.publish(session, state, "halted", "pilot_precycle_refused", clock)
             raise
+        # A STOP may arrive while the full retained history is being audited.
+        # Do not make a public request in that case.
+        if os.path.lexists(session.stop_path) or archive.stop_requested(session.archive_path):
+            state = supervisor.publish(session, state, "halted", "operator_stop", clock)
+            result = outcome(session, "not_collected", state, prior)
+            if emit is not None:
+                emit(result)
+            return result
         try:
             capture_status = archive.sync_once(session.archive_path, fetch=fetch, clock=clock)
             if capture_status == "halted":
