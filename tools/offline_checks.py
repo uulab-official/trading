@@ -21,10 +21,16 @@ for source in [
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--include-backtest",
         action="store_true",
         help="also run the existing offline backtest engine/broker checks (needs pandas/numpy)",
+    )
+    mode.add_argument(
+        "--paper-host",
+        action="store_true",
+        help="run the standard-library-only paper host, storage and recovery checks",
     )
     args = parser.parse_args()
     checks = [
@@ -113,6 +119,26 @@ def main():
         ("apps/server/tests", "test_offline_trial_launcher.py"),
         ("apps/server/tests", "test_paper_shutdown.py"),
     ]
+    if args.paper_host:
+        # These modules exercise actual local files/SQLite and mock every
+        # exchange response. No compiled Rust binary or package installation.
+        host_patterns = {
+            "test_binance_public_archive.py",
+            "test_binance_paper_forward_supervisor.py",
+            "test_binance_paper_ops.py",
+            "test_binance_paper_operational_check.py",
+            "test_binance_paper_soak.py",
+            "test_binance_paper_pilot.py",
+            "test_binance_paper_storage_guard.py",
+            "test_binance_paper_launchd.py",
+            "test_binance_paper_public_smoke.py",
+            "test_binance_paper_recovery.py",
+            "test_paper_partition_files.py",
+        }
+        checks = [entry for entry in checks if entry[1] in host_patterns]
+        if {entry[1] for entry in checks} != host_patterns:
+            print("Paper host check registration incomplete", file=sys.stderr)
+            return 1
     if args.include_backtest:
         sys.path.insert(0, str(ROOT / "packages/backtest"))
         checks.append(("packages/backtest/tests", "test_*.py"))
