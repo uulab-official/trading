@@ -107,6 +107,14 @@ class StorageGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(supervisor.SupervisorError, "unsafe_storage_policy_file"):
             guard.load_policy(path, digest)
 
+    def test_actual_host_filesystem_probe_without_writing(self):
+        before = list(self.root.iterdir())
+        measured = guard.filesystem(self.root)
+        self.assertEqual(measured["device"], self.root.stat().st_dev)
+        self.assertGreaterEqual(measured["available_bytes"], 0)
+        self.assertGreaterEqual(measured["available_inodes"], 0)
+        self.assertEqual(list(self.root.iterdir()), before)
+
     def test_statvfs_uses_available_blocks_and_refuses_readonly_or_unknown_inodes(self):
         usage = SimpleNamespace(f_flag=0, f_frsize=4096, f_bavail=100, f_favail=50, f_files=200)
         with patch.object(guard.os, "statvfs", return_value=usage):
