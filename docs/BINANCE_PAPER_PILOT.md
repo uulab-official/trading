@@ -160,3 +160,49 @@ refuses the smoke; a consistent risk block remains a risk block, not
 permission to trade. All temporary session and archive files are deleted
 at the end of the smoke. The recorded digest is a test receipt, not a
 retained operator recovery bundle or proof of continuous operation.
+
+
+## Optional pinned storage budget
+
+The foreground pilot accepts `--storage-policy PATH --storage-policy-sha256 DIGEST`
+together in either preflight or collection mode. These are local operator-selected
+minimum free-space and free-inode floors; there is no automatic estimate of
+14-day disk usage. The JSON has version 1, mode `paper_storage_budget`, and a
+roles object containing exactly market_archive, paper_accounts, supervisor_state,
+pilot_evidence, backups, checkpoints and scratch. Every role has positive
+integer free_mib (MiB) and free_inodes. Select and review the values for the
+host's actual expected growth, backup retention and operating reserve before
+use, including logs and other writers; do not copy arbitrary budgets from
+another host. Retain the SHA-256 of the exact file bytes independently.
+A supplied file with unknown fields, duplicate keys, missing roles, links or
+a mismatching digest is refused. A preflight without this optional policy
+reports storage_headroom=null and makes no physical-capacity claim.
+
+The check uses filesystem-available blocks and inodes, not total capacity.
+Role floors on the same st_dev are added together and compared against the
+smallest measured availability on that device. It includes the supervisor
+state directory and Python temporary staging location. Different device IDs
+do not demonstrate independent hardware or available capacity in a shared
+storage pool. The check refuses unknown inode capacity and read-only or
+unwritable directories. Individually mounted state files are not supported.
+Nested mounts, quotas, log growth, external retention and shared pools
+require separate operator review. The reported budget is a momentary check,
+not a space reservation.
+
+With a supplied policy, a foreground run repeats the check under both
+existing owner locks before every public request/ledger cycle, before backup
+and before evidence initialization or sampling. Insufficiency refuses that
+stage. The prior ledger and receipts are not erased. The operator attempts
+to persist a halted supervisor state; an actual filesystem write failure
+may prevent even the halt record from being written. Never interpret an
+old heartbeat after a disk failure as healthy. Resolve capacity and review
+retained records before restarting. A policy is loaded and pinned for the
+invocation; it is not automatically reloaded, changed or bypassed.
+The optional guard is not automatically configured for the legacy
+LaunchAgent export; review and pass the same explicit flags for any
+operator-managed foreground invocation.
+
+The regression suite exercises shared-device aggregation, inode exhaustion,
+invalid policy and unsafe file refusal, and the foreground refusal before
+public collection or before backup. Actual host capacity, storage durability
+and the full elapsed pilot still require operator verification.
