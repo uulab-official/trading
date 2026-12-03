@@ -100,8 +100,7 @@ class LaunchdTests(unittest.TestCase):
             "version": 1,
             "mode": "paper_storage_budget",
             "roles": {
-                role: {"free_mib": 1, "free_inodes": 1}
-                for role in launchd.storage_guard.ROLES
+                role: {"free_mib": 1, "free_inodes": 1} for role in launchd.storage_guard.ROLES
             },
         }
         raw = archive.canonical(value).encode("ascii")
