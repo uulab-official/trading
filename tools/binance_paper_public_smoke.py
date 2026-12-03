@@ -17,6 +17,7 @@ from tools import binance_paper_ops as ops
 from tools import binance_paper_pilot as pilot
 from tools import binance_paper_recovery as recovery
 from tools import binance_paper_soak as soak
+from tools import binance_paper_storage_guard as storage_guard
 from tools import binance_public_archive as archive
 from tools import binance_public_research_trial as research
 
@@ -170,7 +171,31 @@ def run(binary, output):
             path, accounts, binary, template, start, 3, partitioned=True
         )
         evidence = root / "pilot.sqlite"
-        result = pilot.run(session, evidence, backups, checkpoints, initialize=True, loop=False)
+        # Small fixture-only floors to exercise the actual filesystem guard.
+        # These are not a budget recommendation for a long-running session.
+        policy = {
+            "version": 1,
+            "mode": "paper_storage_budget",
+            "roles": {role: {"free_mib": 1, "free_inodes": 1} for role in storage_guard.ROLES},
+        }
+        preflight = pilot.preflight(
+            session, evidence, backups, checkpoints, initialize=True, storage_policy=policy
+        )
+        require(
+            preflight["configuration_checks_pass"] is True
+            and preflight["storage_headroom"]["headroom_sufficient"] is True
+            and preflight["storage_headroom"]["full_pilot_capacity_proven"] is False,
+            "public_smoke_storage_refused",
+        )
+        result = pilot.run(
+            session,
+            evidence,
+            backups,
+            checkpoints,
+            initialize=True,
+            loop=False,
+            storage_policy=policy,
+        )
         anchored = pilot.latest_anchor(
             session, evidence, pilot.anchor_directory(session, checkpoints)
         )
@@ -219,6 +244,8 @@ def run(binary, output):
             "version": 1,
             "mode": "actual_public_market_paper_smoke",
             **integrated,
+            "storage_guard_exercised": True,
+            "full_pilot_storage_capacity_proven": False,
             "live_orders_enabled": False,
             "safe_to_submit": False,
             "operational_approval": False,
