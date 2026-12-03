@@ -162,6 +162,7 @@ class PilotTests(unittest.TestCase):
                 patch.object(pilot, "latest_anchor", return_value=report),
                 patch.object(archive, "sync_once") as sync,
                 patch.object(supervisor, "cycle") as cycle,
+                patch.object(supervisor, "publish") as publish,
                 self.assertRaises(supervisor.SupervisorError),
             ):
                 pilot.run_locked(
@@ -176,6 +177,120 @@ class PilotTests(unittest.TestCase):
                 )
             sync.assert_not_called()
             cycle.assert_not_called()
+            if report["historical_sampled_window_complete"]:
+                publish.assert_not_called()
+            else:
+                publish.assert_called_once_with(
+                    self.session, state, "halted", "pilot_startup_integrity_refused", self.clock
+                )
+
+    def test_startup_evidence_failure_is_read_only_in_preflight_but_latches_in_run(self):
+        self.evidence.touch()
+        anchors = pilot.anchor_directory(self.session, self.checkpoints)
+        anchors.mkdir()
+        paths = pilot.validate_paths(self.session, self.evidence, self.backups, self.checkpoints)
+        state = {"status": "paper_current", "last_report": {"retained": True}}
+        with (
+            patch.object(supervisor, "read_state", return_value=state),
+            patch.object(
+                pilot,
+                "latest_anchor",
+                side_effect=supervisor.SupervisorError("external_soak_count_mismatch"),
+            ),
+            patch.object(supervisor, "publish") as publish,
+            patch.object(archive, "sync_once") as sync,
+            patch.object(supervisor, "cycle") as cycle,
+        ):
+            with self.assertRaisesRegex(supervisor.SupervisorError, "external_soak_count_mismatch"):
+                pilot.preflight(
+                    self.session,
+                    self.evidence,
+                    self.backups,
+                    self.checkpoints,
+                    clock=self.clock,
+                )
+            publish.assert_not_called()
+            with self.assertRaisesRegex(supervisor.SupervisorError, "external_soak_count_mismatch"):
+                pilot.run_locked(
+                    self.session,
+                    *paths,
+                    None,
+                    initialize=False,
+                    begin_evidence=False,
+                    loop=False,
+                    poll_seconds=300,
+                    clock=self.clock,
+                )
+            publish.assert_called_once_with(
+                self.session, state, "halted", "pilot_startup_integrity_refused", self.clock
+            )
+            sync.assert_not_called()
+            cycle.assert_not_called()
+
+    def test_completion_requires_full_independent_receipt_replay(self):
+        paths = pilot.validate_paths(self.session, self.evidence, self.backups, self.checkpoints)
+        anchors = paths[2]
+        anchors.mkdir()
+        prior = {
+            "samples": 1,
+            "head_sha256": "a" * 64,
+            "last_sample_ms": self.now - 1000,
+            "historical_sampled_window_complete": False,
+        }
+        recovery.publish_json_exclusive(
+            pilot.anchor_path(anchors, 1), pilot.anchor_record(self.session, prior)
+        )
+        current = {
+            "samples": 2,
+            "head_sha256": "b" * 64,
+            "historical_sampled_window_complete": True,
+            "sampled_window_complete": True,
+            "independent_head_verified": False,
+        }
+        state = {
+            "status": "paper_current",
+            "reason": None,
+            "last_success_ms": self.now,
+            "last_report": {"retained": True},
+        }
+        for corrupt in (True, False):
+            checked = {**current, "independent_head_verified": not corrupt}
+            with (
+                self.subTest(corrupt=corrupt),
+                patch.object(pilot, "inspect_start", return_value=(state, prior, None, {})),
+                patch.object(soak, "report", return_value=prior),
+                patch.object(archive, "sync_once", return_value="caught_up"),
+                patch.object(supervisor, "cycle", return_value=state),
+                patch.object(recovery, "daily_backup_locked"),
+                patch.object(pilot, "sample_and_anchor", return_value=current),
+                patch.object(pilot, "latest_anchor", return_value=checked) as final_audit,
+                patch.object(supervisor, "publish") as publish,
+                patch.object(pilot, "outcome", wraps=pilot.outcome) as outcome,
+            ):
+                options = {
+                    "initialize": False,
+                    "begin_evidence": False,
+                    "loop": False,
+                    "poll_seconds": 300,
+                    "clock": self.clock,
+                }
+                if corrupt:
+                    with self.assertRaisesRegex(
+                        supervisor.SupervisorError, "pilot_completion_receipts_unverified"
+                    ):
+                        pilot.run_locked(self.session, *paths, None, **options)
+                    publish.assert_called_once_with(
+                        self.session, state, "halted", "pilot_evidence_or_backup_refused", self.clock
+                    )
+                    outcome.assert_not_called()
+                else:
+                    result = pilot.run_locked(self.session, *paths, None, **options)
+                    self.assertTrue(result["sampled_window_complete"])
+                    self.assertTrue(result["evidence"]["independent_head_verified"])
+                    publish.assert_not_called()
+                final_audit.assert_called_once_with(
+                    self.session, self.evidence, anchors, clock=self.clock
+                )
 
     def test_precycle_integrity_failure_latches_halted_before_collection(self):
         state = {"status": "paper_current", "last_report": {}}
