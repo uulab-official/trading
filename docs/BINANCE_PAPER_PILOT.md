@@ -63,11 +63,17 @@ Both writer locks remain held across cycles. Each cycle collects public
 bars, advances only the paper ledger, publishes an immutable daily
 verified recovery bundle and records sampled evidence. The observer
 performs periodic independent economic audits. Every committed sample
-gets a separately retained immutable checkpoint receipt. On restart the
+gets a separately retained immutable checkpoint receipt. On restart and before every subsequent collection cycle the
 receipt sequence, genesis and every retained sample digest must match
 the replayed SQLite chain before new data collection. Malformed,
 oversized, linked or inconsistent historical receipts are refused even
-if the latest receipt still matches. The sampler also checks the pinned
+if the latest receipt still matches. An already-running pilot halts on
+these inconsistencies without changing the retained economic report or
+recreating the missing receipt. The operator also checks STOP again
+after full receipt replay, before making the next public request.
+The complete scan is intentionally bounded by the existing sample limit;
+it adds local I/O on each cycle and requires actual host acceptance at
+the intended journal size. The sampler also checks the pinned
 prior head inside its SQLite write transaction before collecting a new
 sample, preventing an intervening writer from silently extending the
 chain. A crash between the two publications requires operator review
