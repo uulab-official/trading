@@ -167,10 +167,43 @@ class CoverageWorkflowTests(unittest.TestCase):
 
     def test_image_publication_stays_explicit_and_depends_on_verification(self):
         publish = self.jobs["build-and-push"]
-        self.assertEqual(publish["needs"], ["test", "lint", "docker"])
+        self.assertEqual(publish["needs"], ["test", "lint", "docker", "macos-paper-host"])
         self.assertEqual(
             publish["if"],
             "github.event_name == 'workflow_dispatch' && inputs.publish_image == true",
+        )
+
+    def test_macos_host_validation_blocks_release_and_image_publication(self):
+        host = self.jobs["macos-paper-host"]
+        self.assertEqual(host["runs-on"], "macos-latest")
+        self.assertEqual(host["permissions"], {"contents": "read"})
+        self.assertFalse(host.get("continue-on-error", False))
+        self.assertNotIn("if", host)
+        for step in host["steps"]:
+            self.assertFalse(step.get("continue-on-error", False))
+        checkout = next(
+            step for step in host["steps"] if step.get("uses", "").startswith("actions/checkout")
+        )
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        check = next(
+            step
+            for step in host["steps"]
+            if step.get("name") == "Verify native macOS paper host contracts"
+        )
+        self.assertIn('test "$(uname -s)" = Darwin', check["run"])
+        self.assertIn("python tools/offline_checks.py --paper-host", check["run"])
+        release = self.jobs["create-release"]
+        self.assertEqual(release["needs"], ["test", "lint", "docker", "macos-paper-host"])
+        self.assertEqual(release["if"], "startsWith(github.ref, 'refs/tags/v')")
+
+    def test_only_superseded_pull_request_verification_is_cancelled(self):
+        concurrency = self.workflow["concurrency"]
+        self.assertEqual(
+            concurrency["group"],
+            "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
+        )
+        self.assertEqual(
+            concurrency["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}"
         )
 
     def test_lint_failures_propagate_and_check_all_source_roots(self):
