@@ -82,3 +82,41 @@ Run offline regressions:
 `python -m unittest discover -s apps/server/tests -p test_binance_paper_soak.py`.
 The full-window regression advances a synthetic clock and is not an
 actual-duration operational result.
+
+
+## Interrupted evidence and completion integrity
+
+The foreground pilot holds both local owner locks before inspecting startup.
+If an initialized session's archive or evidence/receipt pair fails integrity
+validation, the actual run latches its supervisor state as halted with
+`pilot_startup_integrity_refused` before a public fetch or strategy cycle.
+The prior successful account report, failure count and timestamp are preserved.
+The read-only preflight remains nonmutating, and a normally completed
+historical pilot is refused without relabeling it as corrupt. Incorrect
+startup flags and missing explicit initialization still require operator
+review. A failure to persist the halt is an operational error, not proof
+of a healthy service.
+
+Evidence commit and independent receipt publication cannot form one SQLite
+transaction. If a process exits between them, the next real startup must
+refuse the mismatch and retain both the extra database observation and the
+original receipt sequence. Do not recreate a missing receipt, truncate the
+database, reset the account or discard a halt to bypass this boundary.
+This is deliberate fail-closed behavior; no automatic repair or promotion
+is implemented. An independent review of the last valid backup and retained
+records is required.
+
+Before reporting a qualifying sampled window the foreground operator now
+replays the full evidence chain against every independent receipt and checks
+the resulting head and sample count. A corrupt, incomplete or unverified
+receipt sequence latches a halt rather than producing a successful
+completion. These checks do not prove continuous uptime or profitability.
+
+The Docker builder's existing network-disabled Rust recovery lab now also
+creates a separate child process that commits a synthetic observation to the
+actual SQLite evidence DB and exits abruptly before publishing its receipt.
+It checks that preflight refuses without mutation and that the real pilot
+restart halts before fetching market data, preserves the report and evidence,
+and cannot present a healthy operator status. Both ordinary and partitioned
+paper storage exercise this fixture. No production host, real elapsed
+14-day pilot, actual broker authentication or order is involved.
