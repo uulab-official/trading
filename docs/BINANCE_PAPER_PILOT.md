@@ -115,3 +115,37 @@ simulation files. It does not create an operator's long-running session,
 access a broker key, or establish actual uptime or profitability. A failed
 or unhealthy sample returns nonzero; no synthetic substitution or hidden
 retry. Ordinary CI remains network-isolated.
+
+
+## One-shot operator health review
+
+Use `tools/binance_paper_operational_check.py` with the same session,
+evidence, backup and checkpoint paths as the pilot. The optional
+`--expected-head` is the independently retained current evidence digest.
+It must match the current local evidence head if supplied.
+
+This command does not start a worker or collect prices. It checks the
+existing paper operator observation, independently replays the pilot
+evidence chain against its local receipts, binds the last sample to
+the exact observed paper report and account checkpoints, and verifies
+the bytes of that report's UTC-day backup against the local receipt.
+It checks the backup's public archive prefix and repeats the receipt
+and paper-state observations before reporting current health. Backup
+byte integrity is not an economic replay of the ZIP; use the separate
+backup verification command for that.
+
+Exit 0 denotes a matching recent paper observation without a risk latch.
+Exit 2 indicates operator attention is required (including risk-blocked,
+stale, halted, historical completion or integrity-refused observations).
+The JSON reports the failing review phase, local receipt validation,
+whether an independently supplied head matched, and backup digest status.
+No order permission or verified continuous uptime is reported. Results
+are non-atomic local observations; a concurrent writer may make them
+stale and a race may cause a conservative refusal. Never use the check
+as a trigger to clear STOP, alter evidence or automatically retry.
+
+Full-chain scans and backup hashing are bounded but may be expensive
+on a large session. This is an explicit one-shot check, not an HTTP
+health endpoint or a scheduler. Retain the current head independently;
+a local receipt is not an external witness. The regression uses synthetic
+paper observations, a local SQLite archive and opaque mock backup bytes.
