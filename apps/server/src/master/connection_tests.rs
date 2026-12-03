@@ -168,3 +168,76 @@ async fn malformed_or_oversized_ipc_frames_latch_connection_failure() {
         assert_eq!(snapshot["connection_state"], "error");
     }
 }
+
+
+#[tokio::test]
+async fn private_socket_claim_refuses_second_master_and_preserves_existing_listener() {
+    let directory = std::env::temp_dir().join(format!("obs-{}", uuid::Uuid::new_v4()));
+    let (listener, owner) = ownership::SocketOwner::bind(&directory).unwrap();
+    let socket = owner.path().to_path_buf();
+    assert!(ownership::SocketOwner::bind(&directory).is_err());
+    let worker = UnixStream::connect(&socket).await.unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    drop(worker);
+    drop(accepted);
+    drop(listener);
+    drop(owner);
+    assert!(!directory.exists());
+}
+
+#[tokio::test]
+async fn socket_cleanup_does_not_remove_replacement_file() {
+    let directory = std::env::temp_dir().join(format!("obs-{}", uuid::Uuid::new_v4()));
+    let (listener, owner) = ownership::SocketOwner::bind(&directory).unwrap();
+    let socket = owner.path().to_path_buf();
+    std::fs::remove_file(&socket).unwrap();
+    std::fs::write(&socket, b"unrelated").unwrap();
+    drop(listener);
+    drop(owner);
+    assert_eq!(std::fs::read(&socket).unwrap(), b"unrelated");
+    std::fs::remove_file(&socket).unwrap();
+    std::fs::remove_dir(&directory).unwrap();
+}
+
+#[test]
+fn existing_data_owner_is_never_removed_by_another_master() {
+    let root = std::env::temp_dir().join(format!("obs-data-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let owner = ownership::claim_data_directory(&root).unwrap();
+    let path = root.join(".observation-master-owner");
+    assert!(ownership::claim_data_directory(&root).is_err());
+    assert!(path.is_dir());
+    drop(owner);
+    assert!(!path.exists());
+    std::fs::remove_dir(&root).unwrap();
+}
+
+#[tokio::test]
+async fn child_shutdown_reaps_running_and_already_exited_processes() {
+    let mut running = Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(5), stop_child(&mut running))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(running.try_wait().unwrap().is_some());
+
+    let mut exited = Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    exited.wait().await.unwrap();
+    timeout(Duration::from_secs(5), stop_child(&mut exited))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exited.try_wait().unwrap().unwrap().success());
+}
+
+#[tokio::test]
+async fn legacy_deployment_is_explicitly_refused() {
+    assert!(deploy::execute_deploy("unused-binary".into()).await.is_err());
+}
