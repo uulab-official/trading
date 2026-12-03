@@ -49,9 +49,7 @@ def read_receipt(path):
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())
         require(
-            stat.S_ISREG(info.st_mode)
-            and info.st_nlink == 1
-            and 0 < info.st_size <= MAX_RECEIPT,
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= MAX_RECEIPT,
             "invalid_backup_receipt_file",
         )
         raw = handle.read(MAX_RECEIPT + 1)
@@ -309,7 +307,9 @@ def main(argv=None):
             expected_head=args.expected_head,
         )
         print(archive.canonical(result))
-        healthy = result["current_observation_verified"] and not result["operator_attention_required"]
+        healthy = (
+            result["current_observation_verified"] and not result["operator_attention_required"]
+        )
         return 0 if healthy else 2
     except KeyboardInterrupt:
         return 130
