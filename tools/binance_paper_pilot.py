@@ -311,6 +311,7 @@ def run_locked(
         clock=clock,
         latch_integrity=True,
     )
+
     def check_storage():
         if storage_policy is not None:
             report = storage_guard.check(
