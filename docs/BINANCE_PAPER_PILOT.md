@@ -149,3 +149,14 @@ on a large session. This is an explicit one-shot check, not an HTTP
 health endpoint or a scheduler. Retain the current head independently;
 a local receipt is not an external witness. The regression uses synthetic
 paper observations, a local SQLite archive and opaque mock backup bytes.
+
+
+The expanded public smoke also captures and independently verifies a
+portable historical evidence archive, then checks current operational
+health against the same original evidence head and actual backup digest.
+The summary explicitly identifies these successful checks and the
+historical manifest digest. A missing, stale or mismatched observation
+refuses the smoke; a consistent risk block remains a risk block, not
+permission to trade. All temporary session and archive files are deleted
+at the end of the smoke. The recorded digest is a test receipt, not a
+retained operator recovery bundle or proof of continuous operation.
