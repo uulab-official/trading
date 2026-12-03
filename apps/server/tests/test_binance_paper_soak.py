@@ -234,7 +234,9 @@ class SoakTests(unittest.TestCase):
 
         with (
             patch.object(retained, "audit_snapshot", side_effect=change_after_audit),
-            self.assertRaisesRegex(supervisor.SupervisorError, "archive_changed_during_verification"),
+            self.assertRaisesRegex(
+                supervisor.SupervisorError, "archive_changed_during_verification"
+            ),
         ):
             retained.verify(destination, digest, head, clock=self.clock)
 
