@@ -384,6 +384,7 @@ def run_locked(
                     recovery.daily_backup_locked(session, backup_dir, checkpoint_dir)
                     last_backup_day = day
                 if prior is None:
+                    check_storage()
                     prior = new_evidence(session, evidence, anchors, clock=clock)
             if prior is not None:
                 check_storage()
