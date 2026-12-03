@@ -339,6 +339,8 @@ impl WebDashboard {
                 .route("/api/orders", web::get().to(get_orders))
                 .route("/ws", web::get().to(websocket_handler))
         })
+        // The observation master is the sole owner of shutdown signals.
+        .disable_signals()
         .bind(format!("0.0.0.0:{}", self.port))?
         .run()
         .await
