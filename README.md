@@ -348,8 +348,8 @@ trading/
 이 명령으로 Python 체험 결과가 대시보드에 연결되지 않습니다.
 [현재 대시보드 경계](docs/WEB_DASHBOARD.md)를 먼저 확인하세요.
 
-이하 설정·배포·실거래 관련 내용은 기존 구성 참고 자료이며,
-이 체험의 다음 단계나 운영 준비 완료를 뜻하지 않습니다.
+현재 지원되는 설치·운영 경로는 오프라인 재생 및 공개 시세 기반 모의매매입니다.
+**실거래 활성화 또는 외부 공개 운영은 승인되지 않았습니다.**
 
 ---
 
@@ -358,7 +358,10 @@ trading/
 | 문서 | 설명 |
 |------|------|
 | [PERSONAL_TRADING_GUIDE.md](PERSONAL_TRADING_GUIDE.md) | 현재 검증된 개인용 오프라인 체험 |
-| [CUSTOMER_SETUP.md](CUSTOMER_SETUP.md) | 기존 서비스 설치 참고 (현재 체험 경로 아님) |
+| [CUSTOMER_SETUP.md](CUSTOMER_SETUP.md) | 검증된 설치·모의운영 안내 |
+| [BINANCE_PAPER_PILOT.md](docs/BINANCE_PAPER_PILOT.md) | 공개 시세 기반 모의운영 |
+| [BINANCE_PAPER_SOAK.md](docs/BINANCE_PAPER_SOAK.md) | 14일 샘플링 및 증빙 |
+| [BINANCE_PAPER_LAUNCHD.md](docs/BINANCE_PAPER_LAUNCHD.md) | macOS 수동 시작 운영 |
 | [PRODUCTION_CHECKLIST.md](PRODUCTION_CHECKLIST.md) | 실전 전환 체크리스트 |
 | [ZERO_DOWNTIME_DEPLOYMENT.md](docs/ZERO_DOWNTIME_DEPLOYMENT.md) | 무중단 배포 가이드 |
 | [TELEGRAM_SETUP.md](docs/TELEGRAM_SETUP.md) | 텔레그램 설정 |
@@ -367,216 +370,41 @@ trading/
 
 ---
 
-## ⚙️ 설정
+## 운영 범위 및 설정
 
-### 설정 파일 구조
+현재 검증된 오프라인 재생은 기존 레거시 봇 설정 파일이나 API 키를 읽을 필요가 없습니다.
+`mode: paper` 설정 예시가 있더라도 Rust 관측 서버와 Python 모의 원장이 같은
+상태를 공유한다는 뜻은 아닙니다. 실거래용 자격 증명 및 live 모드는 이 설치 경로에서
+사용하지 않습니다.
 
-```yaml
-# config/active/bot_config.yml
-bot:
-  id: "my-trading-bot"
-  name: "My Trading Bot"
-  mode: paper              # paper 또는 live
-  timezone: "Asia/Seoul"
+공개 시세 모의운영은 [운영 가이드](docs/BINANCE_PAPER_PILOT.md)에 따라
+운영자가 검토한 템플릿, 고정 UTC 시작 시각, 별도 저장 디렉터리 및 사전 검사를 사용합니다.
+자동 재시작이나 장애 후 자동 승인 없이 운용합니다. 합성 테스트 통과와 실제
+장기 운영 검증은 별개입니다.
 
-exchange:
-  id: binance
-  sandbox: true            # true: 테스트넷
-  testnet: true
+## 기존 배포 및 모니터링 자료
 
-telegram:
-  enabled: true
-  notifications:
-    trade: true
-    error: true
-    daily_report: true
-    position: true
+기존 배포·롤백·Telegram·모니터링 설정은 개발 참고 자료입니다. 해당 명령을 실행하면
+이 프로젝트가 운영 중단 없이 배포되거나 실제 금융 상태가 검증된다고 보장하지 않습니다.
 
-risk:
-  max_daily_loss_pct: 2.0
-  max_positions: 2
-  risk_per_trade_pct: 0.5
-  max_leverage: 1.0
+- [무중단 배포 설계](docs/ZERO_DOWNTIME_DEPLOYMENT.md)
+- [모니터링 설계](docs/MONITORING_SETUP.md)
+- [대시보드 상태 경계](docs/WEB_DASHBOARD.md)
+- [현재 프로덕션 검증 기준](PRODUCTION_CHECKLIST.md)
 
-strategies:
-  - name: "BTC_RSI"
-    enabled: true
-    type: rsi
-    symbol: "BTC/USDT"
-    timeframe: "1h"
-    params:
-      period: 14
-      oversold: 30
-      overbought: 70
+## Docker 검증
+
+검증된 커밋에서 로컬 이미지를 빌드하고 네트워크가 없는 상태에서 CLI를 확인합니다.
+이미지 빌드에는 의존성 다운로드가 필요할 수 있습니다.
+
+```sh
+docker build -f infra/docker/Dockerfile -t trading-bot:local-check .
+docker run --rm --network none trading-bot:local-check ./trading-server --help
 ```
 
-```yaml
-# config/secrets/secrets.yml (절대 Git에 커밋하지 마세요!)
-binance:
-  api_key: "YOUR_API_KEY"
-  api_secret: "YOUR_API_SECRET"
-
-telegram:
-  bot_token: "YOUR_BOT_TOKEN"
-  chat_id: "YOUR_CHAT_ID"
-```
-
-### Config CLI 명령어
-
-```bash
-# 설정 초기화
-python -m trading_core.config_cli init
-
-# 설정 검증
-python -m trading_core.config_cli validate
-
-# 텔레그램 설정
-python -m trading_core.config_cli telegram-setup
-
-# 텔레그램 테스트
-python -m trading_core.config_cli test-telegram
-
-# 현재 설정 보기
-python -m trading_core.config_cli show
-```
-
----
-
-## 📊 사용 가능한 전략
-
-| 전략 | 설명 | 파라미터 |
-|------|------|----------|
-| **RSI** | 과매수/과매도 | `period`, `oversold`, `overbought` |
-| **MA Cross** | 이동평균선 교차 | `fast_period`, `slow_period` |
-| **Breakout** | 저항/지지선 돌파 | `lookback_period`, `breakout_threshold` |
-
----
-
-## 🔄 무중단 배포
-
-### 배포
-
-```bash
-# 새 버전 배포 (Zero-downtime)
-./infra/scripts/deploy.sh v1.1.0
-
-# 또는 Docker Hub에서
-export VERSION=v1.1.0
-docker-compose -f infra/docker/docker-compose.yml up -d
-```
-
-### 롤백
-
-```bash
-# 롤백 실행
-./infra/scripts/rollback.sh
-
-# 또는 특정 백업으로 롤백
-./infra/scripts/rollback.sh backup_20260115_120000.db
-```
-
----
-
-## 📱 텔레그램 명령어
-
-| 명령어 | 설명 |
-|--------|------|
-| `/status` | 봇 상태 확인 |
-| `/portfolio` | 포트폴리오 조회 |
-| `/positions` | 포지션 목록 |
-| `/stop` | 봇 중지 (관리자 전용) |
-
----
-
-## 🧪 백테스팅
-
-```bash
-# 백테스트 실행
-python -m trading_backtest run \
-  --symbol BTC/USDT \
-  --strategy rsi \
-  --start-date 2024-01-01 \
-  --end-date 2024-12-31
-
-# 파라미터 최적화
-python -m trading_backtest optimize \
-  --symbol BTC/USDT \
-  --strategy rsi \
-  --param-grid '{"period": [10, 14, 20]}'
-```
-
----
-
-## 📊 모니터링
-
-### 기본 모니터링
-
-```bash
-# 실시간 로그
-docker-compose logs -f
-
-# 리소스 사용량
-docker stats
-
-# 상태 확인
-docker-compose ps
-```
-
-### 고급 모니터링 (Prometheus + Grafana)
-
-```bash
-# 모니터링 스택 시작
-docker-compose -f docker-compose.monitoring.yml up -d
-
-# Grafana 접속: http://localhost:3000 (admin/admin)
-# Prometheus 접속: http://localhost:9090
-```
-
----
-
-## 🛡️ 리스크 관리
-
-- **일일 손실 제한**: 설정값 도달 시 자동 거래 중단
-- **서킷브레이커**: 비상 손실 시 봇 자동 정지
-- **쿨다운**: 손실 후 일정 시간 거래 대기
-- **최대 포지션 제한**: 동시 진입 포지션 수 제한
-- **멱등성**: 중복 주문 방지
-
----
-
-## 🔒 보안 체크리스트
-
-- [x] 설정과 인증정보 분리 (`config/active/` vs `config/secrets/`)
-- [x] `.gitignore`에 민감 정보 자동 제외
-- [x] 환경변수 지원 (`${VAR_NAME}`)
-- [ ] API 키에 출금 권한 없음 (거래만 가능)
-- [ ] IP 화이트리스트 설정 (권장)
-
----
-
-## 🐳 Docker
-
-### 이미지 빌드
-
-```bash
-docker build -f infra/docker/Dockerfile -t trading-bot:latest .
-```
-
-### GitHub Container Registry
-
-```bash
-# 최신 버전 Pull
-docker pull ghcr.io/uulab-official/trading:latest
-
-# 특정 버전 Pull
-docker pull ghcr.io/uulab-official/trading:v1.0.0
-
-# 실행
-docker run -d \
-  -v $(pwd)/config:/app/config:ro \
-  -v $(pwd)/data:/app/data \
-  ghcr.io/uulab-official/trading:latest
-```
+일반 고객 설치 단계에서는 Docker master/worker 서비스, 공개 포트, 실제 계좌 키를
+자동 설정하지 않습니다. 이미지 태그 또는 CLI 도움말 성공은 실거래 승인이나
+서비스 정상 상태의 증거가 아닙니다.
 
 ---
 
@@ -633,11 +461,11 @@ isort --check-only packages/ apps/ tools/
 
 ## 🚨 주의사항
 
-1. **반드시 Paper Trading에서 먼저 테스트하세요** (최소 2주 권장)
-2. **소액으로 시작하세요** (Live 모드 전환 시)
-3. **로그를 주기적으로 확인하세요**
-4. **백테스팅으로 전략을 검증하세요**
-5. **리스크 관리 설정을 반드시 활성화하세요**
+1. **현재 배포 범위는 연구 및 모의매매입니다.** 실제 자금 투입을 승인하지 않습니다.
+2. 실제 14일 관측·수수료 차감 후 독립 연구·Sandbox 정산·장애 복구 및 보안 검증을 각각 완료해야 합니다.
+3. 원장과 백업 및 운영 증빙을 보호하고 장애 시 기록을 보존합니다.
+4. 키나 토큰을 Git, 로그, 이슈, 공개 대시보드에 노출하지 않습니다.
+5. 테스트 성공이나 일시적인 모의 수익을 근거로 live 전환하지 않습니다.
 
 ---
 
