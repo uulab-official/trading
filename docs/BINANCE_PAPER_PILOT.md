@@ -198,9 +198,17 @@ may prevent even the halt record from being written. Never interpret an
 old heartbeat after a disk failure as healthy. Resolve capacity and review
 retained records before restarting. A policy is loaded and pinned for the
 invocation; it is not automatically reloaded, changed or bypassed.
-The optional guard is not automatically configured for the legacy
-LaunchAgent export; review and pass the same explicit flags for any
-operator-managed foreground invocation.
+The optional guard is also supported by the LaunchAgent exporter. Supply
+the same policy path and independently retained SHA-256 explicitly. The
+exporter checks the current capacity and retains the absolute policy path
+and exact digest in the foreground process arguments. The worker repeats
+the policy loading and filesystem checks when manually started. No
+LaunchAgent is installed or started by the exporter.
+
+The bounded public-data acceptance smoke exercises actual filesystem
+measurements and guarded writes with small synthetic test floors. Those
+floors are not a long-duration capacity recommendation or proof of the
+operator host's capacity.
 
 The regression suite exercises shared-device aggregation, inode exhaustion,
 invalid policy and unsafe file refusal, and the foreground refusal before
