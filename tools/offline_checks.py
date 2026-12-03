@@ -70,6 +70,7 @@ def main():
         ("apps/server/tests", "test_binance_paper_operational_check.py"),
         ("apps/server/tests", "test_binance_paper_soak.py"),
         ("apps/server/tests", "test_binance_paper_pilot.py"),
+        ("apps/server/tests", "test_binance_paper_storage_guard.py"),
         ("apps/server/tests", "test_binance_paper_launchd.py"),
         ("apps/server/tests", "test_binance_paper_public_smoke.py"),
         ("apps/server/tests", "test_binance_paper_recovery.py"),
