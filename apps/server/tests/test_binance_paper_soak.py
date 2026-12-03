@@ -203,7 +203,9 @@ class SoakTests(unittest.TestCase):
         database = destination / "evidence.sqlite"
         original = database.read_bytes()
         database.write_bytes(original + b"changed")
-        with self.assertRaisesRegex(supervisor.SupervisorError, "archived_database_digest_mismatch"):
+        with self.assertRaisesRegex(
+            supervisor.SupervisorError, "archived_database_digest_mismatch"
+        ):
             retained.verify(destination, digest, head, clock=self.clock)
         database.write_bytes(original)
         sidecar = destination / "evidence.sqlite-wal"
@@ -232,9 +234,7 @@ class SoakTests(unittest.TestCase):
 
         with (
             patch.object(retained, "audit_snapshot", side_effect=change_after_audit),
-            self.assertRaisesRegex(
-                supervisor.SupervisorError, "archive_changed_during_verification"
-            ),
+            self.assertRaisesRegex(supervisor.SupervisorError, "archive_changed_during_verification"),
         ):
             retained.verify(destination, digest, head, clock=self.clock)
 
