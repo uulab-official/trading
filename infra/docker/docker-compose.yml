@@ -1,31 +1,37 @@
-version: '3.8'
-
 services:
   trading-server:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile
     container_name: trading-server
-    restart: unless-stopped
-    
+    # Observation-only service. Deliberate manual start after an outage.
+    restart: "no"
+    init: true
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
     ports:
-      - "8080:8080"  # Web dashboard
-      - "9000:9000"  # Worker communication
-    
+      - "127.0.0.1:8080:8080"  # Local observation dashboard only
+
     environment:
       - RUST_LOG=info
       - TZ=Asia/Seoul
-    
+
     volumes:
-      # Persistent data storage
       - trading-data:/app/data
-      # Config override (optional)
       - ../../apps/server/config:/app/config:ro
-    
+
+    # The worker IPC socket lives here, never on a published host port.
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
+
     networks:
       - trading-network
-    
-    # Resource limits
+
     deploy:
       resources:
         limits:
@@ -34,14 +40,8 @@ services:
         reservations:
           cpus: '0.5'
           memory: 256M
-    
-    # Health check
-    healthcheck:
-      test: ["CMD", "./trading-server", "--help"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
+
+    # Inherit the image's actual /health probe; do not override with --help.
 
 volumes:
   trading-data:
