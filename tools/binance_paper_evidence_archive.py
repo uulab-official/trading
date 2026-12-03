@@ -186,8 +186,7 @@ def archive_directory(session, evidence, checkpoints, destination):
     ]
     for source in (session.archive_path, evidence):
         protected.extend(
-            Path(str(source) + suffix)
-            for suffix in (".STOP", ".owner", "-wal", "-shm", "-journal")
+            Path(str(source) + suffix) for suffix in (".STOP", ".owner", "-wal", "-shm", "-journal")
         )
     for path in protected:
         path = Path(path).resolve()
@@ -208,7 +207,9 @@ def capture(session, evidence, checkpoint_dir, destination, expected_head, *, cl
         "invalid_checkpoint_directory",
     )
     anchors = pilot.anchor_directory(session, checkpoints.resolve(strict=True))
-    destination = archive_directory(session, evidence, checkpoints.resolve(strict=True), destination)
+    destination = archive_directory(
+        session, evidence, checkpoints.resolve(strict=True), destination
+    )
     with archive.owner(session.archive_path), supervisor.owner(session):
         cfg = check_config(soak.configuration(session))
         prior = pilot.latest_anchor(session, evidence, anchors, clock=clock)
@@ -301,13 +302,13 @@ def verify(directory, expected_manifest, expected_head, *, clock=archive.now_ms)
     for flag in ("live_orders_enabled", "safe_to_submit", "active_session_restore_supported"):
         require(manifest[flag] is False, "unsafe_evidence_archive_flag")
     require(
-        manifest["head_sha256"] == soak.digest_text(expected_head), "external_evidence_head_mismatch"
+        manifest["head_sha256"] == soak.digest_text(expected_head),
+        "external_evidence_head_mismatch",
     )
     count = soak.integer(manifest["samples"], 1, soak.MAX_SAMPLES)
     database = directory / "evidence.sqlite"
     require(
-        isinstance(manifest["database"], dict)
-        and set(manifest["database"]) == {"size", "sha256"},
+        isinstance(manifest["database"], dict) and set(manifest["database"]) == {"size", "sha256"},
         "invalid_archived_database_reference",
     )
     soak.integer(manifest["database"]["size"], 1, MAX_DATABASE)
