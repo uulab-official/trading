@@ -170,11 +170,11 @@ def audit_snapshot(database, directory, cfg, count, expected_head, *, clock):
     return receipt_chain, result
 
 
-def archive_directory(session, evidence, anchors, destination):
+def archive_directory(session, evidence, checkpoints, destination):
     destination = Path(destination)
     destination = destination.parent.resolve(strict=True) / destination.name
     require(not os.path.lexists(destination), "evidence_archive_destination_exists")
-    for path in (
+    protected = [
         session.directory,
         session.archive_path,
         session.binary,
@@ -182,8 +182,14 @@ def archive_directory(session, evidence, anchors, destination):
         session.stop_path,
         session.lock_path,
         evidence,
-        anchors,
-    ):
+        checkpoints,
+    ]
+    for source in (session.archive_path, evidence):
+        protected.extend(
+            Path(str(source) + suffix)
+            for suffix in (".STOP", ".owner", "-wal", "-shm", "-journal")
+        )
+    for path in protected:
         path = Path(path).resolve()
         require(
             not destination.is_relative_to(path) and not path.is_relative_to(destination),
@@ -202,7 +208,7 @@ def capture(session, evidence, checkpoint_dir, destination, expected_head, *, cl
         "invalid_checkpoint_directory",
     )
     anchors = pilot.anchor_directory(session, checkpoints.resolve(strict=True))
-    destination = archive_directory(session, evidence, anchors, destination)
+    destination = archive_directory(session, evidence, checkpoints.resolve(strict=True), destination)
     with archive.owner(session.archive_path), supervisor.owner(session):
         cfg = check_config(soak.configuration(session))
         prior = pilot.latest_anchor(session, evidence, anchors, clock=clock)
@@ -261,12 +267,15 @@ def verify(directory, expected_manifest, expected_head, *, clock=archive.now_ms)
     directory = Path(directory)
     require(directory.is_dir() and not directory.is_symlink(), "invalid_evidence_archive")
     require(
-        {path.name for path in directory.iterdir()} == {"MANIFEST.json", "evidence.sqlite", "receipts"},
+        {path.name for path in directory.iterdir()}
+        == {"MANIFEST.json", "evidence.sqlite", "receipts"},
         "incomplete_or_unexpected_archive_members",
     )
     manifest_path = directory / "MANIFEST.json"
     info = recovery.sha_file(manifest_path, MAX_RECEIPT)
-    require(info["sha256"] == soak.digest_text(expected_manifest), "archive_manifest_digest_mismatch")
+    require(
+        info["sha256"] == soak.digest_text(expected_manifest), "archive_manifest_digest_mismatch"
+    )
     manifest = supervisor.load_json(supervisor.regular(manifest_path))
     require(
         isinstance(manifest, dict)
@@ -291,9 +300,20 @@ def verify(directory, expected_manifest, expected_head, *, clock=archive.now_ms)
     )
     for flag in ("live_orders_enabled", "safe_to_submit", "active_session_restore_supported"):
         require(manifest[flag] is False, "unsafe_evidence_archive_flag")
-    require(manifest["head_sha256"] == soak.digest_text(expected_head), "external_evidence_head_mismatch")
+    require(
+        manifest["head_sha256"] == soak.digest_text(expected_head), "external_evidence_head_mismatch"
+    )
     count = soak.integer(manifest["samples"], 1, soak.MAX_SAMPLES)
     database = directory / "evidence.sqlite"
+    require(
+        isinstance(manifest["database"], dict)
+        and set(manifest["database"]) == {"size", "sha256"},
+        "invalid_archived_database_reference",
+    )
+    soak.integer(manifest["database"]["size"], 1, MAX_DATABASE)
+    soak.digest_text(manifest["database"]["sha256"])
+    soak.digest_text(manifest["receipt_files_sha256"])
+    require(type(manifest["historical_sampled_window_complete"]) is bool, "invalid_completion_flag")
     require(
         recovery.sha_file(database, MAX_DATABASE) == manifest["database"],
         "archived_database_digest_mismatch",
