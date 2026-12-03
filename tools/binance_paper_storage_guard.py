@@ -81,6 +81,13 @@ def load_policy(path, expected_sha):
 
 
 def locations(session, evidence, backups, checkpoints):
+    # Existing individually mounted files would otherwise be measured on
+    # their parent filesystem, which is not where their contents reside.
+    for path in (session.archive_path, session.state_path, Path(evidence)):
+        if os.path.lexists(path):
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode), "unsafe_storage_state_file")
+            require(info.st_dev == path.parent.stat().st_dev, "mounted_storage_state_file")
     return {
         "market_archive": session.archive_path.parent,
         "paper_accounts": session.directory,
@@ -156,7 +163,7 @@ def inspect(policy, paths, *, probe=filesystem):
         rows.append(group)
     return {
         "mode": "paper_storage_headroom_check",
-        "policy_sha256": archive.digest("paper-storage-policy-v1", policy),
+        "normalized_policy_sha256": archive.digest("paper-storage-policy-v1", policy),
         "headroom_sufficient": all(
             row["bytes_sufficient"] and row["inodes_sufficient"] for row in rows
         ),
