@@ -87,3 +87,22 @@ staging directory. The exporter cannot establish the future launch
 environment's capacity. Log growth and other processes still require
 separate operator monitoring. Without the optional flags no physical
 storage policy is enforced. RunAtLoad and KeepAlive remain false.
+
+
+## Native macOS compatibility check
+
+Run `python tools/offline_checks.py --paper-host` from the repository root
+with Python 3.11. The focused suite uses standard-library modules, real
+local SQLite/filesystem operations and synthetic market observations,
+with socket connections and DNS disabled in Python. It covers the paper
+archive, supervisor, operations review, evidence retention, recovery,
+storage policy and manual-start plist generation. It also checks the
+native filesystem's free block and inode reporting without creating
+files in the probed directory.
+
+The normal CI now runs this suite on a hosted macOS runner. Release
+creation and image publication depend on that job as well as the existing
+Linux, lint and Docker checks. The macOS check does not install a
+LaunchAgent, run launchctl, authenticate to an exchange or start an
+operator's real session. Its result does not establish compatibility
+with every filesystem or Mac configuration, or 14 real days of operation.
