@@ -15,6 +15,12 @@ on:
   pull_request:
     branches: [ main, develop ]
 
+# Superseded pull-request tests are no longer release evidence. Never cancel
+# an in-progress push, tag, or manual publication workflow through this rule.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -137,6 +143,8 @@ jobs:
     - name: Verify native macOS paper host contracts
       run: |
         test "$(uname -s)" = Darwin
+        # Keep fixture paths canonical on hosts with /var -> /private/var.
+        export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
         python tools/offline_checks.py --paper-host
 
   docker:
