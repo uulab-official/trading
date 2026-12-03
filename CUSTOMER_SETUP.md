@@ -1,240 +1,101 @@
-# Trading Bot - Customer Setup Guide
+# UULAB Trading — 설치 및 운영 안내
 
-## 🚀 Quick Start
+**현재 배포 범위: 연구 및 모의매매(PAPER). 실거래 운영은 승인되지 않았습니다.**
 
-### 1. 설치
+이 문서는 고객이 처음 실행할 때 확인할 수 있는 검증된 경로를 안내합니다.
+이전 설치 가이드에 있던 거래 권한 API 키 발급, live 모드 전환, 레거시 실행 경로는
+현재 배포 절차가 아닙니다. 컨테이너 이미지, 버전 태그, 백테스트 결과 또는 모의매매
+완료가 실거래 승인을 의미하지 않습니다.
 
-```bash
-# 저장소 클론
-git clone <your-repo-url>
-cd trading-monorepo
+## 1. 설치 및 오프라인 실행
 
-# Python 3.9+ 확인
-python3 --version
+Linux 또는 macOS의 로컬 POSIX 파일시스템과 Python 3.10–3.12를 사용합니다.
+다른 플랫폼·공유 파일시스템의 운영 호환성은 별도 검증이 필요합니다.
+다음 명령은 저장소 루트에서 실행합니다. 검토된 릴리스 커밋을 확인한 뒤 사용하세요.
 
-# 가상환경 생성
-python3 -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
-
-# 패키지 설치
-pip install -e packages/core
-pip install -e packages/data
-pip install -e packages/strategy
-pip install -e apps/trading-bot
+```sh
+git clone https://github.com/uulab-official/trading.git
+cd trading
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements-offline.txt
+./test-trading.sh
 ```
 
-### 2. 설정 초기화
+패키지 설치에는 인터넷이 필요할 수 있지만 재생에는 시장 데이터 요청, API 키,
+Telegram, Docker가 필요하지 않습니다. 합성 90개 캔들에서 모의 체결 2건을 확인하는
+테스트입니다. 표시 금액은 실제 자산이나 투자 수익이 아닙니다.
+정확한 입력과 출력, 체크포인트 재실행 절차는
+[개인용 체험 가이드](PERSONAL_TRADING_GUIDE.md)를 따릅니다.
 
-```bash
-# 설정 파일 초기화
-python -m trading_core.config_cli init
+## 2. 코드 검증 및 복구
+
+```sh
+python -m pip install 'setuptools>=61' wheel
+python tools/offline_checks.py
 ```
 
-이 명령은 다음 파일을 생성합니다:
-- `config/active/bot_config.yml` - 봇 설정
-- `config/secrets/secrets.yml` - API 키 및 비밀 (⚠️ 절대 Git에 커밋하지 마세요!)
+회귀 검사에서는 소켓 연결과 DNS를 금지합니다. 결과가 성공이어도 거래소 인증,
+실계좌 체결 또는 수익성은 검증되지 않습니다.
 
-### 3. API 키 설정
+- [오프라인 재생 및 체크포인트 계약](docs/OFFLINE_PAPER_RUNNER.md)
+- [합성 코인·주식 모의매매 실험](docs/PAPER_LAB.md)
+- [오프라인 백업 및 수동 복구](docs/PAPER_BACKUP_RUNBOOK.md)
 
-1. **Binance API 키 생성**:
-   - [Binance](https://www.binance.com) 로그인
-   - API Management → Create API
-   - 권한: **Enable Reading** + **Enable Spot & Margin Trading** (출금은 비활성화 권장)
+기존 체크포인트를 수정하거나 잠금 파일을 제거해 검사를 우회하지 않습니다.
+새 입력이나 전략을 시험할 때는 기존 계좌를 덮어쓰지 않는 새 실험 경로를 사용합니다.
 
-2. **secrets.yml 수정**:
-   ```bash
-   nano config/secrets/secrets.yml
-   ```
+## 3. 실제 공개 시세 기반 모의운영
 
-   ```yaml
-   binance:
-     api_key: "YOUR_ACTUAL_API_KEY"
-     api_secret: "YOUR_ACTUAL_API_SECRET"
-   ```
+이 경로도 실자금 주문을 보내지 않습니다. 공개 시세, 모의 원장, 운영 증빙 및
+백업을 분리하여 관리하는 별도 Rust/Python 운영 경로입니다.
+검증된 커밋의 Rust 바이너리를 빌드하고, 운영자가 직접 검토한 템플릿과
+고정 UTC 시작 시각을 사용합니다.
 
-### 4. 텔레그램 설정 (선택)
-
-```bash
-# 텔레그램 봇 설정
-python -m trading_core.config_cli telegram-setup
+```sh
+cargo test --locked --manifest-path apps/server/Cargo.toml
+cargo build --release --locked --manifest-path apps/server/Cargo.toml
 ```
 
-### 5. 설정 검증
+[모의운영 가이드](docs/BINANCE_PAPER_PILOT.md)의 사전 검사와 초기화 순서를 따릅니다.
+실제 14일 샘플링, 보수적인 저장 용량 검사, 별도 백업 및 증빙 디렉터리, 운영자 STOP
+정책은 모두 해당 가이드에서 관리합니다.
 
-```bash
-# 설정 검증
-python -m trading_core.config_cli validate
-```
+- [14일 관측 및 증빙](docs/BINANCE_PAPER_SOAK.md)
+- [macOS 수동 시작 LaunchAgent](docs/BINANCE_PAPER_LAUNCHD.md)
+- [Rust 공개 시세 관측 경계](docs/RUST_PUBLIC_FEED.md)
 
-### 6. 봇 실행
+자동 재시작·거래 승인·실제 자금 사용은 이 설치 과정에 포함되지 않습니다.
+운영자가 직접 장기간 관측할 호스트의 전원, 디스크, 시간 동기화 및 네트워크를
+관리해야 합니다. 새로운 시세가 없거나 상태가 검증되지 않으면 운영을 중단하고
+기록을 보존합니다.
 
-```bash
-# Paper Trading (모의투자) - 권장
-python apps/trading-bot/trading_bot/main.py
+## 4. 대시보드와 배포 범위
 
-# 또는
-python -m trading_bot
-```
+Python 오프라인 JSON 체크포인트와 Rust 서버, 레거시 SQLite 상태는 서로 다른
+데이터 경로입니다. Docker Compose가 별도 Rust 관측 서버를 실행한다고 해서
+Python 모의매매 기록이 연결되는 것은 아닙니다.
 
----
+[현재 대시보드 경계](docs/WEB_DASHBOARD.md)와
+[프로덕션 검증 체크리스트](PRODUCTION_CHECKLIST.md)를 먼저 확인합니다.
+외부 공개 서비스나 무인 실거래 배포는 검증된 절차에 포함되지 않습니다.
 
-## ⚙️ 설정 파일 구조
+## 5. 보안 및 운영 승인
 
-### bot_config.yml
+이 가이드에는 API 키 생성·거래 권한 활성화·실거래 전환 단계가 없습니다.
+키, 토큰, 거래소 비밀번호 또는 개인 재무 기록을 Git, CI 로그, 이슈,
+공개 대시보드에 저장하지 않습니다. 별도 읽기 전용 또는 Testnet 실험은
+해당 모듈의 문서와 명시적인 검증 범위에 따르며 일반 고객 설치 단계와 분리합니다.
+거래 권한이 있는 키를 단순 설치 테스트에 사용하지 마세요.
 
-```yaml
-bot:
-  id: "my-trading-bot"
-  name: "My Trading Bot"
-  version: "1.0.0"
-  mode: paper  # paper 또는 live
+운영 및 수익성 검증에는 실제 장기 모의매매, 수수료 차감 후 독립 연구,
+거래소 Sandbox 인증·체결·잔고 대조, 장애 복구 훈련 및 보안 검토가 필요합니다.
+이 조건을 코드 테스트나 합성 데이터로 대체할 수 없습니다.
 
-exchange:
-  id: binance
-  sandbox: true  # true: 테스트넷, false: 실제 거래
+## 6. 지원
 
-risk:
-  max_daily_loss_pct: 3.0
-  max_positions: 2
-  risk_per_trade_pct: 1.0
+실패 시 원본 데이터와 마지막 검증 결과를 보존하고 종료 코드, 사용한 커밋 SHA,
+운영체제와 민감정보를 제거한 오류 문구를 기록하세요.
 
-strategies:
-  - name: "BTC_RSI"
-    enabled: true
-    type: rsi
-    symbol: "BTC/USDT"
-    timeframe: "1h"
-    params:
-      period: 14
-      oversold: 30
-      overbought: 70
-```
-
-### secrets.yml
-
-⚠️ **이 파일은 절대 Git에 커밋하지 마세요!**
-
-```yaml
-binance:
-  api_key: "YOUR_API_KEY"
-  api_secret: "YOUR_API_SECRET"
-
-telegram:
-  bot_token: "YOUR_BOT_TOKEN"
-  chat_id: "YOUR_CHAT_ID"
-```
-
----
-
-## 📋 사용 가능한 전략
-
-### 1. RSI Strategy
-```yaml
-type: rsi
-params:
-  period: 14
-  oversold: 30
-  overbought: 70
-```
-
-### 2. Moving Average Cross
-```yaml
-type: ma_cross
-params:
-  fast_period: 50
-  slow_period: 200
-```
-
-### 3. Breakout Strategy
-```yaml
-type: breakout
-params:
-  lookback_period: 20
-  breakout_threshold: 2.0
-```
-
----
-
-## 🛡️ 리스크 관리 설정
-
-| 설정 | 설명 | 기본값 | 권장값 |
-|------|------|--------|--------|
-| `max_daily_loss_pct` | 일일 최대 손실 한도 | 3.0 | 2-5 |
-| `max_positions` | 동시 최대 포지션 수 | 2 | 2-5 |
-| `risk_per_trade_pct` | 거래당 리스크 | 1.0 | 0.5-2 |
-| `circuit_breaker_loss_pct` | 서킷브레이커 트리거 | 5.0 | 5-10 |
-
----
-
-## 📊 모니터링
-
-### 로그 확인
-```bash
-# 실시간 로그
-tail -f logs/trading-bot.log
-
-# 오류만 확인
-grep ERROR logs/trading-bot.log
-```
-
-### 텔레그램 명령어
-- `/status` - 봇 상태 확인
-- `/portfolio` - 포트폴리오 조회
-- `/positions` - 포지션 목록
-- `/stop` - 봇 중지
-
----
-
-## 🚨 중요 안내사항
-
-1. **반드시 Paper Trading부터 시작하세요**
-   - `mode: paper`로 설정하여 테스트
-   - 충분한 기간(최소 1-2주) 테스트 후 live 전환
-
-2. **소액으로 시작하세요**
-   - Live 모드 전환 시 소액으로 시작
-   - 성능 검증 후 점진적으로 증액
-
-3. **API 키 보안**
-   - `config/secrets/`는 `.gitignore`에 포함됨
-   - API 키는 절대 공개 저장소에 업로드하지 마세요
-   - IP 화이트리스트 설정 권장
-
-4. **정기적인 모니터링**
-   - 로그 정기 확인
-   - 전략 성능 모니터링
-   - 시장 상황 변화에 따른 전략 조정
-
----
-
-## 🆘 문제 해결
-
-### 설정 오류
-```bash
-# 설정 검증
-python -m trading_core.config_cli validate
-
-# 설정 초기화
-python -m trading_core.config_cli init
-```
-
-### 텔레그램 연결 문제
-```bash
-# 텔레그램 테스트
-python -m trading_core.config_cli test-telegram
-```
-
-### 패키지 설치 문제
-```bash
-# 패키지 재설치
-pip install --force-reinstall -e packages/core
-```
-
----
-
-## 📞 지원
-
-문제 발생 시:
-1. 로그 확인: `logs/trading-bot.log`
-2. 설정 검증: `python -m trading_core.config_cli validate`
-3. 문서 확인: `docs/TELEGRAM_SETUP.md`
+- [검증 체크리스트](PRODUCTION_CHECKLIST.md)
+- [GitHub Issues](https://github.com/uulab-official/trading/issues)
