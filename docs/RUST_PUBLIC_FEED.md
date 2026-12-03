@@ -142,3 +142,21 @@ backfill. The separate public REST archive is designed for audited history
 capture, not automatic WebSocket promotion. Private operations and worker
 economic execution remain unavailable. New watchdog regression tests use
 injected times and loopback events; no real-feed availability is claimed.
+
+
+## Observation master ownership and termination
+
+The master exclusively creates a data-directory ownership claim and binds
+a Unix socket inside a private 0700 IPC directory. Existing claims or IPC
+directories are refused without unlinking existing listeners. Normal
+SIGTERM/SIGINT and HTTP/IPC task errors use a common child cleanup path.
+The master reaps its observation worker before releasing its ownership
+claims. Unrecoverable cleanup errors retain the claims. Abrupt termination
+can leave stale directories, which require independent operator review.
+No automatic repair, restart, or cross-host lock is provided.
+
+The legacy deploy command and hot-swap API explicitly refuse deployment:
+the observation protocol does not authenticate or implement a control
+plane. Use a separately reviewed stopped deployment. This is a local
+observation-only lifecycle contract, not a trading permission or
+guaranteed zero-downtime deployment.
