@@ -252,3 +252,37 @@ file digest is not proof of authenticated broker origin.
   [CI](https://github.com/uulab-official/trading/actions/runs/46662025023).
   The combined balance/visible-order review is a stricter offline screen;
   actual authenticated order lifecycle evidence is still outstanding.
+
+
+## December 2 — draft production adapter review (PR #53)
+
+**Do not release or enable live trading.** The production adapter branch
+is not a production-approved autonomous execution system.
+
+- [x] Operator-confirmed one-shot spot limit IOC prototype and separate
+  no-match validation path.
+- [x] Read-only terminal execution/balance evidence, exact FIFO replay,
+  marked P&L, declared opening lots and between-order USDT movements.
+  Local evidence and operator assertions do not authenticate actual profit.
+- [x] Separate GET-only account/recovery transports and local cross-key
+  identity comparison, preserving key-derived account references.
+- [x] Private single-attempt guard before the matching request, with no
+  automatic reset; strict API permission and plan schemas. New regressions
+  require exact-head verification.
+- [ ] Actual Testnet authentication and order/partial-fill/expiration/lost
+  ACK reconciliation on the operator host, including fee and balance evidence.
+- [ ] Complete authenticated account and external movement history,
+  including non-USDT movements and all venue-specific fees.
+- [ ] Verified exchange filters, rate-limit and time-skew handling,
+  account-wide idempotency across key rotations/hosts, durable recovery,
+  and independently enforced portfolio risk limits.
+- [ ] Complete actual 14-day paper pilot, prospective out-of-sample
+  cost-adjusted research acceptance, operational backup/restore exercise,
+  independent security review and accountable operator sign-off.
+- [ ] Explicitly reviewed release for each venue and deployment target.
+
+Prior synthetic checks are not substitutes for these requirements. The
+local guard covers one stable operator-owned state directory and one
+key-derived account reference only; it does not provide distributed
+coordination. The draft must not be used for unattended live trading.
+See [draft operational contract](docs/BINANCE_LIVE_SPOT_DRAFT.md).

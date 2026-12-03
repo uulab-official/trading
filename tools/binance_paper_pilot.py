@@ -179,7 +179,9 @@ def require_unfinished_evidence(report, *, clock=archive.now_ms):
     require(report["historical_sampled_window_complete"] is False, "pilot_window_already_complete")
 
 
-def inspect_start(session, evidence, anchors, *, initialize, begin_evidence, clock):
+def inspect_start(
+    session, evidence, anchors, *, initialize, begin_evidence, clock, latch_integrity=False
+):
     """Shared read-only start checks; the real run repeats these under both locks."""
     require(not (initialize and begin_evidence), "conflicting_pilot_start_flags")
     state = supervisor.read_state(session)
@@ -194,21 +196,31 @@ def inspect_start(session, evidence, anchors, *, initialize, begin_evidence, clo
     else:
         require(state["last_report"] is not None, "explicit_initialization_required")
     exists = os.path.lexists(evidence)
-    require(exists == os.path.lexists(anchors), "incomplete_pilot_evidence_pair")
-    require(not (exists and (begin_evidence or initialize)), "pilot_evidence_already_exists")
-    capture = archive.status(session.archive_path, clock=clock)
-    require(capture["status"] != "halted", "archive_stopped")
-    archive.scenario_from_template(capture["identity"], [], session.template)
     capacity = None
+    prior = None
+    try:
+        require(exists == os.path.lexists(anchors), "incomplete_pilot_evidence_pair")
+        capture = archive.status(session.archive_path, clock=clock)
+        require(capture["status"] != "halted", "archive_stopped")
+        archive.scenario_from_template(capture["identity"], [], session.template)
+        if exists:
+            archive.existing_archive(evidence)
+            prior = latest_anchor(session, evidence, anchors, clock=clock)
+            last = prior["last_sample_ms"]
+            require(last is None or last <= clock(), "pilot_evidence_clock_regressed")
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):
+        # Only the foreground operator, holding both owner locks, may latch.
+        # A pure configuration preflight must never write state or create files.
+        if latch_integrity and state["last_report"] is not None:
+            supervisor.publish(session, state, "halted", "pilot_startup_integrity_refused", clock)
+        raise
+    require(not (exists and (begin_evidence or initialize)), "pilot_evidence_already_exists")
     if exists:
-        archive.existing_archive(evidence)
-        prior = latest_anchor(session, evidence, anchors, clock=clock)
         require_unfinished_evidence(prior, clock=clock)
     else:
         require(begin_evidence or initialize, "explicit_begin_evidence_required")
         archive.new_archive_path(evidence)
         capacity = initial_capacity(session, clock=clock)
-        prior = None
     return state, prior, capacity, capture
 
 
@@ -290,6 +302,7 @@ def run_locked(
         initialize=initialize,
         begin_evidence=begin_evidence,
         clock=clock,
+        latch_integrity=True,
     )
     last_backup_day = None
     while True:
@@ -351,6 +364,18 @@ def run_locked(
                     prior = new_evidence(session, evidence, anchors, clock=clock)
             if prior is not None:
                 prior = sample_and_anchor(session, evidence, anchors, prior, clock=clock)
+                if prior["sampled_window_complete"] or prior["historical_sampled_window_complete"]:
+                    # Qualifying evidence must be checked against every external
+                    # receipt, not only the newest anchor and the database head.
+                    checked = latest_anchor(session, evidence, anchors, clock=clock)
+                    require(
+                        checked["samples"] == prior["samples"]
+                        and checked["head_sha256"] == prior["head_sha256"]
+                        and checked["historical_sampled_window_complete"] is True
+                        and checked["independent_head_verified"] is True,
+                        "pilot_completion_receipts_unverified",
+                    )
+                    prior = checked
         except (
             OSError,
             ValueError,
@@ -373,7 +398,7 @@ def run_locked(
             not loop
             or state["status"] == "halted"
             or prior is None
-            or result["sampled_window_complete"]
+            or prior["historical_sampled_window_complete"]
         ):
             return result
         sleep(max(0, poll_seconds - (time.monotonic() - began)))
@@ -468,6 +493,7 @@ def main(argv=None):
             result["paper_status"] == "paper_current"
             and result["evidence"] is not None
             and result["evidence"]["last_status"] in soak.GOOD
+            and result["evidence"]["evidence_current"] is True
         )
         return 0 if healthy else 2
     except KeyboardInterrupt:
