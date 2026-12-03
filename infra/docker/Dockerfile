@@ -37,11 +37,14 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y \
     libssl3t64 \
     ca-certificates \
+    curl \
     sqlite3 \
     && rm -rf /var/lib/apt/lists/*
 
-# Create data directory
-RUN mkdir -p /app/data
+# Keep the executable and configuration root-owned; only runtime data is writable.
+RUN groupadd --gid 10001 trading \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin trading \
+    && install -d -m 0700 -o 10001 -g 10001 /app/data
 
 # Copy binary from builder
 COPY --from=builder /app/apps/server/target/release/trading-server /app/trading-server
@@ -49,16 +52,17 @@ COPY --from=builder /app/apps/server/target/release/trading-server /app/trading-
 # Copy config
 COPY apps/server/config /app/config
 
-# Expose ports
-EXPOSE 8080 9000
+# The worker communicates using a container-local Unix socket, not TCP 9000.
+EXPOSE 8080
 
-# Set environment
+COPY --chmod=0555 infra/docker/observation-healthcheck.sh /app/observation-healthcheck
 ENV RUST_LOG=info
-ENV RUST_BACKTRACE=1
+ENV RUST_BACKTRACE=0
+USER 10001:10001
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD ./trading-server --help || exit 1
+# HTTP 200 means fresh public observations only. Unavailable/stale is unhealthy.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+    CMD ["/app/observation-healthcheck"]
 
-# Run master by default
+# Run the observation-only master by default
 CMD ["./trading-server", "master", "--config-path", "/app/config", "--web-port", "8080", "--worker-port", "9000"]
