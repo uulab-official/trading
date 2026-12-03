@@ -189,29 +189,30 @@ async fn stop_child(child: &mut Child) -> Result<()> {
     Ok(())
 }
 
+const IPC_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn handle_worker_connection(
-    mut stream: UnixStream,
+    stream: UnixStream,
     dashboard: Arc<WebDashboard>,
     generation: u64,
 ) -> Result<()> {
-    let result = read_worker_messages(&mut stream, &dashboard, generation).await;
+    handle_worker_connection_with_deadline(stream, dashboard, generation, IPC_FRAME_TIMEOUT).await
+}
+
+async fn handle_worker_connection_with_deadline(
+    mut stream: UnixStream,
+    dashboard: Arc<WebDashboard>,
+    generation: u64,
+    frame_timeout: Duration,
+) -> Result<()> {
+    let result = read_worker_messages(&mut stream, &dashboard, generation, frame_timeout).await;
     dashboard
         .end_worker_connection(generation, result.is_err())
         .await;
     result
 }
 
-const IPC_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
-
 async fn read_worker_messages(
-    stream: &mut UnixStream,
-    dashboard: &WebDashboard,
-    generation: u64,
-) -> Result<()> {
-    read_worker_messages_with_deadline(stream, dashboard, generation, IPC_FRAME_TIMEOUT).await
-}
-
-async fn read_worker_messages_with_deadline(
     stream: &mut UnixStream,
     dashboard: &WebDashboard,
     generation: u64,
