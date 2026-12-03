@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 from tools import binance_paper_forward_supervisor as supervisor
 from tools import binance_paper_recovery as recovery
 from tools import binance_paper_soak as soak
+from tools import binance_paper_storage_guard as storage_guard
 from tools import binance_public_archive as archive
 
 ANCHOR_NAME = re.compile(r"sample-([0-9]{6})\.json\Z")
@@ -233,6 +234,7 @@ def preflight(
     initialize=False,
     begin_evidence=False,
     poll_seconds=300,
+    storage_policy=None,
     clock=archive.now_ms,
 ):
     """Inspect a proposed local PAPER startup without collecting or starting a worker."""
@@ -251,10 +253,14 @@ def preflight(
     start_mode = "initialize" if initialize else "resume"
     if begin_evidence:
         start_mode = "begin_evidence"
+    storage = None
+    if storage_policy is not None:
+        storage = storage_guard.check(session, evidence, _backups, _checkpoints, storage_policy)
     return {
         "version": 1,
         "mode": "local_paper_pilot_preflight",
-        "configuration_checks_pass": True,
+        "configuration_checks_pass": storage is None or storage["headroom_sufficient"],
+        "storage_headroom": storage,
         "startup_authorized": False,
         "live_orders_enabled": False,
         "safe_to_submit": False,
@@ -293,6 +299,7 @@ def run_locked(
     fetch=archive.public_get,
     emit=None,
     sleep=time.sleep,
+    storage_policy=None,
 ):
     """Both existing owner locks must be held for this entire foreground run."""
     state, prior, _capacity, _capture = inspect_start(
@@ -304,6 +311,13 @@ def run_locked(
         clock=clock,
         latch_integrity=True,
     )
+    def check_storage():
+        if storage_policy is not None:
+            report = storage_guard.check(
+                session, evidence, backup_dir, checkpoint_dir, storage_policy
+            )
+            require(report["headroom_sufficient"], "insufficient_paper_storage_headroom")
+
     last_backup_day = None
     while True:
         began = time.monotonic()
@@ -314,6 +328,14 @@ def run_locked(
             if emit is not None:
                 emit(result)
             return result
+        # A free-space refusal happens before any public request or ledger cycle.
+        try:
+            check_storage()
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            state = supervisor.read_state(session)
+            if state["status"] != "halted":
+                supervisor.publish(session, state, "halted", "pilot_storage_refused", clock)
+            raise
         # A failed pre-cycle verification must not leave a healthy heartbeat.
         try:
             require(
@@ -356,6 +378,7 @@ def run_locked(
         initialize = False
         try:
             if state["status"] == "paper_current":
+                check_storage()
                 day = state["last_success_ms"] // 86_400_000
                 if day != last_backup_day:
                     recovery.daily_backup_locked(session, backup_dir, checkpoint_dir)
@@ -363,6 +386,7 @@ def run_locked(
                 if prior is None:
                     prior = new_evidence(session, evidence, anchors, clock=clock)
             if prior is not None:
+                check_storage()
                 prior = sample_and_anchor(session, evidence, anchors, prior, clock=clock)
                 if prior["sampled_window_complete"] or prior["historical_sampled_window_complete"]:
                     # Qualifying evidence must be checked against every external
@@ -417,6 +441,7 @@ def run(
     clock=archive.now_ms,
     fetch=archive.public_get,
     emit=None,
+    storage_policy=None,
 ):
     require(type(poll_seconds) is int and 60 <= poll_seconds <= 300, "invalid_pilot_poll_seconds")
     evidence, backups, anchors, checkpoints = validate_paths(
@@ -442,6 +467,7 @@ def run(
                 clock=clock,
                 fetch=fetch,
                 emit=emit,
+                storage_policy=storage_policy,
             )
         except KeyboardInterrupt:
             state = supervisor.read_state(session)
@@ -463,8 +489,19 @@ def main(argv=None):
     parser.add_argument("--begin-evidence", action="store_true")
     parser.add_argument("--loop", action="store_true")
     parser.add_argument("--poll-seconds", type=int, default=300)
+    parser.add_argument("--storage-policy", type=Path)
+    parser.add_argument("--storage-policy-sha256")
     args = parser.parse_args(argv)
     try:
+        require(
+            (args.storage_policy is None) == (args.storage_policy_sha256 is None),
+            "storage_policy_and_digest_required_together",
+        )
+        storage_policy = None
+        if args.storage_policy is not None:
+            storage_policy = storage_guard.load_policy(
+                args.storage_policy, args.storage_policy_sha256
+            )
         session = recovery.cli_session(args)
         if args.preflight:
             result = preflight(
@@ -475,9 +512,10 @@ def main(argv=None):
                 initialize=args.initialize,
                 begin_evidence=args.begin_evidence,
                 poll_seconds=args.poll_seconds,
+                storage_policy=storage_policy,
             )
             print(archive.canonical(result))
-            return 0
+            return 0 if result["configuration_checks_pass"] else 2
         result = run(
             session,
             args.evidence,
@@ -488,6 +526,7 @@ def main(argv=None):
             loop=args.loop,
             poll_seconds=args.poll_seconds,
             emit=lambda data: print(archive.canonical(data), flush=True),
+            storage_policy=storage_policy,
         )
         healthy = (
             result["paper_status"] == "paper_current"
