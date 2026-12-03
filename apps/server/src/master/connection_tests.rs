@@ -241,3 +241,44 @@ async fn child_shutdown_reaps_running_and_already_exited_processes() {
 async fn legacy_deployment_is_explicitly_refused() {
     assert!(deploy::execute_deploy("unused-binary".into()).await.is_err());
 }
+
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn kernel_peer_identity_requires_the_expected_process() {
+    let (master, _peer) = UnixStream::pair().unwrap();
+    let pid = std::process::id();
+    assert!(peer_matches(&master, Some(pid)));
+    assert!(!peer_matches(&master, Some(pid + 1)));
+    assert!(!peer_matches(&master, Some(0)));
+    assert!(!peer_matches(&master, None));
+}
+
+#[tokio::test]
+async fn partial_frame_deadline_latches_the_connection_unavailable() {
+    for partial in [vec![0], vec![0, 0, 0, 20, b'{']] {
+        let dashboard = Arc::new(WebDashboard::new(0));
+        let generation = dashboard.begin_worker_connection().await.unwrap();
+        let (master, mut worker) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_worker_connection_with_deadline(
+            master,
+            dashboard.clone(),
+            generation,
+            Duration::from_millis(100),
+        ));
+        make_receiving(&mut worker, "BTCUSDT", 100.0).await;
+        wait_healthy(&dashboard, generation).await;
+        worker.write_all(&partial).await.unwrap();
+        let error = timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("frame deadline exceeded"));
+        let snapshot = dashboard.snapshot().await;
+        assert_eq!(snapshot["healthy"], false);
+        assert_eq!(snapshot["connection_state"], "error");
+        assert_eq!(snapshot["prices"]["BTCUSDT"]["stale"], true);
+        drop(worker);
+    }
+}
