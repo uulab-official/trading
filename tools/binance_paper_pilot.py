@@ -398,7 +398,7 @@ def run_locked(
             not loop
             or state["status"] == "halted"
             or prior is None
-            or result["sampled_window_complete"]
+            or prior["historical_sampled_window_complete"]
         ):
             return result
         sleep(max(0, poll_seconds - (time.monotonic() - began)))
@@ -493,6 +493,7 @@ def main(argv=None):
             result["paper_status"] == "paper_current"
             and result["evidence"] is not None
             and result["evidence"]["last_status"] in soak.GOOD
+            and result["evidence"]["evidence_current"] is True
         )
         return 0 if healthy else 2
     except KeyboardInterrupt:
