@@ -5,6 +5,8 @@ Run only in a dedicated temporary directory. No network or broker operations.
 
 import argparse
 import json
+import multiprocessing
+import os
 import tempfile
 import time
 from pathlib import Path
@@ -13,6 +15,7 @@ from tools import binance_paper_forward_supervisor as supervisor
 from tools import binance_paper_ops as ops
 from tools import binance_paper_pilot as pilot
 from tools import binance_paper_recovery as recovery
+from tools import binance_paper_soak as soak
 from tools import binance_public_archive as archive
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +60,81 @@ class SyntheticFeed:
                 ]
             )
         return result
+
+
+def crash_after_sample_commit(session, evidence, prior_head, clock):
+    """A disposable child commits SQLite evidence, then exits without a receipt."""
+    with archive.owner(session.archive_path), supervisor.owner(session):
+        result = soak.sample(session, evidence, clock=clock, expected_head=prior_head)
+        if result["last_status"] not in soak.GOOD:
+            raise AssertionError("fixture observation not healthy")
+        # The SQLite transaction has committed. Bypass Python cleanup just as a
+        # process failure between evidence commit and receipt publication would.
+        os._exit(77)
+
+
+def verify_interrupted_pilot(session, evidence, backups, checkpoints, feed, prior):
+    """Real subprocess crash and restart with the actual Rust-backed paper state."""
+    anchors = pilot.anchor_directory(session, checkpoints)
+    original = supervisor.read_state(session)
+    head = prior["head_sha256"]
+    count = prior["samples"]
+    saved_receipt = pilot.anchor_path(anchors, count).read_bytes()
+    archive_before = archive.status(session.archive_path, clock=feed.clock)
+    observed_ms = feed.clock() + 1000
+
+    def clock():
+        return observed_ms
+
+    process = multiprocessing.get_context("fork").Process(
+        target=crash_after_sample_commit,
+        args=(session, evidence, head, clock),
+    )
+    process.start()
+    try:
+        process.join(60)
+        assert not process.is_alive(), "interrupted paper fixture timed out"
+        assert process.exitcode == 77, process.exitcode
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(5)
+        process.close()
+
+    unanchored = soak.report(session, evidence, clock=clock)
+    assert unanchored["samples"] == count + 1
+    assert unanchored["head_sha256"] != head
+    assert not pilot.anchor_path(anchors, count + 1).exists()
+    assert supervisor.read_state(session) == original
+    try:
+        pilot.preflight(session, evidence, backups, checkpoints, clock=clock)
+    except supervisor.SupervisorError:
+        assert supervisor.read_state(session) == original
+    else:
+        raise AssertionError("Preflight accepted an interrupted evidence pair")
+
+    def forbidden_fetch(*_args):
+        raise AssertionError("Restart contacted the market before reconciling evidence")
+
+    try:
+        pilot.run(session, evidence, backups, checkpoints, clock=clock, fetch=forbidden_fetch)
+    except supervisor.SupervisorError:
+        pass
+    else:
+        raise AssertionError("Restart accepted an interrupted evidence pair")
+
+    halted = supervisor.read_state(session)
+    assert halted["status"] == "halted"
+    assert halted["reason"] == "pilot_startup_integrity_refused"
+    assert halted["last_report"] == original["last_report"]
+    assert halted["last_success_ms"] == original["last_success_ms"]
+    assert halted["consecutive_failures"] == original["consecutive_failures"]
+    assert archive.status(session.archive_path, clock=feed.clock) == archive_before
+    assert soak.report(session, evidence, clock=clock) == unanchored
+    assert pilot.anchor_path(anchors, count).read_bytes() == saved_receipt
+    assert not pilot.anchor_path(anchors, count + 1).exists()
+    assert ops.collect(session, clock=clock)["status"] not in soak.GOOD
+    return True
 
 
 def run(binary, *, partitioned=False):
@@ -234,6 +312,14 @@ def run(binary, *, partitioned=False):
             ]
             == second_pilot["evidence"]["head_sha256"]
         )
+        interrupted_pilot_checked = verify_interrupted_pilot(
+            pilot_session,
+            evidence,
+            backups,
+            checkpoints,
+            feed,
+            second_pilot["evidence"],
+        )
         return {
             "mode": "synthetic_paper_recovery_lab",
             "live_orders_enabled": False,
@@ -241,6 +327,7 @@ def run(binary, *, partitioned=False):
             "storage": "partitioned" if partitioned else "sqlite",
             "whole_session_migration_checked": migration_checked,
             "foreground_pilot_checked": True,
+            "interrupted_evidence_restart_checked": interrupted_pilot_checked,
             "simulated_interval": "1h",
             "session_sha256": previous["session_sha256"],
             "accounts": previous["accounts"],
@@ -254,6 +341,9 @@ def run(binary, *, partitioned=False):
                 "stopped_restore",
                 "reviewed_resume",
                 "tamper_refusal",
+                "abrupt_exit_after_sample_commit",
+                "unanchored_evidence_restart_halt",
+                "prior_evidence_and_account_report_preserved",
             ],
             "elapsed_seconds": round(time.monotonic() - started, 3),
         }
