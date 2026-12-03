@@ -204,16 +204,16 @@ def run(*, samples=SAMPLES):
             and verified["historical_sampled_window_complete"] is complete,
             "fixture_archive_mismatch",
         )
+        database_bytes = (target / "evidence.sqlite").stat().st_size
+        receipt_bytes = sum(path.stat().st_size for path in (target / "receipts").iterdir())
         receipt = target / "receipts" / "sample-000001.json"
         receipt.write_bytes(receipt.read_bytes() + b" ")
         try:
             retained.verify(target, manifest, head, clock=fixture.clock)
-        except supervisor.SupervisorError:
-            pass
+        except supervisor.SupervisorError as error:
+            require(str(error) == "archived_receipt_digest_mismatch", "unexpected_tamper_failure")
         else:
             raise supervisor.SupervisorError("tampered_fixture_receipt_accepted")
-        database_bytes = (target / "evidence.sqlite").stat().st_size
-        receipt_bytes = sum(path.stat().st_size for path in (target / "receipts").iterdir())
         return {
             "version": 1,
             "mode": "synthetic_paper_evidence_scale_lab",
