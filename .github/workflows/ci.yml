@@ -188,6 +188,48 @@ jobs:
         docker run --rm --network none trading-bot:latest ./trading-server paper-holdout-evaluate --help
         docker run --rm --network none trading-bot:latest ./trading-server paper-walk-forward --help
 
+    - name: Verify observation container refuses healthy status without a feed
+      timeout-minutes: 3
+      run: |
+        set -eu
+        container="$(docker run -d --network none --read-only \
+          --cap-drop ALL --security-opt no-new-privileges:true \
+          --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777 \
+          --volume /app/data trading-bot:latest)"
+        cleanup() {
+          docker logs "$container" || true
+          docker rm -fv "$container" >/dev/null || true
+        }
+        trap cleanup EXIT
+        docker exec "$container" sh -ec '
+          test "$(id -u)" = 10001
+          test "$(id -g)" = 10001
+          test ! -w /app/config
+          test ! -w /app/trading-server
+          touch /app/data/.ci-write
+          rm /app/data/.ci-write
+        '
+        code=""
+        for attempt in $(seq 1 20); do
+          code="$(docker exec "$container" curl -q --noproxy "*" --silent \
+            --connect-timeout 1 --max-time 2 --output /dev/null \
+            --write-out "%{http_code}" http://127.0.0.1:8080/health || true)"
+          if [ "$code" = 503 ]; then break; fi
+          if [ "$code" = 200 ]; then
+            echo "Feed unavailable but readiness returned 200" >&2
+            exit 1
+          fi
+          sleep 1
+        done
+        test "$code" = 503
+        if docker exec "$container" /app/observation-healthcheck; then
+          echo "Disconnected container health probe incorrectly passed" >&2
+          exit 1
+        fi
+        docker exec "$container" curl -q --noproxy "*" --silent --fail \
+          --max-time 5 http://127.0.0.1:8080/api/status > observation-status.json
+        python3 -c 'import json; data=json.load(open("observation-status.json")); assert data["healthy"] is False and data["execution_enabled"] is False'
+
     - name: Verify deterministic paper replay with no network
       run: |
         docker run --rm --network none --entrypoint sh trading-bot:latest -ec '
