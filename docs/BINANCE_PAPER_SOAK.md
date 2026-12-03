@@ -172,3 +172,13 @@ commit. Regression tests cover portable replay after the original binary
 and database are removed, invalid paths, an active owner, receipt
 tampering, missing/extra members and partial publication. The tool does
 not need or use API credentials.
+
+
+For each manifest and receipt the verifier parses and hashes exactly the
+same bounded bytes through a single file descriptor, refusing symlinks,
+multiple hard links, oversized files, duplicate JSON keys and observed
+file changes. The archive members and receipt-byte chain are rechecked
+after the independent SQLite replay; unexpected WAL/SHM/journal files
+are not accepted as part of the standalone archive. These checks require
+a trusted, nonconcurrently modified local archive. They are not remote
+witnessing, cryptographic origin authentication or distributed locking.
