@@ -124,3 +124,51 @@ restart halts before fetching market data, preserves the report and evidence,
 and cannot present a healthy operator status. Both ordinary and partitioned
 paper storage exercise this fixture. No production host, real elapsed
 14-day pilot, actual broker authentication or order is involved.
+
+
+## Portable historical evidence archive
+
+The paper account recovery bundle and the pilot evidence database serve
+different purposes. The former restores an independently audited stopped
+paper-account candidate. The latter is bound to the original session
+identity, including local paths and the binary digest. Moving that evidence
+to a new session and changing its identity would invalidate its history.
+
+`tools/binance_paper_evidence_archive.py capture` uses the existing
+session arguments plus --evidence, --checkpoint-dir, --destination and
+--expected-head. The destination must be a new separate directory.
+The operator must retain the independently obtained latest evidence head.
+Both existing owner locks are required; an active cooperating operator
+prevents capture. Native SQLite backup includes committed WAL content.
+Every original receipt, including genesis, is copied byte-for-byte, and
+the copied DB and full receipt sequence are independently audited.
+The source configuration and receipt chain are checked again before the
+manifest is published. Partial output without MANIFEST.json is not valid.
+
+Retain the printed manifest SHA-256 and original evidence head separately.
+The following command needs neither the original executable nor the
+original host or session paths:
+
+    python tools/binance_paper_evidence_archive.py verify \
+      --directory /private/archived-evidence \
+      --expected-manifest-sha256 RETAINED_MANIFEST_SHA256 \
+      --expected-head RETAINED_EVIDENCE_HEAD_SHA256
+
+The verifier checks the exact archive members, bounded original receipt
+sequence and byte digests, SQLite integrity, original configuration and
+full sample hash chain. The preserved historical qualifying window is
+recomputed, never converted into current health or trading approval.
+An evidence archive is a historical review artifact, not a source of
+active-session state. It neither repairs a missing receipt nor restarts
+an operator, and it cannot establish genuine clock passage, continuous
+uptime, actual profitability or authenticated broker origin. Keep the
+account recovery bundle separately and protect both from unauthorized
+access. Copying the evidence archive is not a replacement for an
+independently retained manifest and head.
+
+The network-disabled Rust recovery lab additionally verifies this archive
+after a synthetic source process crashes following an unanchored SQLite
+commit. Regression tests cover portable replay after the original binary
+and database are removed, invalid paths, an active owner, receipt
+tampering, missing/extra members and partial publication. The tool does
+not need or use API credentials.
