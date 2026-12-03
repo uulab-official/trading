@@ -160,3 +160,20 @@ the observation protocol does not authenticate or implement a control
 plane. Use a separately reviewed stopped deployment. This is a local
 observation-only lifecycle contract, not a trading permission or
 guaranteed zero-downtime deployment.
+
+
+The master checks the operating system's Unix peer PID against its actual
+still-running child before accepting a worker connection. A platform that
+cannot report the peer PID is refused rather than falling back to trusting
+arbitrary local clients. Exactly one connection is accepted per master;
+the listener is closed once that child connects. Terminal worker status
+remains visible until a deliberate operator stop, with no replacement
+connection, automatic restart or hot swap. After the first byte of an IPC
+frame, the remaining header and body must arrive within five seconds.
+A truncated or timed-out frame ends the connection and marks previous
+observations unavailable. Idle freshness remains governed by the existing
+heartbeat and market-data checks. These controls assume trusted local
+process ownership; they are not a security boundary against an attacker
+who can modify the worker executable or inspect/control the same OS user.
+The native Python host suite does not establish Rust peer-PID behavior on
+the operator's Mac; that requires a native Rust build and lifecycle test.
