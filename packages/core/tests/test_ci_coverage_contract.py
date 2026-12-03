@@ -200,7 +200,7 @@ class CoverageWorkflowTests(unittest.TestCase):
         concurrency = self.workflow["concurrency"]
         self.assertEqual(
             concurrency["group"],
-            "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
+            "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}",
         )
         self.assertEqual(
             concurrency["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}"
