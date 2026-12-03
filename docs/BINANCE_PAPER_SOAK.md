@@ -182,3 +182,30 @@ after the independent SQLite replay; unexpected WAL/SHM/journal files
 are not accepted as part of the standalone archive. These checks require
 a trusted, nonconcurrently modified local archive. They are not remote
 witnessing, cryptographic origin authentication or distributed locking.
+
+## Full-volume synthetic evidence benchmark
+
+From the repository root run:
+
+    python tools/binance_paper_evidence_scale_lab.py
+
+The benchmark creates a disposable SQLite fixture with 4,033 samples
+(genesis plus 4,032 five-minute intervals from the first observation
+to the last), eight synthetic account checkpoint identities and a
+one-minute market-bar count spanning 20,208 bars including warmup.
+It measures fixture preparation, full retained-receipt replay, a
+real evidence append transaction with receipt publication, portable
+archive creation and independent verification. A deliberately altered
+old receipt must be refused. The output reports elapsed milliseconds,
+standalone database and receipt-file byte counts. Temporary fixture
+files are removed; only derived timing/status output is printed.
+
+The same bounded command is included in Linux Python 3.11 and native
+macOS CI with a five-minute step timeout. This catches unexpectedly
+expensive verification and checks realistic evidence volume, not a
+guaranteed production latency or storage requirement. Bulk fixture
+seeding, artificial timestamps and synthetic account heads do not
+exercise market collection, actual Rust economic replay, real 14-day
+uptime, portfolio returns or operator-host capacity. The real elapsed
+pilot and host acceptance are still separate required checks. Never
+import synthetic evidence into an operational session.

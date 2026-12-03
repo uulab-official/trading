@@ -78,6 +78,11 @@ jobs:
       run: |
         python tools/offline_checks.py
 
+    - name: Measure full-volume synthetic paper evidence
+      if: matrix.python-version == '3.11'
+      timeout-minutes: 5
+      run: python tools/binance_paper_evidence_scale_lab.py
+
     - name: Preserve coverage report
       uses: actions/upload-artifact@v7.0.2
       with:
@@ -146,6 +151,12 @@ jobs:
         # Keep fixture paths canonical on hosts with /var -> /private/var.
         export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
         python tools/offline_checks.py --paper-host
+
+    - name: Measure full-volume synthetic paper evidence on macOS
+      timeout-minutes: 5
+      run: |
+        export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+        python tools/binance_paper_evidence_scale_lab.py
 
   docker:
     runs-on: ubuntu-latest
