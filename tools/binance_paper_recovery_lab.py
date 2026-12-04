@@ -294,7 +294,33 @@ def run(binary, *, partitioned=False):
         pilot_root = pilot_root.resolve(strict=True)
         manifest = pilot_root / workspace.MANIFEST
         manifest_sha = recovery.sha_file(manifest, workspace_verify.MAX_MANIFEST)["sha256"]
-        checked_workspace = workspace_verify.verify(pilot_root, manifest_sha, clock=feed.clock)
+        # Small fixture floors exercise real filesystem measurement only.
+        # They are not production storage recommendations or reservations.
+        policy_path = root / "fixture-storage-policy.json"
+        recovery.write_json(
+            policy_path,
+            {
+                "version": 1,
+                "mode": "paper_storage_budget",
+                "roles": {
+                    role: {"free_mib": 1, "free_inodes": 1}
+                    for role in workspace_verify.storage_guard.ROLES
+                },
+            },
+        )
+        policy_sha = recovery.sha_file(
+            policy_path, workspace_verify.storage_guard.MAX_POLICY_BYTES
+        )["sha256"]
+        checked_workspace = workspace_verify.verify(
+            pilot_root,
+            manifest_sha,
+            storage_policy_path=policy_path,
+            storage_policy_sha256=policy_sha,
+            clock=feed.clock,
+        )
+        assert checked_workspace["storage_headroom_verified"] is True
+        assert checked_workspace["storage_headroom"]["space_reserved"] is False
+        assert checked_workspace["retention_failure_domains_verified"] is False
         assert checked_workspace["prepared_inputs_match"] is True
         assert checked_workspace["archive_empty_verified"] is True
         assert checked_workspace["configuration_sha256"] == prepared["configuration_sha256"]
@@ -379,6 +405,7 @@ def run(binary, *, partitioned=False):
             "whole_session_migration_checked": migration_checked,
             "foreground_pilot_checked": True,
             "prepared_workspace_verified": True,
+            "fixture_host_storage_headroom_verified": True,
             "used_workspace_refused_as_pristine": True,
             "interrupted_evidence_restart_checked": interrupted_pilot_checked,
             "portable_historical_evidence_checked": True,
@@ -388,6 +415,7 @@ def run(binary, *, partitioned=False):
             "checks": [
                 "digest_pinned_workspace_preparation",
                 "pristine_workspace_verification",
+                "fixture_host_storage_headroom_check",
                 "used_workspace_refusal",
                 "four_staged_captures",
                 "persistent_incremental_rust_stream",

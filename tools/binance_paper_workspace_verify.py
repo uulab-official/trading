@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 from tools import binance_paper_forward_supervisor as supervisor
 from tools import binance_paper_pilot as pilot
 from tools import binance_paper_soak as soak
+from tools import binance_paper_storage_guard as storage_guard
 from tools import binance_paper_workspace as workspace
 from tools import binance_public_archive as archive
 
@@ -241,7 +242,18 @@ def capacity_at(session, now):
     return {"initial_bars": count, "additional_bars_budget": extra}
 
 
-def verify(root, expected_manifest, *, clock=archive.now_ms):
+def verify(
+    root,
+    expected_manifest,
+    *,
+    storage_policy_path=None,
+    storage_policy_sha256=None,
+    clock=archive.now_ms,
+):
+    require(
+        (storage_policy_path is None) == (storage_policy_sha256 is None),
+        "workspace_storage_policy_pair_required",
+    )
     root = workspace.private_directory(root)
     before = pristine_members(root)
     record = manifest_at(root / workspace.MANIFEST, expected_manifest)
@@ -300,6 +312,28 @@ def verify(root, expected_manifest, *, clock=archive.now_ms):
         "workspace_preparation_capacity_mismatch",
     )
     capacity = capacity_at(session, now)
+    storage = None
+    if storage_policy_path is not None:
+        policy_path = Path(storage_policy_path)
+        require(
+            not policy_path.is_symlink(),
+            "unsafe_workspace_storage_policy",
+        )
+        policy_path = policy_path.resolve(strict=True)
+        require(
+            all(not policy_path.is_relative_to(path) for path in (root, backups, checkpoints))
+            and policy_path != binary,
+            "workspace_storage_policy_overlaps_inputs",
+        )
+        policy = storage_guard.load_policy(policy_path, storage_policy_sha256)
+        paths = storage_guard.locations(session, evidence, backups, checkpoints)
+        devices_before = {role: path.stat().st_dev for role, path in paths.items()}
+        storage = storage_guard.inspect(policy, paths)
+        require(
+            policy == storage_guard.load_policy(policy_path, storage_policy_sha256)
+            and devices_before == {role: path.stat().st_dev for role, path in paths.items()},
+            "workspace_storage_changed_during_verification",
+        )
     require(
         soak.configuration(session) == pinned
         and workspace.verify_binary(binary, record["binary_sha256"]) == original_binary
@@ -322,6 +356,9 @@ def verify(root, expected_manifest, *, clock=archive.now_ms):
         "owner_locks_verified": False,
         "atomic_snapshot": False,
         **{flag: False for flag in FALSE_FLAGS},
+        "storage_headroom_verified": storage is not None and storage["headroom_sufficient"],
+        "storage_policy_sha256": storage_policy_sha256,
+        "storage_headroom": storage,
     }
 
 
@@ -329,9 +366,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--expected-manifest-sha256", required=True)
+    parser.add_argument("--storage-policy", type=Path)
+    parser.add_argument("--storage-policy-sha256")
     args = parser.parse_args(argv)
     try:
-        print(archive.canonical(verify(args.workspace, args.expected_manifest_sha256)))
+        result = verify(
+            args.workspace,
+            args.expected_manifest_sha256,
+            storage_policy_path=args.storage_policy,
+            storage_policy_sha256=args.storage_policy_sha256,
+        )
+        print(archive.canonical(result))
+        if args.storage_policy is not None and not result["storage_headroom_verified"]:
+            return 2
         return 0
     except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError, AttributeError):
         print("Prepared paper workspace verification refused.", file=sys.stderr)
