@@ -40,6 +40,33 @@ and executable digests and rerun preflight with an operator-reviewed storage
 policy. The prepared manifest is a point-in-time preparation record, not
 an enforced runtime lock or approval to start.
 
+### Independent verification before initialization
+
+Retain the SHA-256 of the exact `PREPARED.json` bytes outside the workspace
+at preparation time. Before initialization, stop any process using the
+directory and run the independent local verifier:
+
+```sh
+python tools/binance_paper_workspace_verify.py \
+  --workspace /private/new-paper-session \
+  --expected-manifest-sha256 RETAINED_MANIFEST_SHA256
+```
+
+The verifier refuses altered manifests, changed template or binary digests,
+unexpected arguments, relocated paths, non-private files and directories,
+nonempty accounts, runtime state or receipts, and an archive with non-genesis
+history. It validates the prepared identity and recalculates the logical
+capacity for the current time. It opens the empty database with immutable
+read-only SQLite, refusing nonempty WAL and other runtime artifacts rather
+than writing or repairing them. Empty WAL/SHM sidecars from preparation may
+remain. Filesystem identity is checked before and after review.
+
+This is a point-in-time check on a trusted, quiescent local filesystem, not
+an atomic snapshot or acquired owner locks. The archive's logical genesis
+is verified, not an independently pinned database-file hash. A successful
+result neither establishes physical capacity nor authorizes market collection,
+launches a worker, selects an investment strategy, or approves trading.
+
 ## Prepare on the operator host
 
 Use a validated repository revision and locked release executable.
