@@ -175,5 +175,10 @@ observations unavailable. Idle freshness remains governed by the existing
 heartbeat and market-data checks. These controls assume trusted local
 process ownership; they are not a security boundary against an attacker
 who can modify the worker executable or inspect/control the same OS user.
-The native Python host suite does not establish Rust peer-PID behavior on
-the operator's Mac; that requires a native Rust build and lifecycle test.
+The native Python host suite does not establish Rust peer-PID behavior.
+A separate macOS Rust acceptance job builds the locked dependency set
+using the same Rust toolchain version as the Docker builder, then runs
+the native master IPC/ownership regressions. Its results qualify the
+hosted runner only; the operator's own Mac and actual service lifecycle
+still require acceptance. No fallback to unauthenticated local peers is
+introduced.
