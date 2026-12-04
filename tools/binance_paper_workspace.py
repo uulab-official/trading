@@ -55,6 +55,58 @@ def read_template(path, expected_sha):
     return raw, value
 
 
+MAX_BINARY_BYTES = 128 * 1024 * 1024
+
+
+def binary_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def verify_binary(path, expected_sha):
+    """Pin external executable bytes, including Cargo's legitimate hardlinks.
+
+    The single-link requirement still applies to mutable workspace files.
+    A hardlinked executable is trusted only for this bounded observation,
+    not as an immutable artifact or an execution authorization.
+    """
+    path = Path(path)
+    expected_sha = soak.digest_text(expected_sha)
+    require(path == path.resolve(strict=True), "workspace_binary_path_changed")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink >= 1
+            and 0 < info.st_size <= MAX_BINARY_BYTES
+            and os.access(path, os.X_OK),
+            "invalid_workspace_binary",
+        )
+        identity = binary_identity(info)
+        digest = hashlib.sha256()
+        size = 0
+        while block := handle.read(1024 * 1024):
+            size += len(block)
+            require(size <= MAX_BINARY_BYTES, "oversized_workspace_binary")
+            digest.update(block)
+        require(
+            size == info.st_size
+            and identity == binary_identity(os.fstat(handle.fileno()))
+            and identity == binary_identity(path.lstat()),
+            "workspace_binary_changed_during_read",
+        )
+    require(digest.hexdigest() == expected_sha, "workspace_binary_digest_mismatch")
+    return identity
+
+
 def private_directory(path):
     path = Path(path)
     info = path.lstat()
@@ -113,7 +165,7 @@ def prepare(
     require(binary.is_file() and os.access(binary, os.X_OK), "invalid_paper_binary")
     expected_binary = soak.digest_text(expected_binary)
     raw, config = read_template(template, expected_template)
-    require(soak.binary_digest(binary) == expected_binary, "workspace_binary_digest_mismatch")
+    original_binary = verify_binary(binary, expected_binary)
     destination, backups, checkpoints = check_inputs(
         destination, template, binary, backup_dir, checkpoint_dir
     )
@@ -245,6 +297,10 @@ def prepare(
         "live_orders_enabled": False,
         "safe_to_submit": False,
     }
+    require(
+        verify_binary(binary, expected_binary) == original_binary,
+        "workspace_binary_changed_during_preparation",
+    )
     recovery.fsync_tree_directories(destination)
     recovery.publish_json_exclusive(destination / MANIFEST, result)
     recovery.fsync_directory(destination.parent)
