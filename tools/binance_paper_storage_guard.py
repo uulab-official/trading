@@ -60,12 +60,25 @@ def validate_policy(value):
     return value
 
 
+def policy_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
 def load_policy(path, expected_sha):
     """Bind the exact bounded bytes before parsing; do not follow a symlink."""
     require(
         isinstance(expected_sha, str) and supervisor.DIGEST.fullmatch(expected_sha),
         "invalid_storage_policy_digest",
     )
+    path = Path(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())
@@ -75,7 +88,12 @@ def load_policy(path, expected_sha):
         )
         require(0 < info.st_size <= MAX_POLICY_BYTES, "invalid_storage_policy_size")
         raw = handle.read(MAX_POLICY_BYTES + 1)
-        require(len(raw) == info.st_size, "storage_policy_changed")
+        require(
+            len(raw) == info.st_size
+            and policy_identity(info) == policy_identity(os.fstat(handle.fileno()))
+            and policy_identity(info) == policy_identity(path.lstat()),
+            "storage_policy_changed",
+        )
         require(hashlib.sha256(raw).hexdigest() == expected_sha, "storage_policy_digest_mismatch")
     return validate_policy(json.loads(raw, object_pairs_hook=archive.unique_object))
 
@@ -99,27 +117,44 @@ def locations(session, evidence, backups, checkpoints):
     }
 
 
+def directory_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid)
+
+
 def filesystem(path):
-    """Read free blocks/inodes available to the effective non-root process."""
-    path = Path(path)
-    info = path.stat()
+    """Measure an opened directory, refusing observed path replacements."""
+    path = Path(path).resolve(strict=True)
+    info = path.lstat()
     require(stat.S_ISDIR(info.st_mode), "storage_location_not_directory")
-    require(os.access(path, os.W_OK | os.X_OK), "storage_location_not_writable")
-    usage = os.statvfs(path)
-    require(not usage.f_flag & os.ST_RDONLY, "storage_location_readonly")
-    require(
-        usage.f_frsize > 0 and usage.f_bavail >= 0 and usage.f_favail >= 0,
-        "storage_capacity_unavailable",
-    )
-    # On filesystems that do not supply inode counts, fail closed rather
-    # than treating an unknown number as unlimited.
-    require(usage.f_files > 0, "storage_inode_capacity_unavailable")
-    require(path.stat().st_dev == info.st_dev, "storage_device_changed")
-    return {
-        "device": info.st_dev,
-        "available_bytes": usage.f_bavail * usage.f_frsize,
-        "available_inodes": usage.f_favail,
-    }
+    original = directory_identity(info)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        require(
+            directory_identity(os.fstat(fd)) == original,
+            "storage_directory_changed",
+        )
+        require(os.access(path, os.W_OK | os.X_OK), "storage_location_not_writable")
+        usage = os.statvfs(fd)
+        require(not usage.f_flag & os.ST_RDONLY, "storage_location_readonly")
+        require(
+            usage.f_frsize > 0 and usage.f_bavail >= 0 and usage.f_favail >= 0,
+            "storage_capacity_unavailable",
+        )
+        # Unknown inode counts are not unlimited capacity.
+        require(usage.f_files > 0, "storage_inode_capacity_unavailable")
+        require(
+            directory_identity(os.fstat(fd)) == original
+            and directory_identity(path.lstat()) == original
+            and os.access(path, os.W_OK | os.X_OK),
+            "storage_directory_changed",
+        )
+        return {
+            "device": info.st_dev,
+            "available_bytes": usage.f_bavail * usage.f_frsize,
+            "available_inodes": usage.f_favail,
+        }
+    finally:
+        os.close(fd)
 
 
 def inspect(policy, paths, *, probe=filesystem):

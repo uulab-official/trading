@@ -335,3 +335,28 @@ The exact merged revision also requires its own push CI.
 No order permission, live release or actual trading is established by
 these observations or synthetic tests. Draft PR #53 is not part of the
 paper/observation runtime release.
+
+
+## December 4 — integrated paper workspace acceptance
+
+Verified source revisions already merged:
+
+- [x] PR #63 — native macOS Rust acceptance, including both recovery
+  backends; [CI](https://github.com/uulab-official/trading/actions/runs/47236599298).
+- [x] PR #64 — private digest-pinned workspace preparation;
+  [CI](https://github.com/uulab-official/trading/actions/runs/47238404443).
+- [x] PR #65 — independent pristine workspace verification and Cargo
+  executable hardlink compatibility;
+  [CI](https://github.com/uulab-official/trading/actions/runs/47260091699).
+
+The integrated revision `48e1a895842a0ebb9b6a3499ba08547259f7ade2`
+passed its own [push CI](https://github.com/uulab-official/trading/actions/runs/47263387776),
+including Linux Python, native macOS Python/Rust, lint and Docker.
+The earlier native Rust acceptance item is superseded by this evidence.
+
+Pending operational acceptance is distinct from passing repository tests:
+actual operator-host review, physical storage and independent retention
+locations, elapsed 14-day sampled paper operation, independently evaluated
+net performance after costs, and any separately reviewed broker lifecycle.
+No operator-host installation, live order approval or actual profitability
+is established by these CI results.
