@@ -220,7 +220,9 @@ class CoverageWorkflowTests(unittest.TestCase):
         )
         self.assertIn('export TMPDIR="$(cd "$scratch" && pwd -P)"', native)
         build = steps["Build native Rust paper executable"]["run"]
-        self.assertEqual(build, "cargo +1.99.0 build --locked --manifest-path apps/server/Cargo.toml")
+        self.assertEqual(
+            build, "cargo +1.99.0 build --locked --manifest-path apps/server/Cargo.toml"
+        )
         recovery = steps["Verify native Rust-backed paper recovery in both storage modes"]["run"]
         self.assertIn(
             "python tools/binance_paper_recovery_lab.py --binary apps/server/target/debug/trading-server",
