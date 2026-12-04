@@ -82,6 +82,38 @@ requires the pristine verifier to refuse the used workspace while
 preserving the original preparation receipt. These are fixture-only
 acceptance checks, not an actual operator-host pilot or authorization.
 
+### Check physical storage headroom during independent review
+
+The pristine verifier also accepts an optional pair of independently
+pinned storage-policy arguments:
+
+```sh
+python tools/binance_paper_workspace_verify.py \
+  --workspace /private/new-paper-session \
+  --expected-manifest-sha256 RETAINED_MANIFEST_SHA256 \
+  --storage-policy /private/reviewed-storage-policy.json \
+  --storage-policy-sha256 RETAINED_POLICY_SHA256
+```
+
+Use the existing storage-budget schema, with operator-selected floors for
+all seven roles. The policy must be outside the workspace, retention
+directories and executable. Supplying only one argument, a symlink or
+an incorrect digest is refused. The verifier measures current free bytes
+and inodes on the relevant filesystems, aggregating roles sharing a
+device, and checks the policy and device identities again. Insufficient
+headroom is reported in JSON with exit status 2, not silently accepted.
+Without the pair, physical headroom remains unverified.
+
+A passing measurement is local and point-in-time. It does not reserve
+capacity, prove independent physical failure domains, predict growth,
+establish 14-day operation, or authorize startup. Temporary directory
+resolution may perform Python's short-lived writability probe; no
+workspace state is created or repaired. Retain the verification output
+separately if needed and repeat the existing locked runtime checks before
+any deliberate paper collection. The synthetic recovery lab exercises
+this measurement on Linux and macOS using tiny fixture-only floors;
+these floors are not recommendations for a real operator host.
+
 ## Prepare on the operator host
 
 Use a validated repository revision and locked release executable.
