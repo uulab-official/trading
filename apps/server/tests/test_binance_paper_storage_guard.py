@@ -107,6 +107,50 @@ class StorageGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(supervisor.SupervisorError, "unsafe_storage_policy_file"):
             guard.load_policy(path, digest)
 
+    def test_policy_replacement_with_identical_bytes_is_refused(self):
+        path = self.root / "policy.json"
+        raw = archive.canonical(policy()).encode("ascii")
+        path.write_bytes(raw)
+        replacement = self.root / "replacement.json"
+        replacement.write_bytes(raw)
+        real_fstat = os.fstat
+        replaced = False
+
+        def replace_after_open(fd):
+            nonlocal replaced
+            info = real_fstat(fd)
+            if not replaced:
+                replaced = True
+                os.replace(replacement, path)
+            return info
+
+        with patch.object(guard.os, "fstat", side_effect=replace_after_open):
+            with self.assertRaisesRegex(supervisor.SupervisorError, "storage_policy_changed"):
+                guard.load_policy(path, hashlib.sha256(raw).hexdigest())
+        self.assertTrue(replaced)
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_directory_replacement_on_same_device_is_refused(self):
+        path = self.root / "probe"
+        path.mkdir()
+        moved = self.root / "original"
+        device = path.stat().st_dev
+        real_statvfs = os.statvfs
+
+        def replace_during_probe(fd):
+            self.assertIsInstance(fd, int)
+            usage = real_statvfs(fd)
+            path.rename(moved)
+            path.mkdir()
+            self.assertEqual(path.stat().st_dev, device)
+            return usage
+
+        with patch.object(guard.os, "statvfs", side_effect=replace_during_probe):
+            with self.assertRaisesRegex(supervisor.SupervisorError, "storage_directory_changed"):
+                guard.filesystem(path)
+        self.assertTrue(moved.is_dir())
+        self.assertTrue(path.is_dir())
+
     def test_actual_host_filesystem_probe_without_writing(self):
         before = list(self.root.iterdir())
         measured = guard.filesystem(self.root)
