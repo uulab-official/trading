@@ -106,3 +106,20 @@ Linux, lint and Docker checks. The macOS check does not install a
 LaunchAgent, run launchctl, authenticate to an exchange or start an
 operator's real session. Its result does not establish compatibility
 with every filesystem or Mac configuration, or 14 real days of operation.
+
+
+## Native Rust acceptance before publication
+
+The separate `macos-rust-paper` job requires the same explicit Rust toolchain
+version as the Docker builder (1.99.0) and the committed Cargo.lock. It
+runs native ownership and IPC tests, builds a native debug executable,
+then exercises the synthetic recovery lab with both SQLite and partitioned
+paper storage. The lab uses only temporary fixture accounts and an injected
+synthetic market feed. The build can download locked dependencies; the lab
+is not an operating-system network sandbox on macOS. Linux Docker keeps
+its existing network-isolated recovery checks and release-mode build.
+
+Image publication and tag releases depend on both macOS jobs. This
+provides a stronger compatibility gate than Python-only tests; it is
+not evidence of a real 14-day pilot, an optimized native release binary,
+launchctl registration, exchange authentication or profitability.
