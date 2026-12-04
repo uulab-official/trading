@@ -100,6 +100,14 @@ def verify_operational_receipts(observed, archived, anchored, verified):
         "safe_to_submit",
     ):
         require(observed[name] is False, "unsafe_operational_receipt")
+    storage = observed["storage_headroom"]
+    require(
+        observed["storage_policy_supplied"] is True
+        and observed["storage_headroom_rechecked"] is True
+        and storage["headroom_sufficient"] is True
+        and storage["full_pilot_capacity_proven"] is False,
+        "integrated_storage_review_refused",
+    )
     evidence = observed["evidence"]
     backup = observed["backup"]
     require(
@@ -137,6 +145,7 @@ def verify_operational_receipts(observed, archived, anchored, verified):
     return {
         "operational_check_status": status,
         "operational_evidence_and_backup_verified": True,
+        "operational_storage_budget_rechecked": True,
         "historical_evidence_archive_verified": True,
         "historical_evidence_manifest_sha256": soak.digest_text(archived["manifest_sha256"]),
     }
@@ -238,7 +247,9 @@ def run(binary, output):
         head = anchored["head_sha256"]
         manifest_sha = retained.capture(session, evidence, checkpoints, retained_path, head)
         archived = retained.verify(retained_path, manifest_sha, head)
-        observed = health.inspect(session, evidence, backups, checkpoints, expected_head=head)
+        observed = health.inspect(
+            session, evidence, backups, checkpoints, expected_head=head, storage_policy=policy
+        )
         integrated = verify_operational_receipts(observed, archived, anchored, verified)
         summary = {
             "version": 1,
