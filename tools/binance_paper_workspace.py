@@ -175,7 +175,9 @@ def prepare(
         recovery.sha_file(copied, archive.MAX_BODY)["sha256"] == expected_template,
         "workspace_template_digest_mismatch",
     )
-    preflight = pilot.preflight(actual, evidence, backups, checkpoints, initialize=True, clock=clock)
+    preflight = pilot.preflight(
+        actual, evidence, backups, checkpoints, initialize=True, clock=clock
+    )
     require(
         preflight["configuration_checks_pass"] is True
         and preflight["market_request_performed"] is False
@@ -277,7 +279,8 @@ def main(argv=None):
         return 0
     except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError, AttributeError):
         print(
-            "Paper workspace preparation refused; preserve any partial destination.", file=sys.stderr
+            "Paper workspace preparation refused; preserve any partial destination.",
+            file=sys.stderr,
         )
         return 2
 
