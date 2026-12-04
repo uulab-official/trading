@@ -158,7 +158,6 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "workspace_destination_exists"):
             self.prepare()
 
-
     def verify(self, digest):
         return verifier.verify(self.target, digest, clock=lambda: self.now)
 
