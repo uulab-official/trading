@@ -237,9 +237,7 @@ class OperatorHealthTests(unittest.TestCase):
                         os.replace(replacement, path)
                     return self.collect(*args, **kwargs)
 
-                with patch.object(
-                    health.ops, "collect", side_effect=replace_on_final_observation
-                ):
+                with patch.object(health.ops, "collect", side_effect=replace_on_final_observation):
                     result = health.inspect(
                         self.session,
                         self.evidence,
