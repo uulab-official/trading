@@ -248,7 +248,8 @@ def verify(root, expected_manifest, *, clock=archive.now_ms):
     values = settings(root, record)
     backups = workspace.private_directory(values["--backup-dir"])
     checkpoints = workspace.private_directory(values["--checkpoint-dir"])
-    binary = supervisor.regular(values["--binary"])
+    binary = Path(values["--binary"])
+    original_binary = workspace.verify_binary(binary, record["binary_sha256"])
     for left, right in ((root, backups), (root, checkpoints), (backups, checkpoints)):
         require(workspace.disjoint(left, right), "workspace_retention_paths_overlap")
     require(
@@ -301,6 +302,7 @@ def verify(root, expected_manifest, *, clock=archive.now_ms):
     capacity = capacity_at(session, now)
     require(
         soak.configuration(session) == pinned
+        and workspace.verify_binary(binary, record["binary_sha256"]) == original_binary
         and workspace.read_template(root / "template.json", record["template_sha256"])[0] == raw
         and manifest_at(root / workspace.MANIFEST, expected_manifest) == record
         and pristine_members(root) == before
