@@ -217,8 +217,7 @@ def empty_archive(session, expected_identity, expected_head):
             and meta["failures"] == 0
             and last is None
             and all(
-                meta[key] is None
-                for key in ("reason", "server_ms", "target_ms", "last_success_ms")
+                meta[key] is None for key in ("reason", "server_ms", "target_ms", "last_success_ms")
             ),
             "workspace_archive_not_pristine",
         )
@@ -283,7 +282,8 @@ def verify(root, expected_manifest, *, clock=archive.now_ms):
     require(
         record["symbol"] == expected_identity["symbol"]
         and record["interval"] == expected_identity["interval"]
-        and record["archive_genesis_sha256"] == archive.digest("archive-genesis", expected_identity),
+        and record["archive_genesis_sha256"]
+        == archive.digest("archive-genesis", expected_identity),
         "workspace_archive_identity_mismatch",
     )
     evidence, _, anchors, _ = pilot.validate_paths(
