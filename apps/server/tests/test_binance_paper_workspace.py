@@ -269,6 +269,98 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify(digest)
 
+    def storage_policy(self):
+        path = self.root / "storage-policy.json"
+        value = {
+            "version": 1,
+            "mode": "paper_storage_budget",
+            "roles": {
+                role: {"free_mib": 1, "free_inodes": 1} for role in verifier.storage_guard.ROLES
+            },
+        }
+        path.write_text(archive.canonical(value), encoding="ascii")
+        return path, self.sha(path)
+
+    def test_storage_review_reports_real_filesystem_groups_without_writes(self):
+        self.prepare()
+        digest = self.sha(self.target / workspace.MANIFEST)
+        policy, policy_sha = self.storage_policy()
+        before = verifier.pristine_members(self.target)
+        result = verifier.verify(
+            self.target,
+            digest,
+            storage_policy_path=policy,
+            storage_policy_sha256=policy_sha,
+            clock=lambda: self.now,
+        )
+        self.assertEqual(result["storage_policy_sha256"], policy_sha)
+        self.assertTrue(result["storage_headroom_verified"])
+        self.assertTrue(result["storage_headroom"]["headroom_sufficient"])
+        self.assertFalse(result["storage_headroom"]["space_reserved"])
+        self.assertFalse(result["retention_failure_domains_verified"])
+        self.assertFalse(result["startup_authorized"])
+        self.assertFalse(result["safe_to_submit"])
+        groups = result["storage_headroom"]["filesystem_groups"]
+        self.assertEqual(sum(row["required_inodes"] for row in groups), 7)
+        self.assertEqual(verifier.pristine_members(self.target), before)
+
+    def test_storage_review_reports_insufficient_aggregate_capacity(self):
+        self.prepare()
+        digest = self.sha(self.target / workspace.MANIFEST)
+        policy, policy_sha = self.storage_policy()
+        inspect = verifier.storage_guard.inspect
+
+        def probe(_path):
+            return {
+                "device": 1,
+                "available_bytes": 6 * verifier.storage_guard.MIB,
+                "available_inodes": 7,
+            }
+
+        def constrained(policy, paths):
+            return inspect(policy, paths, probe=probe)
+
+        with patch.object(verifier.storage_guard, "inspect", side_effect=constrained):
+            result = verifier.verify(
+                self.target,
+                digest,
+                storage_policy_path=policy,
+                storage_policy_sha256=policy_sha,
+                clock=lambda: self.now,
+            )
+        self.assertFalse(result["storage_headroom_verified"])
+        group = result["storage_headroom"]["filesystem_groups"][0]
+        self.assertEqual(group["required_bytes"], 7 * verifier.storage_guard.MIB)
+        self.assertFalse(group["bytes_sufficient"])
+        self.assertTrue(group["inodes_sufficient"])
+        self.assertFalse(result["startup_authorized"])
+
+    def test_storage_review_requires_paired_exact_policy_and_safe_path(self):
+        self.prepare()
+        digest = self.sha(self.target / workspace.MANIFEST)
+        policy, policy_sha = self.storage_policy()
+        options = (
+            ({"storage_policy_path": policy}, "workspace_storage_policy_pair_required"),
+            (
+                {"storage_policy_path": policy, "storage_policy_sha256": "0" * 64},
+                "storage_policy_digest_mismatch",
+            ),
+        )
+        for kwargs, reason in options:
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(ValueError, reason):
+                    verifier.verify(self.target, digest, clock=lambda: self.now, **kwargs)
+        alias = self.root / "policy-alias.json"
+        alias.symlink_to(policy)
+        with self.assertRaisesRegex(ValueError, "unsafe_workspace_storage_policy"):
+            verifier.verify(
+                self.target,
+                digest,
+                storage_policy_path=alias,
+                storage_policy_sha256=policy_sha,
+                clock=lambda: self.now,
+            )
+
     def test_pinned_manifest_does_not_allow_arbitrary_arguments(self):
         record = self.prepare()
         manifest = self.target / workspace.MANIFEST
