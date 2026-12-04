@@ -6,6 +6,40 @@ public archive, incremental strategy engine, daily verified backups and
 any broker or live order path. It uses the existing strategies and
 operator-supplied immutable template, never chooses real-money settings.
 
+## Optional offline workspace preparation
+
+For a new session, the workspace helper can prepare a private directory
+and empty market archive without collecting prices or launching any worker.
+Supply a reviewed empty-bars scenario template, its independently retained
+SHA-256, a verified executable and its independently retained SHA-256,
+an explicit aligned start, a storage backend and existing private,
+disjoint retention directories.
+
+```sh
+python tools/binance_paper_workspace.py \
+  --destination /private/new-paper-session \
+  --template /private/reviewed-template.json \
+  --expected-template-sha256 TEMPLATE_SHA256 \
+  --binary apps/server/target/release/trading-server \
+  --expected-binary-sha256 BINARY_SHA256 \
+  --backup-dir /separate-backups/paper \
+  --checkpoint-dir /separate-anchors/paper \
+  --start-open-ms START_UTC_MS --storage partitioned
+```
+
+The helper preserves the exact template bytes, creates an empty SQLite
+archive and accounts directory, checks warmup and conservative logical
+14-day capacity, and publishes `PREPARED.json` exclusively after local
+preflight succeeds. It prints an argument vector for read-only preflight,
+not a launch command. It does not choose a strategy or a trading amount,
+validate Rust economic behavior, measure physical storage headroom,
+establish independent retention failure domains, or authorize collection.
+Existing or partial destinations are never overwritten, repaired or deleted.
+Before manual initialization, independently recheck the retained template
+and executable digests and rerun preflight with an operator-reviewed storage
+policy. The prepared manifest is a point-in-time preparation record, not
+an enforced runtime lock or approval to start.
+
 ## Prepare on the operator host
 
 Use a validated repository revision and locked release executable.
