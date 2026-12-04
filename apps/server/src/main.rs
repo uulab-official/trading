@@ -171,7 +171,7 @@ async fn main() -> Result<()> {
             worker.run().await?;
         }
         Cli::Deploy { binary_path } => {
-            info!("Initiating zero-downtime deployment");
+            info!("Checking availability of legacy deployment command");
             master::deploy::execute_deploy(binary_path).await?;
         }
         Cli::PaperReplay { input, output_dir, html } => {

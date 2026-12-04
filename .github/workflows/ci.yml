@@ -229,6 +229,39 @@ jobs:
         docker exec "$container" curl -q --noproxy "*" --silent --fail \
           --max-time 5 http://127.0.0.1:8080/api/status > observation-status.json
         python3 -c 'import json; data=json.load(open("observation-status.json")); assert data["healthy"] is False and data["execution_enabled"] is False'
+        docker exec "$container" sh -ec '
+          test -d /app/data/.observation-master-owner
+          test -S /tmp/trading-observation-master/worker.sock
+          test "$(stat -c %a /tmp/trading-observation-master)" = 700
+        '
+        duplicate_exit=0
+        timeout 10s docker exec "$container" ./trading-server master --config-path /app/config --web-port 18080 || duplicate_exit=$?
+        test "$duplicate_exit" = 1
+        docker exec "$container" sh -ec '
+          test -d /app/data/.observation-master-owner
+          test -S /tmp/trading-observation-master/worker.sock
+        '
+        # Wait for the one legitimate child to have connected (it may have
+        # already reported feed_unavailable and disconnected by then).
+        generation=""
+        for attempt in $(seq 1 20); do
+          generation="$(docker exec "$container" curl -q --noproxy "*" --silent --fail --max-time 2 http://127.0.0.1:8080/api/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["connection_generation"])')"
+          if [ "$generation" = 1 ]; then break; fi
+          sleep 1
+        done
+        test "$generation" = 1
+        if docker exec "$container" curl -q --noproxy "*" --silent --max-time 2 \
+          --unix-socket /tmp/trading-observation-master/worker.sock http://localhost/; then
+          echo "Observation IPC accepted an unexpected second peer" >&2
+          exit 1
+        fi
+        docker exec "$container" curl -q --noproxy "*" --silent --fail \
+          --max-time 5 http://127.0.0.1:8080/api/status | python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["connection_generation"] == 1 and data["healthy"] is False and data["execution_enabled"] is False'
+        test "$(docker exec "$container" curl -q --noproxy "*" --silent --max-time 5 --output /dev/null --write-out "%{http_code}" http://127.0.0.1:8080/health)" = 503
+        docker stop --time 15 "$container"
+        test "$(docker wait "$container")" = 0
+        docker run --rm --network none --read-only --volumes-from "$container" \
+          --entrypoint sh trading-bot:latest -ec 'test ! -e /app/data/.observation-master-owner'
 
     - name: Verify deterministic paper replay with no network
       run: |

@@ -168,3 +168,117 @@ async fn malformed_or_oversized_ipc_frames_latch_connection_failure() {
         assert_eq!(snapshot["connection_state"], "error");
     }
 }
+
+
+#[tokio::test]
+async fn private_socket_claim_refuses_second_master_and_preserves_existing_listener() {
+    let directory = std::env::temp_dir().join(format!("obs-{}", uuid::Uuid::new_v4()));
+    let (listener, owner) = ownership::SocketOwner::bind(&directory).unwrap();
+    let socket = owner.path().to_path_buf();
+    assert!(ownership::SocketOwner::bind(&directory).is_err());
+    let worker = UnixStream::connect(&socket).await.unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    drop(worker);
+    drop(accepted);
+    drop(listener);
+    drop(owner);
+    assert!(!directory.exists());
+}
+
+#[tokio::test]
+async fn socket_cleanup_does_not_remove_replacement_file() {
+    let directory = std::env::temp_dir().join(format!("obs-{}", uuid::Uuid::new_v4()));
+    let (listener, owner) = ownership::SocketOwner::bind(&directory).unwrap();
+    let socket = owner.path().to_path_buf();
+    std::fs::remove_file(&socket).unwrap();
+    std::fs::write(&socket, b"unrelated").unwrap();
+    drop(listener);
+    drop(owner);
+    assert_eq!(std::fs::read(&socket).unwrap(), b"unrelated");
+    std::fs::remove_file(&socket).unwrap();
+    std::fs::remove_dir(&directory).unwrap();
+}
+
+#[test]
+fn existing_data_owner_is_never_removed_by_another_master() {
+    let root = std::env::temp_dir().join(format!("obs-data-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let owner = ownership::claim_data_directory(&root).unwrap();
+    let path = root.join(".observation-master-owner");
+    assert!(ownership::claim_data_directory(&root).is_err());
+    assert!(path.is_dir());
+    drop(owner);
+    assert!(!path.exists());
+    std::fs::remove_dir(&root).unwrap();
+}
+
+#[tokio::test]
+async fn child_shutdown_reaps_running_and_already_exited_processes() {
+    let mut running = Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(5), stop_child(&mut running))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(running.try_wait().unwrap().is_some());
+
+    let mut exited = Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    exited.wait().await.unwrap();
+    timeout(Duration::from_secs(5), stop_child(&mut exited))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exited.try_wait().unwrap().unwrap().success());
+}
+
+#[tokio::test]
+async fn legacy_deployment_is_explicitly_refused() {
+    assert!(deploy::execute_deploy("unused-binary".into()).await.is_err());
+}
+
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn kernel_peer_identity_requires_the_expected_process() {
+    let (master, _peer) = UnixStream::pair().unwrap();
+    let pid = std::process::id();
+    assert!(peer_matches(&master, Some(pid)));
+    assert!(!peer_matches(&master, Some(pid + 1)));
+    assert!(!peer_matches(&master, Some(0)));
+    assert!(!peer_matches(&master, None));
+}
+
+#[tokio::test]
+async fn partial_frame_deadline_latches_the_connection_unavailable() {
+    for partial in [vec![0], vec![0, 0, 0, 20, b'{']] {
+        let dashboard = Arc::new(WebDashboard::new(0));
+        let generation = dashboard.begin_worker_connection().await.unwrap();
+        let (master, mut worker) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_worker_connection_with_deadline(
+            master,
+            dashboard.clone(),
+            generation,
+            Duration::from_millis(100),
+        ));
+        make_receiving(&mut worker, "BTCUSDT", 100.0).await;
+        wait_healthy(&dashboard, generation).await;
+        worker.write_all(&partial).await.unwrap();
+        let error = timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("frame deadline exceeded"));
+        let snapshot = dashboard.snapshot().await;
+        assert_eq!(snapshot["healthy"], false);
+        assert_eq!(snapshot["connection_state"], "error");
+        assert_eq!(snapshot["prices"]["BTCUSDT"]["stale"], true);
+        drop(worker);
+    }
+}
