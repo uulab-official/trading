@@ -63,7 +63,14 @@ remain. Filesystem identity is checked before and after review.
 
 This is a point-in-time check on a trusted, quiescent local filesystem, not
 an atomic snapshot or acquired owner locks. The archive's logical genesis
-is verified, not an independently pinned database-file hash. A successful
+is verified, not an independently pinned database-file hash. Cargo may
+produce a legitimately hardlinked external executable. Preparation and
+verification therefore pin its bounded bytes and compare file identity
+before and after reading, rather than demanding a single hardlink.
+Mutable workspace files and the manifest still require a single link.
+Any change to the executable through another link invalidates its digest;
+these checks remain point-in-time observations, not protection against
+later executable replacement. A successful
 result neither establishes physical capacity nor authorizes market collection,
 launches a worker, selects an investment strategy, or approves trading.
 
