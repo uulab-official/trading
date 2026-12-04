@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -198,13 +199,38 @@ class WorkspaceTests(unittest.TestCase):
         manifest.write_bytes(original)
         binary = self.binary.read_bytes()
         self.binary.write_bytes(binary + b"changed")
-        with self.assertRaisesRegex(ValueError, "workspace_configuration_changed"):
+        with self.assertRaisesRegex(ValueError, "workspace_binary_digest_mismatch"):
             self.verify(digest)
         self.binary.write_bytes(binary)
         copied = self.target / "template.json"
         copied.write_bytes(copied.read_bytes() + b" ")
         with self.assertRaisesRegex(ValueError, "workspace_template_digest_mismatch"):
             self.verify(digest)
+
+    def test_cargo_style_hardlinked_binary_requires_the_original_digest(self):
+        alias = self.root / "cargo-binary-alias"
+        os.link(self.binary, alias)
+        self.assertEqual(self.binary.stat().st_nlink, 2)
+        self.prepare()
+        digest = self.sha(self.target / workspace.MANIFEST)
+        self.assertTrue(self.verify(digest)["prepared_inputs_match"])
+        alias.write_bytes(b"changed through the hardlink")
+        with self.assertRaisesRegex(ValueError, "workspace_binary_digest_mismatch"):
+            self.verify(digest)
+
+    def test_mutable_workspace_files_still_require_single_link(self):
+        self.prepare()
+        digest = self.sha(self.target / workspace.MANIFEST)
+        for name in ("template.json", "archive.sqlite", workspace.MANIFEST):
+            with self.subTest(name=name):
+                alias = self.root / "unsafe-state-alias"
+                os.link(self.target / name, alias)
+                try:
+                    with self.assertRaisesRegex(ValueError, "unsafe_prepared_workspace_file"):
+                        self.verify(digest)
+                finally:
+                    alias.unlink()
+        self.assertTrue(self.verify(digest)["prepared_inputs_match"])
 
     def test_verification_refuses_used_workspace_and_unsafe_paths(self):
         self.prepare()
