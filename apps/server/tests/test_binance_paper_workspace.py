@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 from tools import binance_paper_forward_supervisor as supervisor
 from tools import binance_paper_pilot as pilot
 from tools import binance_paper_workspace as workspace
+from tools import binance_paper_workspace_verify as verifier
 from tools import binance_public_archive as archive
 
 STEP = 3_600_000
@@ -156,6 +157,100 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse((self.target / workspace.MANIFEST).exists())
         with self.assertRaisesRegex(ValueError, "workspace_destination_exists"):
             self.prepare()
+
+
+    def verify(self, digest):
+        return verifier.verify(self.target, digest, clock=lambda: self.now)
+
+    def test_prepared_workspace_verification_preserves_every_file(self):
+        prepared = self.prepare()
+        manifest = self.target / workspace.MANIFEST
+        digest = self.sha(manifest)
+        before = verifier.pristine_members(self.target)
+        self.now += STEP
+        with (
+            patch.object(archive, "public_get") as fetch,
+            patch.object(pilot, "run") as run,
+            patch.object(supervisor, "invoke_paper_binary") as invoke,
+        ):
+            result = self.verify(digest)
+        self.assertEqual(verifier.pristine_members(self.target), before)
+        self.assertEqual(self.sha(manifest), digest)
+        self.assertEqual(result["configuration_sha256"], prepared["configuration_sha256"])
+        self.assertEqual(result["capacity_plan"]["initial_bars"], 49)
+        self.assertIs(result["prepared_inputs_match"], True)
+        self.assertIs(result["archive_empty_verified"], True)
+        self.assertIs(result["owner_locks_verified"], False)
+        self.assertIs(result["atomic_snapshot"], False)
+        for flag in verifier.FALSE_FLAGS:
+            self.assertIs(result[flag], False)
+        fetch.assert_not_called()
+        run.assert_not_called()
+        invoke.assert_not_called()
+
+    def test_verification_rejects_changed_manifest_binary_or_template(self):
+        self.prepare()
+        manifest = self.target / workspace.MANIFEST
+        digest = self.sha(manifest)
+        original = manifest.read_bytes()
+        manifest.write_bytes(original + b" ")
+        with self.assertRaisesRegex(ValueError, "workspace_manifest_digest_mismatch"):
+            self.verify(digest)
+        manifest.write_bytes(original)
+        binary = self.binary.read_bytes()
+        self.binary.write_bytes(binary + b"changed")
+        with self.assertRaisesRegex(ValueError, "workspace_configuration_changed"):
+            self.verify(digest)
+        self.binary.write_bytes(binary)
+        copied = self.target / "template.json"
+        copied.write_bytes(copied.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "workspace_template_digest_mismatch"):
+            self.verify(digest)
+
+    def test_verification_refuses_used_workspace_and_unsafe_paths(self):
+        self.prepare()
+        digest = self.sha(self.target / workspace.MANIFEST)
+        for path in (
+            self.target / "accounts" / "account.sqlite",
+            self.target / "archive.sqlite.owner",
+            self.target / "pilot.sqlite",
+        ):
+            with self.subTest(path=path):
+                path.touch()
+                with self.assertRaises(ValueError):
+                    self.verify(digest)
+                self.assertTrue(path.exists())
+                path.unlink()
+        self.backups.chmod(0o755)
+        with self.assertRaises(ValueError):
+            self.verify(digest)
+        self.backups.chmod(0o700)
+        copied = self.target / "template.json"
+        copied.unlink()
+        copied.symlink_to(self.template)
+        with self.assertRaises(ValueError):
+            self.verify(digest)
+
+    def test_verification_refuses_nonempty_wal_and_clock_regression(self):
+        self.prepare()
+        digest = self.sha(self.target / workspace.MANIFEST)
+        wal = self.target / "archive.sqlite-wal"
+        wal.write_bytes(b"unexpected")
+        wal.chmod(0o600)
+        with self.assertRaises(ValueError):
+            self.verify(digest)
+        wal.write_bytes(b"")
+        self.now -= 1
+        with self.assertRaises(ValueError):
+            self.verify(digest)
+
+    def test_pinned_manifest_does_not_allow_arbitrary_arguments(self):
+        record = self.prepare()
+        manifest = self.target / workspace.MANIFEST
+        record["preflight_argv"][0] = "--allow-public-collection"
+        manifest.write_text(archive.canonical(record), encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "invalid_workspace_preflight_arguments"):
+            self.verify(self.sha(manifest))
 
 
 if __name__ == "__main__":
