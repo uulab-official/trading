@@ -17,6 +17,8 @@ from tools import binance_paper_ops as ops
 from tools import binance_paper_pilot as pilot
 from tools import binance_paper_recovery as recovery
 from tools import binance_paper_soak as soak
+from tools import binance_paper_workspace as workspace
+from tools import binance_paper_workspace_verify as workspace_verify
 from tools import binance_public_archive as archive
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -269,23 +271,44 @@ def run(binary, *, partitioned=False):
             assert supervisor.read_state(session) == original
             assert session.stop_path.is_file()
             migration_checked = True
-        # Exercise one-command operator lifecycle on a separate synthetic
-        # session, including the real backup and independent sample receipts.
+        # Exercise the actual preparation and verification contracts against
+        # this locked Rust executable before running the synthetic pilot.
         pilot_root = root / "pilot"
-        pilot_root.mkdir()
-        pilot_accounts = pilot_root / "accounts"
-        pilot_accounts.mkdir()
-        pilot_archive = pilot_root / "archive.sqlite"
-        archive.create(pilot_archive, "DEMOUSDT", "1h", START)
-        pilot_session = supervisor.make_session(
-            pilot_archive, pilot_accounts, binary, template, START, 3, partitioned=partitioned
-        )
-        backups = pilot_root / "backups"
-        checkpoints = pilot_root / "checkpoints"
-        backups.mkdir()
-        checkpoints.mkdir()
-        evidence = pilot_root / "pilot.sqlite"
+        backups = root / "pilot-backups"
+        checkpoints = root / "pilot-checkpoints"
+        backups.mkdir(mode=0o700)
+        checkpoints.mkdir(mode=0o700)
         feed.count = 3
+        prepared = workspace.prepare(
+            pilot_root,
+            template,
+            recovery.sha_file(template, archive.MAX_BODY)["sha256"],
+            binary,
+            soak.binary_digest(binary),
+            backups,
+            checkpoints,
+            start_ms=START,
+            storage="partitioned" if partitioned else "sqlite",
+            clock=feed.clock,
+        )
+        pilot_root = pilot_root.resolve(strict=True)
+        manifest = pilot_root / workspace.MANIFEST
+        manifest_sha = recovery.sha_file(manifest, workspace_verify.MAX_MANIFEST)["sha256"]
+        checked_workspace = workspace_verify.verify(pilot_root, manifest_sha, clock=feed.clock)
+        assert checked_workspace["prepared_inputs_match"] is True
+        assert checked_workspace["archive_empty_verified"] is True
+        assert checked_workspace["configuration_sha256"] == prepared["configuration_sha256"]
+        assert checked_workspace["startup_authorized"] is False
+        pilot_session = supervisor.make_session(
+            pilot_root / "archive.sqlite",
+            pilot_root / "accounts",
+            binary,
+            pilot_root / "template.json",
+            START,
+            3,
+            partitioned=partitioned,
+        )
+        evidence = pilot_root / "pilot.sqlite"
         first_pilot = pilot.run(
             pilot_session,
             evidence,
@@ -298,6 +321,15 @@ def run(binary, *, partitioned=False):
         assert first_pilot["paper_status"] == "paper_current"
         assert first_pilot["evidence"]["samples"] == 1
         assert not first_pilot["sampled_window_complete"]
+        # Once the pilot has written real simulated state, a pristine-only
+        # verification must refuse it without modifying the preparation receipt.
+        try:
+            workspace_verify.verify(pilot_root, manifest_sha, clock=feed.clock)
+        except supervisor.SupervisorError as error:
+            assert str(error) == "workspace_not_pristine"
+        else:
+            raise AssertionError("Used workspace accepted as pristine")
+        assert recovery.sha_file(manifest, workspace_verify.MAX_MANIFEST)["sha256"] == manifest_sha
         feed.count = 4
         second_pilot = pilot.run(
             pilot_session, evidence, backups, checkpoints, clock=feed.clock, fetch=feed.fetch
@@ -346,12 +378,17 @@ def run(binary, *, partitioned=False):
             "storage": "partitioned" if partitioned else "sqlite",
             "whole_session_migration_checked": migration_checked,
             "foreground_pilot_checked": True,
+            "prepared_workspace_verified": True,
+            "used_workspace_refused_as_pristine": True,
             "interrupted_evidence_restart_checked": interrupted_pilot_checked,
             "portable_historical_evidence_checked": True,
             "simulated_interval": "1h",
             "session_sha256": previous["session_sha256"],
             "accounts": previous["accounts"],
             "checks": [
+                "digest_pinned_workspace_preparation",
+                "pristine_workspace_verification",
+                "used_workspace_refusal",
                 "four_staged_captures",
                 "persistent_incremental_rust_stream",
                 "read_only_audit_during_stream",

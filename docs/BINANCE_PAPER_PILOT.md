@@ -40,6 +40,48 @@ and executable digests and rerun preflight with an operator-reviewed storage
 policy. The prepared manifest is a point-in-time preparation record, not
 an enforced runtime lock or approval to start.
 
+### Independent verification before initialization
+
+Retain the SHA-256 of the exact `PREPARED.json` bytes outside the workspace
+at preparation time. Before initialization, stop any process using the
+directory and run the independent local verifier:
+
+```sh
+python tools/binance_paper_workspace_verify.py \
+  --workspace /private/new-paper-session \
+  --expected-manifest-sha256 RETAINED_MANIFEST_SHA256
+```
+
+The verifier refuses altered manifests, changed template or binary digests,
+unexpected arguments, relocated paths, non-private files and directories,
+nonempty accounts, runtime state or receipts, and an archive with non-genesis
+history. It validates the prepared identity and recalculates the logical
+capacity for the current time. It opens the empty database with immutable
+read-only SQLite, refusing nonempty WAL and other runtime artifacts rather
+than writing or repairing them. Empty WAL/SHM sidecars from preparation may
+remain. Filesystem identity is checked before and after review.
+
+This is a point-in-time check on a trusted, quiescent local filesystem, not
+an atomic snapshot or acquired owner locks. The archive's logical genesis
+is verified, not an independently pinned database-file hash. Cargo may
+produce a legitimately hardlinked external executable. Preparation and
+verification therefore pin its bounded bytes and compare file identity
+before and after reading, rather than demanding a single hardlink.
+Mutable workspace files and the manifest still require a single link.
+Any change to the executable through another link invalidates its digest;
+these checks remain point-in-time observations, not protection against
+later executable replacement. A successful
+result neither establishes physical capacity nor authorizes market collection,
+launches a worker, selects an investment strategy, or approves trading.
+
+The existing synthetic Rust recovery lab now exercises the same
+preparation and independent verification functions against its actual
+locked Rust executable in both storage modes, before starting its
+disposable synthetic pilot. After simulated state is written, the lab
+requires the pristine verifier to refuse the used workspace while
+preserving the original preparation receipt. These are fixture-only
+acceptance checks, not an actual operator-host pilot or authorization.
+
 ## Prepare on the operator host
 
 Use a validated repository revision and locked release executable.
