@@ -167,7 +167,9 @@ class CoverageWorkflowTests(unittest.TestCase):
 
     def test_image_publication_stays_explicit_and_depends_on_verification(self):
         publish = self.jobs["build-and-push"]
-        self.assertEqual(publish["needs"], ["test", "lint", "docker", "macos-paper-host"])
+        self.assertEqual(
+            publish["needs"], ["test", "lint", "docker", "macos-paper-host", "macos-rust-paper"]
+        )
         self.assertEqual(
             publish["if"],
             "github.event_name == 'workflow_dispatch' && inputs.publish_image == true",
@@ -193,8 +195,44 @@ class CoverageWorkflowTests(unittest.TestCase):
         self.assertIn('test "$(uname -s)" = Darwin', check["run"])
         self.assertIn("python tools/offline_checks.py --paper-host", check["run"])
         release = self.jobs["create-release"]
-        self.assertEqual(release["needs"], ["test", "lint", "docker", "macos-paper-host"])
+        self.assertEqual(
+            release["needs"], ["test", "lint", "docker", "macos-paper-host", "macos-rust-paper"]
+        )
         self.assertEqual(release["if"], "startsWith(github.ref, 'refs/tags/v')")
+
+    def test_native_rust_paper_acceptance_is_required_and_locked(self):
+        host = self.jobs["macos-rust-paper"]
+        self.assertEqual(host["runs-on"], "macos-latest")
+        self.assertEqual(host["permissions"], {"contents": "read"})
+        self.assertFalse(host.get("continue-on-error", False))
+        self.assertNotIn("if", host)
+        steps = {step.get("name"): step for step in host["steps"]}
+        for step in host["steps"]:
+            self.assertFalse(step.get("continue-on-error", False))
+        setup = steps["Install the same Rust toolchain as the Docker builder"]["run"]
+        self.assertIn("rustup toolchain install 1.99.0 --profile minimal", setup)
+        dockerfile = (WORKFLOW.parents[2] / "infra/docker/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM rust:1.99.0-", dockerfile)
+        native = steps["Verify native Rust worker ownership and IPC contracts"]["run"]
+        self.assertIn(
+            "cargo +1.99.0 test --locked --manifest-path apps/server/Cargo.toml --lib master::tests::",
+            native,
+        )
+        self.assertIn('export TMPDIR="$(cd "$scratch" && pwd -P)"', native)
+        build = steps["Build native Rust paper executable"]["run"]
+        self.assertEqual(build, "cargo +1.99.0 build --locked --manifest-path apps/server/Cargo.toml")
+        recovery = steps["Verify native Rust-backed paper recovery in both storage modes"]["run"]
+        self.assertIn(
+            "python tools/binance_paper_recovery_lab.py --binary apps/server/target/debug/trading-server",
+            recovery,
+        )
+        self.assertIn(
+            "python tools/binance_paper_recovery_lab.py --partitioned --binary "
+            "apps/server/target/debug/trading-server",
+            recovery,
+        )
+        for name in ("build-and-push", "create-release"):
+            self.assertIn("macos-rust-paper", self.jobs[name]["needs"])
 
     def test_only_superseded_pull_request_verification_is_cancelled(self):
         concurrency = self.workflow["concurrency"]
