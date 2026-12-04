@@ -162,6 +162,83 @@ class OperatorHealthTests(unittest.TestCase):
         self.assertFalse(result["safe_to_submit"])
         self.assertFalse(self.session.lock_path.exists())
 
+    def storage_policy(self):
+        return {
+            "version": 1,
+            "mode": "paper_storage_budget",
+            "roles": {
+                role: {"free_mib": 1, "free_inodes": 1} for role in health.storage_guard.ROLES
+            },
+        }
+
+    def test_storage_budget_is_optional_and_rechecked_when_supplied(self):
+        unguarded = self.inspect()
+        self.assertIs(unguarded["storage_policy_supplied"], False)
+        self.assertIsNone(unguarded["storage_headroom"])
+        self.assertIs(unguarded["storage_headroom_rechecked"], False)
+        policy = self.storage_policy()
+        with patch.object(
+            health.storage_guard, "check", wraps=health.storage_guard.check
+        ) as check:
+            result = self.inspect(storage_policy=policy)
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(result["status"], "reported_current")
+        self.assertIs(result["storage_policy_supplied"], True)
+        self.assertIs(result["storage_headroom"]["headroom_sufficient"], True)
+        self.assertIs(result["storage_headroom"]["full_pilot_capacity_proven"], False)
+        self.assertIs(result["storage_headroom_rechecked"], True)
+        self.assertFalse(result["safe_to_submit"])
+
+    def test_insufficient_storage_before_review_requires_attention(self):
+        with (
+            patch.object(
+                health.storage_guard, "check", return_value={"headroom_sufficient": False}
+            ),
+            patch.object(health.ops, "collect") as collect,
+        ):
+            result = health.inspect(
+                self.session,
+                self.evidence,
+                self.backups,
+                self.checkpoints,
+                storage_policy=self.storage_policy(),
+                clock=self.clock,
+            )
+        collect.assert_not_called()
+        self.assertEqual(result["status"], "storage_headroom_insufficient")
+        self.assertEqual(result["phase"], "storage_headroom")
+        self.assertFalse(result["current_observation_verified"])
+        self.assertTrue(result["operator_attention_required"])
+
+    def test_storage_drop_during_review_refuses_success_without_repair(self):
+        before = self.bundle.read_bytes()
+        with patch.object(
+            health.storage_guard,
+            "check",
+            side_effect=[{"headroom_sufficient": True}, {"headroom_sufficient": False}],
+        ):
+            result = self.inspect(storage_policy=self.storage_policy())
+        self.assertEqual(result["phase"], "storage_recheck")
+        self.assertEqual(result["status"], "storage_headroom_insufficient")
+        self.assertFalse(result["current_observation_verified"])
+        self.assertTrue(result["operator_attention_required"])
+        self.assertTrue(result["backup"]["digest_matches_local_receipt"])
+        self.assertEqual(self.bundle.read_bytes(), before)
+        self.assertFalse(self.session.lock_path.exists())
+
+    def test_storage_measurement_failure_cannot_reuse_previous_success(self):
+        with patch.object(
+            health.storage_guard,
+            "check",
+            side_effect=[{"headroom_sufficient": True}, OSError("fixture")],
+        ):
+            result = self.inspect(storage_policy=self.storage_policy())
+        self.assertEqual(result["phase"], "storage_recheck")
+        self.assertEqual(result["status"], "integrity_or_freshness_unverified")
+        self.assertIsNone(result["storage_headroom"])
+        self.assertFalse(result["storage_headroom_rechecked"])
+        self.assertTrue(result["operator_attention_required"])
+
     def test_wrong_external_head_and_old_sample_are_refused(self):
         wrong = self.inspect(expected_head="0" * 64)
         self.assertEqual(wrong["phase"], "pilot_evidence")
