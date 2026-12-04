@@ -21,6 +21,7 @@ from tools import binance_paper_ops as ops
 from tools import binance_paper_pilot as pilot
 from tools import binance_paper_recovery as recovery
 from tools import binance_paper_soak as soak
+from tools import binance_paper_storage_guard as storage_guard
 from tools import binance_public_archive as archive
 
 MAX_RECEIPT = 4096
@@ -180,7 +181,16 @@ def evidence_observation(session, evidence, anchors, observation, *, expected_he
     }
 
 
-def inspect(session, evidence, backups, checkpoints, *, expected_head=None, clock=archive.now_ms):
+def inspect(
+    session,
+    evidence,
+    backups,
+    checkpoints,
+    *,
+    expected_head=None,
+    storage_policy=None,
+    clock=archive.now_ms,
+):
     result = {
         "version": 1,
         "mode": "local_paper_operations_check",
@@ -199,11 +209,28 @@ def inspect(session, evidence, backups, checkpoints, *, expected_head=None, cloc
         "paper_status": None,
         "evidence": None,
         "backup": None,
+        "storage_policy_supplied": storage_policy is not None,
+        "storage_headroom": None,
+        "storage_headroom_rechecked": False,
     }
+
+    def check_storage(phase):
+        result["phase"] = phase
+        result["storage_headroom"] = None
+        measured = storage_guard.check(session, evidence, backups, checkpoints, storage_policy)
+        result["storage_headroom"] = measured
+        if measured["headroom_sufficient"] is not True:
+            result["status"] = "storage_headroom_insufficient"
+            result["as_of_ms"] = clock()
+            return False
+        return True
+
     try:
         evidence, backups, anchors, checkpoints = pilot.validate_paths(
             session, evidence, backups, checkpoints
         )
+        if storage_policy is not None and not check_storage("storage_headroom"):
+            return result
         result["phase"] = "paper_observation"
         first = ops.collect(session, clock=clock, max_age_ms=MAX_AGE_MS)
         require(
@@ -233,6 +260,10 @@ def inspect(session, evidence, backups, checkpoints, *, expected_head=None, cloc
             is checked["historical_sampled_window_complete"],
             "evidence_changed_during_review",
         )
+        if storage_policy is not None:
+            if not check_storage("storage_recheck"):
+                return result
+            result["storage_headroom_rechecked"] = True
         result["phase"] = "final_observation"
         final = ops.collect(session, clock=clock, max_age_ms=MAX_AGE_MS)
         finished = clock()
@@ -297,14 +328,24 @@ def main(argv=None):
     parser.add_argument("--backup-dir", type=Path, required=True)
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
     parser.add_argument("--expected-head")
+    parser.add_argument("--storage-policy", type=Path)
+    parser.add_argument("--storage-policy-sha256")
     args = parser.parse_args(argv)
     try:
+        require(
+            (args.storage_policy is None) == (args.storage_policy_sha256 is None),
+            "storage_policy_and_digest_required_together",
+        )
+        policy = None
+        if args.storage_policy is not None:
+            policy = storage_guard.load_policy(args.storage_policy, args.storage_policy_sha256)
         result = inspect(
             recovery.cli_session(args),
             args.evidence,
             args.backup_dir,
             args.checkpoint_dir,
             expected_head=args.expected_head,
+            storage_policy=policy,
         )
         print(archive.canonical(result))
         healthy = (
