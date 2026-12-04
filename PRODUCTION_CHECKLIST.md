@@ -310,3 +310,28 @@ PR #53 remains a separate draft. Actual broker lifecycle validation,
 real elapsed 14-day operation, independent cost-adjusted research and
 release approval remain outstanding. No live trading or deployment
 is authorized by these merges.
+
+
+## December 4 — observation runtime and native acceptance
+
+Verified changes integrated into main:
+
+- [x] PR #58 — storage budget and native Python host gate; [CI](https://github.com/uulab-official/trading/actions/runs/47045082538) and [public smoke](https://github.com/uulab-official/trading/actions/runs/47045082460).
+- [x] PR #59 — full-volume synthetic evidence replay on Linux and macOS; [CI](https://github.com/uulab-official/trading/actions/runs/47052712699).
+- [x] PR #60 — all retained receipts checked before every paper collection cycle; [CI](https://github.com/uulab-official/trading/actions/runs/47053229002) and [public smoke](https://github.com/uulab-official/trading/actions/runs/47053229042).
+- [x] PR #61 — non-root observation container and readiness check; [CI](https://github.com/uulab-official/trading/actions/runs/47054783870).
+- [x] PR #62 — exclusive master ownership, private IPC, kernel worker identity, frame deadlines and child cleanup; [CI](https://github.com/uulab-official/trading/actions/runs/47060009233) and [public smoke](https://github.com/uulab-official/trading/actions/runs/47060009187).
+
+Integrated revision: `aeaecf51e641e43bf565eb2e3dcc5d6700561828`.
+The exact merged revision also requires its own push CI.
+
+- [ ] New native macOS Rust acceptance: locked toolchain, native IPC tests
+  and Rust-backed recovery with both storage modes.
+- [ ] Actual operator-host acceptance and the real elapsed 14-day pilot.
+- [ ] Independent cost-adjusted profitability evidence; prior studies
+  remained blocked.
+- [ ] Authenticated broker sandbox lifecycle validation and reconciliation.
+
+No order permission, live release or actual trading is established by
+these observations or synthetic tests. Draft PR #53 is not part of the
+paper/observation runtime release.
