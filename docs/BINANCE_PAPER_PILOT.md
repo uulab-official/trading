@@ -67,6 +67,14 @@ is verified, not an independently pinned database-file hash. A successful
 result neither establishes physical capacity nor authorizes market collection,
 launches a worker, selects an investment strategy, or approves trading.
 
+The existing synthetic Rust recovery lab now exercises the same
+preparation and independent verification functions against its actual
+locked Rust executable in both storage modes, before starting its
+disposable synthetic pilot. After simulated state is written, the lab
+requires the pristine verifier to refuse the used workspace while
+preserving the original preparation receipt. These are fixture-only
+acceptance checks, not an actual operator-host pilot or authorization.
+
 ## Prepare on the operator host
 
 Use a validated repository revision and locked release executable.
