@@ -321,10 +321,7 @@ def verify(
         )
         policy_path = policy_path.resolve(strict=True)
         require(
-            all(
-                not policy_path.is_relative_to(path)
-                for path in (root, backups, checkpoints)
-            )
+            all(not policy_path.is_relative_to(path) for path in (root, backups, checkpoints))
             and policy_path != binary,
             "workspace_storage_policy_overlaps_inputs",
         )
