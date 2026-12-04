@@ -158,6 +158,51 @@ jobs:
         export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
         python tools/binance_paper_evidence_scale_lab.py
 
+  macos-rust-paper:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+    - uses: actions/checkout@v5.1.0
+      with:
+        persist-credentials: false
+
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v6.3.0
+      with:
+        python-version: '3.11'
+
+    - name: Install the same Rust toolchain as the Docker builder
+      run: |
+        test "$(uname -s)" = Darwin
+        rustup toolchain install 1.99.0 --profile minimal
+        rustc +1.99.0 --version
+
+    - name: Verify native Rust worker ownership and IPC contracts
+      run: |
+        set -eu
+        scratch="$(mktemp -d /tmp/obs-ci.XXXXXXXX)"
+        trap 'rmdir "$scratch" 2>/dev/null || true' EXIT
+        # macOS Unix socket paths have a shorter limit than Linux.
+        export TMPDIR="$(cd "$scratch" && pwd -P)"
+        cargo +1.99.0 test --locked --manifest-path apps/server/Cargo.toml --lib master::tests::
+
+    - name: Build native Rust paper executable
+      run: cargo +1.99.0 build --locked --manifest-path apps/server/Cargo.toml
+
+    - name: Verify native Rust-backed paper recovery in both storage modes
+      timeout-minutes: 10
+      run: |
+        set -eu
+        export PYTHONPATH="$PWD"
+        export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+        python tools/binance_paper_recovery_lab.py --binary apps/server/target/debug/trading-server
+        python tools/binance_paper_recovery_lab.py --partitioned --binary apps/server/target/debug/trading-server
+
   docker:
     runs-on: ubuntu-latest
     needs: [test, lint]
@@ -286,7 +331,7 @@ jobs:
 
   build-and-push:
     runs-on: ubuntu-latest
-    needs: [test, lint, docker, macos-paper-host]
+    needs: [test, lint, docker, macos-paper-host, macos-rust-paper]
     if: github.event_name == 'workflow_dispatch' && inputs.publish_image == true
     permissions:
       contents: read
@@ -333,7 +378,7 @@ jobs:
 
   create-release:
     runs-on: ubuntu-latest
-    needs: [test, lint, docker, macos-paper-host]
+    needs: [test, lint, docker, macos-paper-host, macos-rust-paper]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
