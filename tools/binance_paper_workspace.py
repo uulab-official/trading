@@ -175,8 +175,10 @@ def prepare(
         recovery.sha_file(copied, archive.MAX_BODY)["sha256"] == expected_template,
         "workspace_template_digest_mismatch",
     )
+    # The preparation receipt binds one clock observation, including capacity.
+    # A later verifier independently recomputes current capacity.
     preflight = pilot.preflight(
-        actual, evidence, backups, checkpoints, initialize=True, clock=clock
+        actual, evidence, backups, checkpoints, initialize=True, clock=lambda: now
     )
     require(
         preflight["configuration_checks_pass"] is True
@@ -185,7 +187,7 @@ def prepare(
         and preflight["configuration_sha256"] == archive.digest("paper-pilot-operator-v1", pinned),
         "workspace_preflight_refused",
     )
-    public = archive.status(actual.archive_path, clock=clock)
+    public = archive.status(actual.archive_path, clock=lambda: now)
     require(
         public["identity"] == identity
         and public["count"] == 0
