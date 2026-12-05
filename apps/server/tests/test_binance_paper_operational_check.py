@@ -1,6 +1,7 @@
 """Exercise the operator check with local SQLite and synthetic paper observations."""
 
 import copy
+import os
 import sys
 import tempfile
 import unittest
@@ -182,6 +183,73 @@ class OperatorHealthTests(unittest.TestCase):
         result = self.inspect()
         self.assertEqual(result["phase"], "daily_backup")
         self.assertFalse(result["current_observation_verified"])
+
+    def test_same_byte_backup_member_replacement_during_read_is_refused(self):
+        for path, reader in (
+            (self.bundle, health.stable_bundle_digest),
+            (self.receipt, health.read_receipt),
+        ):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                replacement = path.with_suffix(".replacement")
+                replacement.write_bytes(original)
+                real_fstat = os.fstat
+                replaced = False
+
+                def replace_after_open(fd):
+                    nonlocal replaced
+                    info = real_fstat(fd)
+                    if not replaced:
+                        replaced = True
+                        os.replace(replacement, path)
+                    return info
+
+                with patch.object(health.os, "fstat", side_effect=replace_after_open):
+                    with self.assertRaises(supervisor.SupervisorError):
+                        reader(path)
+                self.assertTrue(replaced)
+                self.assertEqual(path.read_bytes(), original)
+        self.assertTrue(self.inspect()["current_observation_verified"])
+
+    def test_linked_backup_members_are_not_accepted(self):
+        for path in (self.bundle, self.receipt):
+            with self.subTest(path=path.name):
+                alias = path.with_suffix(".alias")
+                os.link(path, alias)
+                try:
+                    result = self.inspect()
+                    self.assertEqual(result["phase"], "daily_backup")
+                    self.assertFalse(result["current_observation_verified"])
+                finally:
+                    alias.unlink()
+
+    def test_backup_pair_replacement_after_digest_check_refuses_current_health(self):
+        for path in (self.bundle, self.receipt):
+            with self.subTest(path=path.name):
+                replacement = path.with_suffix(".replacement")
+                replacement.write_bytes(path.read_bytes())
+                calls = 0
+
+                def replace_on_final_observation(*args, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        os.replace(replacement, path)
+                    return self.collect(*args, **kwargs)
+
+                with patch.object(health.ops, "collect", side_effect=replace_on_final_observation):
+                    result = health.inspect(
+                        self.session,
+                        self.evidence,
+                        self.backups,
+                        self.checkpoints,
+                        clock=self.clock,
+                    )
+                self.assertEqual(calls, 2)
+                self.assertEqual(result["phase"], "backup_recheck")
+                self.assertFalse(result["current_observation_verified"])
+                self.assertTrue(result["operator_attention_required"])
+                self.assertFalse(result["safe_to_submit"])
 
     def test_risk_blocked_is_not_reported_as_operational_success(self):
         self.now += 1000

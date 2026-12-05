@@ -42,23 +42,40 @@ def require(condition, reason):
     supervisor.require(condition, reason)
 
 
+def file_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def checked_identity(path, maximum):
+    info = Path(path).lstat()
+    require(
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= maximum,
+        "unsafe_backup_member",
+    )
+    return file_identity(info)
+
+
 def read_receipt(path):
     """Hash and parse the same bounded regular-file bytes."""
     path = Path(path)
+    before = checked_identity(path, MAX_RECEIPT)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())
-        require(
-            stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= MAX_RECEIPT,
-            "invalid_backup_receipt_file",
-        )
+        require(file_identity(info) == before, "backup_receipt_changed")
         raw = handle.read(MAX_RECEIPT + 1)
-        require(len(raw) == info.st_size, "invalid_backup_receipt_size")
-        final = path.lstat()
         require(
-            (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-            == (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns, final.st_ctime_ns)
-            and final.st_nlink == 1,
+            len(raw) == info.st_size
+            and file_identity(os.fstat(handle.fileno())) == before
+            and checked_identity(path, MAX_RECEIPT) == before,
             "backup_receipt_changed",
         )
     value = json.loads(raw, object_pairs_hook=archive.unique_object)
@@ -66,18 +83,49 @@ def read_receipt(path):
     return value, hashlib.sha256(raw).hexdigest()
 
 
+def stable_bundle_digest(path):
+    """Hash one bounded descriptor and reject observed file substitution."""
+    path = Path(path)
+    before = checked_identity(path, recovery.MAX_BUNDLE)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        require(file_identity(info) == before, "backup_bundle_changed")
+        digest = hashlib.sha256()
+        size = 0
+        while block := handle.read(1024 * 1024):
+            size += len(block)
+            require(size <= recovery.MAX_BUNDLE, "backup_size_limit")
+            digest.update(block)
+        require(
+            size == info.st_size
+            and file_identity(os.fstat(handle.fileno())) == before
+            and checked_identity(path, recovery.MAX_BUNDLE) == before,
+            "backup_bundle_changed",
+        )
+    return {"size": size, "sha256": digest.hexdigest()}
+
+
+def backup_paths(session, backups, checkpoints, observation):
+    session_id = soak.digest_text(observation["session_sha256"])
+    day = soak.integer(observation["supervisor"]["last_success_ms"], 1) // 86_400_000
+    kind = "partitioned-" if supervisor.is_partitioned(session) else ""
+    name = f"paper-{kind}{session_id}-{day}"
+    return checkpoints / f"{name}.json", backups / f"{name}.zip", session_id, day
+
+
+def backup_pair_identity(session, backups, checkpoints, observation):
+    receipt, bundle, _, _ = backup_paths(session, backups, checkpoints, observation)
+    return checked_identity(receipt, MAX_RECEIPT), checked_identity(bundle, recovery.MAX_BUNDLE)
+
+
 def backup_observation(session, backups, checkpoints, observation):
     """Match the successful report's UTC-day bundle to its local receipt.
 
     This is a byte-integrity check, not a second economic replay of the ZIP.
     """
-    session_id = soak.digest_text(observation["session_sha256"])
-    day = soak.integer(observation["supervisor"]["last_success_ms"], 1) // 86_400_000
-    kind = "partitioned-" if supervisor.is_partitioned(session) else ""
-    name = f"paper-{kind}{session_id}-{day}"
-    path = checkpoints / f"{name}.json"
-    bundle = backups / f"{name}.zip"
-    require(path.is_file() and bundle.is_file(), "daily_backup_pair_missing")
+    path, bundle, session_id, day = backup_paths(session, backups, checkpoints, observation)
+    original = backup_pair_identity(session, backups, checkpoints, observation)
     receipt, digest = read_receipt(path)
     require(
         set(receipt) == BACKUP_FIELDS
@@ -93,7 +141,7 @@ def backup_observation(session, backups, checkpoints, observation):
     )
     for field in ("bundle_sha256", "report_sha256", "archive_head_sha256"):
         soak.digest_text(receipt[field])
-    identity = recovery.sha_file(bundle, recovery.MAX_BUNDLE)
+    identity = stable_bundle_digest(bundle)
     require(
         identity["size"] > 0 and identity["sha256"] == receipt["bundle_sha256"],
         "daily_backup_digest_mismatch",
@@ -109,7 +157,11 @@ def backup_observation(session, backups, checkpoints, observation):
         row is not None and row[0] <= observation["archive"]["last_open_ms"],
         "daily_backup_archive_prefix_mismatch",
     )
-    require(read_receipt(path)[1] == digest, "backup_receipt_changed")
+    require(
+        read_receipt(path)[1] == digest
+        and backup_pair_identity(session, backups, checkpoints, observation) == original,
+        "backup_pair_changed",
+    )
     return {
         "utc_day": day,
         "bundle_sha256": receipt["bundle_sha256"],
@@ -220,6 +272,7 @@ def inspect(session, evidence, backups, checkpoints, *, expected_head=None, cloc
             session, evidence, anchors, first, expected_head=expected_head, clock=clock
         )
         result["phase"] = "daily_backup"
+        backup_identity = backup_pair_identity(session, backups, checkpoints, first)
         result["backup"] = backup_observation(session, backups, checkpoints, first)
 
         result["phase"] = "receipt_recheck"
@@ -257,6 +310,12 @@ def inspect(session, evidence, backups, checkpoints, *, expected_head=None, cloc
             and rows[0]["head"] == checked["head_sha256"],
             "evidence_changed_during_review",
         )
+        result["phase"] = "backup_recheck"
+        require(
+            backup_pair_identity(session, backups, checkpoints, final) == backup_identity,
+            "backup_pair_changed_during_review",
+        )
+        result["phase"] = "final_observation"
         finished = clock()
         require(
             latest["evidence_current"] is True

@@ -245,8 +245,13 @@ the exact observed paper report and account checkpoints, and verifies
 the bytes of that report's UTC-day backup against the local receipt.
 It checks the backup's public archive prefix and repeats the receipt
 and paper-state observations before reporting current health. Backup
-byte integrity is not an economic replay of the ZIP; use the separate
-backup verification command for that.
+bundle and receipt reads are bound to regular, single-link file descriptors
+with bounded byte counts and before/after file identity checks. Before
+reporting current health, the review checks that both members still have
+the observed identities; a detected substitution is refused at the
+backup_recheck phase. This does not provide an atomic snapshot or protect
+against subsequent mutation. Backup byte integrity is not an economic
+replay of the ZIP; use the separate backup verification command for that.
 
 Exit 0 denotes a matching recent paper observation without a risk latch.
 Exit 2 indicates operator attention is required (including risk-blocked,
