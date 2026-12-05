@@ -162,6 +162,92 @@ class OperatorHealthTests(unittest.TestCase):
         self.assertFalse(result["operator_attention_required"])
         self.assertFalse(result["safe_to_submit"])
         self.assertFalse(self.session.lock_path.exists())
+        self.assertEqual(result["storage_policy_status"], "not_requested")
+        self.assertIsNone(result["storage_headroom"])
+
+    def storage_policy(self):
+        path = self.session.archive_path.parent / "storage-policy.json"
+        value = {
+            "version": 1,
+            "mode": "paper_storage_budget",
+            "roles": {
+                role: {"free_mib": 1, "free_inodes": 1} for role in health.storage_guard.ROLES
+            },
+        }
+        recovery.write_json(path, value)
+        digest = recovery.sha_file(path, health.storage_guard.MAX_POLICY_BYTES)["sha256"]
+        return path, digest
+
+    def test_requested_storage_measurement_preserves_read_only_health_contract(self):
+        policy, digest = self.storage_policy()
+        result = self.inspect(storage_policy_path=policy, storage_policy_sha256=digest)
+        self.assertEqual(result["status"], "reported_current")
+        self.assertEqual(result["storage_policy_status"], "sufficient")
+        self.assertEqual(result["storage_policy_sha256"], digest)
+        self.assertTrue(result["storage_headroom"]["headroom_sufficient"])
+        self.assertFalse(result["storage_headroom"]["space_reserved"])
+        self.assertFalse(result["storage_headroom"]["full_pilot_capacity_proven"])
+        self.assertFalse(result["operator_attention_required"])
+        self.assertFalse(result["safe_to_submit"])
+        self.assertFalse(self.session.lock_path.exists())
+
+    def test_insufficient_storage_refuses_operational_success(self):
+        policy, digest = self.storage_policy()
+        inspect_storage = health.storage_guard.inspect
+
+        def constrained(value, paths):
+            return inspect_storage(
+                value,
+                paths,
+                probe=lambda _: {"device": 1, "available_bytes": 0, "available_inodes": 0},
+            )
+
+        with patch.object(health.storage_guard, "inspect", side_effect=constrained):
+            result = self.inspect(storage_policy_path=policy, storage_policy_sha256=digest)
+        self.assertEqual(result["status"], "storage_headroom_insufficient")
+        self.assertEqual(result["paper_status"], "reported_current")
+        self.assertEqual(result["storage_policy_status"], "insufficient")
+        self.assertTrue(result["current_observation_verified"])
+        self.assertTrue(result["operator_attention_required"])
+        self.assertFalse(result["safe_to_submit"])
+
+    def test_incomplete_or_changed_storage_policy_refuses(self):
+        policy, digest = self.storage_policy()
+        for options in (
+            {"storage_policy_path": policy},
+            {"storage_policy_sha256": digest},
+            {"storage_policy_path": policy, "storage_policy_sha256": "0" * 64},
+        ):
+            with self.subTest(options=options):
+                result = self.inspect(**options)
+                self.assertFalse(result["current_observation_verified"])
+                self.assertTrue(result["operator_attention_required"])
+        original = policy.read_bytes()
+        replacement = policy.with_suffix(".replacement")
+        replacement.write_bytes(original)
+        calls = 0
+
+        def replace_on_final_observation(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                os.replace(replacement, policy)
+            return self.collect(*args, **kwargs)
+
+        with patch.object(health.ops, "collect", side_effect=replace_on_final_observation):
+            result = health.inspect(
+                self.session,
+                self.evidence,
+                self.backups,
+                self.checkpoints,
+                storage_policy_path=policy,
+                storage_policy_sha256=digest,
+                clock=self.clock,
+            )
+        self.assertEqual(result["phase"], "storage_recheck")
+        self.assertEqual(result["storage_policy_status"], "unverified")
+        self.assertFalse(result["current_observation_verified"])
+        self.assertTrue(result["operator_attention_required"])
 
     def test_wrong_external_head_and_old_sample_are_refused(self):
         wrong = self.inspect(expected_head="0" * 64)

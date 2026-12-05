@@ -238,13 +238,33 @@ def run(binary, output):
         head = anchored["head_sha256"]
         manifest_sha = retained.capture(session, evidence, checkpoints, retained_path, head)
         archived = retained.verify(retained_path, manifest_sha, head)
-        observed = health.inspect(session, evidence, backups, checkpoints, expected_head=head)
+        policy_path = root / "smoke-storage-policy.json"
+        recovery.write_json(policy_path, policy)
+        policy_sha = recovery.sha_file(policy_path, storage_guard.MAX_POLICY_BYTES)["sha256"]
+        observed = health.inspect(
+            session,
+            evidence,
+            backups,
+            checkpoints,
+            expected_head=head,
+            storage_policy_path=policy_path,
+            storage_policy_sha256=policy_sha,
+        )
+        require(
+            observed["storage_policy_sha256"] == policy_sha
+            and observed["storage_policy_status"] == "sufficient"
+            and observed["storage_headroom"]["headroom_sufficient"] is True
+            and observed["storage_headroom"]["space_reserved"] is False
+            and observed["storage_headroom"]["full_pilot_capacity_proven"] is False,
+            "operational_storage_check_refused",
+        )
         integrated = verify_operational_receipts(observed, archived, anchored, verified)
         summary = {
             "version": 1,
             "mode": "actual_public_market_paper_smoke",
             **integrated,
             "storage_guard_exercised": True,
+            "operational_storage_policy_verified": True,
             "full_pilot_storage_capacity_proven": False,
             "live_orders_enabled": False,
             "safe_to_submit": False,

@@ -21,6 +21,7 @@ from tools import binance_paper_ops as ops
 from tools import binance_paper_pilot as pilot
 from tools import binance_paper_recovery as recovery
 from tools import binance_paper_soak as soak
+from tools import binance_paper_storage_guard as storage_guard
 from tools import binance_public_archive as archive
 
 MAX_RECEIPT = 4096
@@ -232,7 +233,67 @@ def evidence_observation(session, evidence, anchors, observation, *, expected_he
     }
 
 
-def inspect(session, evidence, backups, checkpoints, *, expected_head=None, clock=archive.now_ms):
+def storage_locations(session, evidence, backups, checkpoints):
+    paths = storage_guard.locations(session, evidence, backups, checkpoints)
+    identities = {
+        role: (path.resolve(strict=True), storage_guard.directory_identity(path.stat()))
+        for role, path in paths.items()
+    }
+    return paths, identities
+
+
+def storage_observation(session, evidence, backups, checkpoints, policy_path, expected_sha):
+    path = supervisor.regular(policy_path)
+    directories = (session.directory, backups, checkpoints)
+    require(
+        all(not path.is_relative_to(directory) for directory in directories),
+        "storage_policy_overlaps_state",
+    )
+    require(
+        path
+        not in (
+            session.archive_path,
+            session.binary,
+            session.state_path,
+            session.lock_path,
+            session.stop_path,
+            evidence,
+        ),
+        "storage_policy_overlaps_input",
+    )
+    original = storage_guard.policy_identity(path.lstat())
+    policy = storage_guard.load_policy(path, expected_sha)
+    paths, identities = storage_locations(session, evidence, backups, checkpoints)
+    report = storage_guard.inspect(policy, paths)
+    require(
+        storage_guard.policy_identity(path.lstat()) == original,
+        "storage_policy_changed_during_review",
+    )
+    return report, (path, original, policy, identities)
+
+
+def recheck_storage(session, evidence, backups, checkpoints, snapshot, expected_sha):
+    path, original, policy, identities = snapshot
+    require(
+        storage_guard.policy_identity(path.lstat()) == original
+        and storage_guard.load_policy(path, expected_sha) == policy
+        and storage_guard.policy_identity(path.lstat()) == original
+        and storage_locations(session, evidence, backups, checkpoints)[1] == identities,
+        "storage_review_inputs_changed",
+    )
+
+
+def inspect(
+    session,
+    evidence,
+    backups,
+    checkpoints,
+    *,
+    expected_head=None,
+    storage_policy_path=None,
+    storage_policy_sha256=None,
+    clock=archive.now_ms,
+):
     result = {
         "version": 1,
         "mode": "local_paper_operations_check",
@@ -251,8 +312,18 @@ def inspect(session, evidence, backups, checkpoints, *, expected_head=None, cloc
         "paper_status": None,
         "evidence": None,
         "backup": None,
+        "storage_policy_status": "not_requested",
+        "storage_policy_sha256": None,
+        "storage_headroom": None,
     }
     try:
+        require(
+            (storage_policy_path is None) == (storage_policy_sha256 is None),
+            "storage_policy_pair_required",
+        )
+        if storage_policy_path is not None:
+            result["storage_policy_status"] = "unverified"
+            result["storage_policy_sha256"] = soak.digest_text(storage_policy_sha256)
         evidence, backups, anchors, checkpoints = pilot.validate_paths(
             session, evidence, backups, checkpoints
         )
@@ -274,6 +345,13 @@ def inspect(session, evidence, backups, checkpoints, *, expected_head=None, cloc
         result["phase"] = "daily_backup"
         backup_identity = backup_pair_identity(session, backups, checkpoints, first)
         result["backup"] = backup_observation(session, backups, checkpoints, first)
+
+        snapshot = None
+        if storage_policy_path is not None:
+            result["phase"] = "storage_headroom"
+            result["storage_headroom"], snapshot = storage_observation(
+                session, evidence, backups, checkpoints, storage_policy_path, storage_policy_sha256
+            )
 
         result["phase"] = "receipt_recheck"
         checked = result["evidence"]
@@ -310,6 +388,11 @@ def inspect(session, evidence, backups, checkpoints, *, expected_head=None, cloc
             and rows[0]["head"] == checked["head_sha256"],
             "evidence_changed_during_review",
         )
+        if snapshot is not None:
+            result["phase"] = "storage_recheck"
+            recheck_storage(
+                session, evidence, backups, checkpoints, snapshot, storage_policy_sha256
+            )
         result["phase"] = "backup_recheck"
         require(
             backup_pair_identity(session, backups, checkpoints, final) == backup_identity,
@@ -335,10 +418,17 @@ def inspect(session, evidence, backups, checkpoints, *, expected_head=None, cloc
             return result
         result["as_of_ms"] = finished
         result["phase"] = "complete"
+        if snapshot is not None:
+            result["storage_policy_status"] = (
+                "sufficient" if result["storage_headroom"]["headroom_sufficient"] else "insufficient"
+            )
         if checked["historical_sampled_window_complete"]:
             result["status"] = "pilot_window_complete"
             return result
         result["current_observation_verified"] = True
+        if result["storage_policy_status"] == "insufficient":
+            result["status"] = "storage_headroom_insufficient"
+            return result
         result["status"] = final["status"]
         result["operator_attention_required"] = final["status"] != "reported_current"
         return result
@@ -356,6 +446,8 @@ def main(argv=None):
     parser.add_argument("--backup-dir", type=Path, required=True)
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
     parser.add_argument("--expected-head")
+    parser.add_argument("--storage-policy", type=Path)
+    parser.add_argument("--storage-policy-sha256")
     args = parser.parse_args(argv)
     try:
         result = inspect(
@@ -364,6 +456,8 @@ def main(argv=None):
             args.backup_dir,
             args.checkpoint_dir,
             expected_head=args.expected_head,
+            storage_policy_path=args.storage_policy,
+            storage_policy_sha256=args.storage_policy_sha256,
         )
         print(archive.canonical(result))
         healthy = (
