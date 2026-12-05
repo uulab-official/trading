@@ -263,6 +263,33 @@ are non-atomic local observations; a concurrent writer may make them
 stale and a race may cause a conservative refusal. Never use the check
 as a trigger to clear STOP, alter evidence or automatically retry.
 
+### Include physical storage in current health review
+
+Optionally supply both `--storage-policy PATH` and
+`--storage-policy-sha256 DIGEST` to the one-shot operator health review.
+Use the same independently retained storage-budget file as the paper
+pilot. It must not overlap the session, backup/checkpoint directories
+or reserved inputs. The review measures the existing seven role floors,
+groups shared filesystems, and checks the policy and storage directory
+identities again before its final freshness and STOP checks.
+
+The JSON field `storage_policy_status` distinguishes `not_requested`,
+`unverified`, `sufficient` and `insufficient`. If the paper evidence
+and backup match but the measured capacity is insufficient, the result
+is `storage_headroom_insufficient`, exit 2, with operator attention
+required. The separate `paper_status` and verified observation fields
+remain visible. A refused policy or observed identity change does not
+produce a current success. Without the optional pair, storage headroom
+is not measured by this command.
+
+Capacity is observed only at the measurement time; it is neither reserved
+nor a forecast. The later identity recheck does not remeasure free blocks.
+The result does not certify separate physical failure domains or the
+operator's actual 14-day capacity. No locks, worker launches, market
+requests or changes to STOP are introduced. The bounded public-data
+smoke exercises this check with fixture-only floors, not recommended
+production sizing.
+
 Full-chain scans and backup hashing are bounded but may be expensive
 on a large session. This is an explicit one-shot check, not an HTTP
 health endpoint or a scheduler. Retain the current head independently;
